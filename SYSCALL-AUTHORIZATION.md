@@ -1,0 +1,98 @@
+# Syscall authorization matrix
+
+This matrix records the authorization boundary implemented at each syscall.
+“Capability” includes both explicit IPC/file descriptor rights and the
+credential checks applied to BKFS objects. It describes current code, not a
+claim of complete POSIX or object-capability semantics.
+
+User pointers are separately checked by the `copy_{from,to}_user` helpers or
+the relevant VM operation. These checks are not a substitute for authorization.
+Unknown syscall numbers and number 4 are rejected by the dispatcher default.
+
+| Number | Syscall | Resource / authorization required | Enforcement and regression evidence |
+|---:|---|---|---|
+| 0 | `SYS_WRITE` | Writable file/pipe descriptor, console IPC `SEND` right, or kernel-assigned window output context | Per-resource checks in `sys_write`; console capability regression in QEMU smoke |
+| 1 | `SYS_EXIT` | Current task only | Marks current task dead |
+| 2 | `SYS_YIELD` | Current task scheduler state | Scheduler yield |
+| 3 | `SYS_READ` | Readable file/pipe descriptor, console IPC `RECEIVE` right, or kernel-assigned console-server role for UART input | Per-resource checks in `sys_read`; console capability regression in QEMU smoke |
+| 4 | Reserved | None | Not dispatched |
+| 5 | `SYS_CLOSE` | Descriptor present in current task's fd table | `fd_used` and `task_fd_release` |
+| 6 | `SYS_BRK` | Current user address space | Requires current user task; maps only within user heap range |
+| 7 | `SYS_EXEC` | Current task and an available, valid executable image | Image lookup, ELF validation, new address space; credentials retained and backend role cleared |
+| 8 | `SYS_FORK` | Current user task/address space | COW clone; credentials and descriptors inherited |
+| 9 | `SYS_WAIT` | Child relationship to current task | Matches `parent_id`; only parent can reap child |
+| 10 | `SYS_READDIR` | BKFS read permission for the selected visible entry | `bkfs_list_for` with current credentials |
+| 11 | `SYS_PIPE` | Creation of a private pipe pair | New read/write descriptors installed in caller |
+| 12 | `SYS_DUP2` | Existing source descriptor in caller | Retains source resource before replacing caller's target; rights copied, not increased |
+| 13 | `SYS_SOCKET` | Supported socket protocol | Creates a caller-owned socket descriptor; no per-user network policy exists |
+| 14 | `SYS_SENDTO` | Socket descriptor and valid destination/buffer | Descriptor type and user-copy checks |
+| 15 | `SYS_RECVFROM` | Socket descriptor and valid output buffers | Descriptor type and transactional receive/copy checks |
+| 16 | `SYS_BIND` | Socket descriptor | Descriptor type; privileged-port policy is not implemented |
+| 17 | `SYS_CONNECT` | TCP descriptor and valid destination | Descriptor type and user-copy checks |
+| 18 | `SYS_SEND` | TCP descriptor | Descriptor type and bounded user copy |
+| 19 | `SYS_RECV` | TCP descriptor | Descriptor type; receive data consumed only after successful copy |
+| 20 | `SYS_IPC_PAIR` | Creation of a private channel; both endpoints start with all IPC rights | `sys_ipc_pair` |
+| 21, 32 | `SYS_IPC_SEND`, `SYS_IPC_SEND_WAIT` | IPC endpoint `SEND` right | `sys_ipc_send`; VFS proxies additionally validate operation and file rights |
+| 22, 33 | `SYS_IPC_RECV`, `SYS_IPC_RECV_WAIT` | IPC endpoint `RECEIVE` right | `sys_ipc_recv`; output copied before message consumption |
+| 23–26 | `SYS_GETUID`, `SYS_GETEUID`, `SYS_GETGID`, `SYS_GETEGID` | Current task's own credentials | Reads current task credential fields |
+| 27 | `SYS_GETGROUPS` | Current task's own credential data | Validates size/count; copies only the caller's supplementary groups |
+| 28 | `SYS_SETGROUPS` | `CAP_SETGID` | Checked by `cred_set_supplementary_groups`; range/count and complete input validated |
+| 29 | `SYS_CHMOD` | File owner or `CAP_FOWNER`; setgid behavior also depends on group membership / `CAP_FSETID` | `bkfs_chmod_for`; BKFS credential tests and user smoke |
+| 30 | `SYS_CHOWN` | Owner-limited UID/GID changes or `CAP_CHOWN` | `bkfs_chown_for`; invalid IDs and unprivileged ownership changes tested |
+| 31 | `SYS_IPC_MAP` | Endpoint `MAP` right and valid user mapping | `sys_ipc_map`; mapping/refcount and user VA validation |
+| 34 | `SYS_IPC_SEND_ENDPOINT` | Transport `SEND|DELEGATE`, transferred endpoint `DELEGATE`, requested rights a subset | `sys_ipc_send_endpoint`; IPC capability tests |
+| 35 | `SYS_IPC_RECV_ENDPOINT` | Transport `RECEIVE`; a free descriptor slot for the received endpoint | `sys_ipc_recv_endpoint`; received rights remain those delegated |
+| 36 | `SYS_IPC_PAIR_RIGHTS` | Caller chooses nonempty supported subsets for the two newly created endpoints | `sys_ipc_pair` validates both masks |
+| 37 | `SYS_FD_RESTRICT` | Supported file/VFS descriptor and rights subset of current rights | `sys_fd_restrict`; attenuation is monotonic |
+| 38 | `SYS_IPC_SEND_FILE` | Transport `SEND|DELEGATE`; file `DELEGATE`; requested file rights a subset | `sys_ipc_send_file`; initrd write delegation is rejected |
+| 39 | `SYS_IPC_RECV_FILE` | Transport `RECEIVE`; valid transferred file capability and free descriptor slot | `sys_ipc_recv_file`; transferred rights are preserved, not expanded |
+| 40 | `SYS_OPEN_BACKEND` | Kernel-assigned VFS backend role | Dispatcher checks `vfs_backend`; `sys_open` applies BKFS credentials and descriptor rights |
+| 41 | `SYS_VFS_FD` | Backend role to register proxy rights; otherwise a registered channel and a subset of its rights | `sys_vfs_fd`; VFS smoke tests reject unregistered escalation |
+| 42 | `SYS_IPC_SEND_VFS` | Transport `SEND|DELEGATE`; registered VFS proxy `DELEGATE`; transfer rights subset | `sys_ipc_send_vfs`; VFS proxy transfer/attenuation smoke tests |
+| 43 | `SYS_IPC_RECV_VFS` | Transport `RECEIVE`; valid registered proxy transfer and free descriptor slot | `sys_ipc_recv_vfs`; VFS proxy transfer/attenuation smoke tests |
+
+## Confirmed gap closed in this audit
+
+Before the console change, `SYS_READ` on fd 0 and `SYS_WRITE` on fd 1/2 could
+use the globally configured console channel based only on the current task's
+flags. They did not require the task to hold the channel endpoint in its own
+descriptor table. A user task without the console endpoint could therefore
+read queued console input or send output through that shared route.
+
+The syscall paths now require the current user task to hold the configured
+console endpoint with `IPC_RIGHT_RECEIVE` for stdin or `IPC_RIGHT_SEND` for
+stdout/stderr. Window-context tasks may route output to the window manager but
+do not bypass stdin authorization; UART access remains restricted to the
+kernel-assigned console-server role. Console-server and VFS-backend roles are
+cleared on fork and exec. The QEMU smoke regression forks a child, closes its
+inherited console descriptor, and checks that both operations fail; the
+parent's descriptor remains intact. A host regression verifies service-role
+clearing preserves window output context.
+
+## Known limitations and audit follow-up
+
+- `SYS_IPC_PAIR` deliberately creates a channel whose creator initially has
+  both endpoints and all rights. Isolation begins when the creator retains,
+  restricts, or delegates endpoints; channel creation is not a global resource
+  access check.
+- All user tasks currently use the same default UID/GID. VFS broker requests
+  execute with the broker task's credentials; client-credential forwarding is
+  not implemented.
+- `vfs_backend`, `console_server`, and `to_window` are kernel-assigned task
+  roles, not user-mutable credentials. Service roles are cleared on fork/exec;
+  the window-output context intentionally remains inherited for UI-launched
+  programs.
+- The matrix is manually maintained. Any syscall addition or authorization
+  change must update this table and add a negative test for denied access.
+
+## Network policy boundary
+
+`SYS_SOCKET` through `SYS_RECV` (numbers 13–19) authorize operations by
+ownership of the corresponding socket/TCP descriptor and validate applicable
+buffer pointers and lengths. There is currently **no per-task network
+capability policy**. In particular, the kernel does not enforce a privileged
+port boundary, per-task local-port ownership, destination allowlist, outbound
+connection policy, inbound firewall policy, or per-task traffic quota. UDP
+delivery is matched to an allocated local socket port; this is protocol
+routing, not an authorization policy. No such restrictions are introduced by
+this audit without an explicit network threat model and policy requirement.

@@ -15,10 +15,20 @@
 // exception_sync_handler на время обработки SVC, чтобы timer IRQ
 // не переключал задачу через sched_yield_from_frame
 // (иначе вложенные frames путаются).
-volatile int g_in_syscall = 0;
+volatile int g_in_syscall[4] = {0}; // Поддержка до 4 ядер
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
+
+static inline int get_cpu_id(void) {
+#ifdef SCHED_HOST_TEST
+    return 0;
+#else
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return (int)(mpidr & 0xFF);
+#endif
+}
 
 // ============================================================
 // Форматирование диагностики.
@@ -116,9 +126,9 @@ uint64_t exception_sync_handler(uint64_t sp) {
     // ---------- SVC (syscall) ----------
     if (ec == 0x15) {
         if (from_el0) {
-            g_in_syscall = 1;
+            g_in_syscall[get_cpu_id()] = 1;
             uint64_t r = syscall_dispatch(sp);
-            g_in_syscall = 0;
+            g_in_syscall[get_cpu_id()] = 0;
             return r;
         }
         // SVC из EL1 (kernel_yield).

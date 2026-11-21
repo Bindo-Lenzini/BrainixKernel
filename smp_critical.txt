@@ -1,0 +1,2408 @@
+#ifndef BRAINIX_VFS_PROTOCOL_H
+#define BRAINIX_VFS_PROTOCOL_H
+
+#include <stdint.h>
+
+#define VFS_IO_MAGIC 0x314F4956u
+#define VFS_IO_DATA_MAX 240u
+#define VFS_IO_HEADER_SIZE 12u
+#define VFS_FD_REGISTER 0x100
+
+#define VFS_OP_READ  1u
+#define VFS_OP_WRITE 2u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t operation;
+    uint32_t length;
+    uint8_t data[VFS_IO_DATA_MAX];
+} vfs_io_request_t;
+
+typedef struct {
+    uint32_t magic;
+    int32_t result;
+    uint32_t length;
+    uint8_t data[VFS_IO_DATA_MAX];
+} vfs_io_reply_t;
+
+#endif
+// BrainixKernel — sched.h
+#ifndef BRAINIX_SCHED_H
+#define BRAINIX_SCHED_H
+
+#include "task.h"
+
+void sched_add(task_t *t);
+int sched_remove(task_t *t);
+int sched_set_reaper(task_t *t);
+void sched_reparent_children(uint64_t parent_id);
+void sched_start(void);
+uint64_t sched_yield_from_frame(uint64_t sp);
+uint64_t sched_block_retry(uint64_t sp);
+task_t *sched_current(void);
+task_t *sched_first(void);
+void jump_to_frame(uint64_t sp) __attribute__((noreturn));
+
+// Разбудить все TASK_BLOCKED → TASK_READY.
+void sched_wake_blocked(void);
+
+#endif// BrainixKernel — sched.c
+//
+// Round-robin. При переключении на user-задачу — TTBR0 с её ASID.
+// TLB не сбрасываем: записи для каждого ASID сосуществуют.
+
+#include "sched.h"
+#include "task.h"
+#include "mmu.h"
+
+
+static task_t *g_head    = 0;
+static task_t *g_current = 0;
+static uint64_t g_reaper_id;
+extern volatile int g_in_syscall;
+
+static task_t *find_task(uint64_t id) {
+    if (!g_head || id == 0) return 0;
+
+    task_t *p = g_head;
+    do {
+        if (p->id == id) return p;
+        p = p->next;
+    } while (p != g_head);
+    return 0;
+}
+
+void sched_add(task_t *t) {
+    if (!t) return;
+    if (!g_head) { g_head = t; t->next = t; return; }
+
+    task_t *p = g_head;
+    while (p->next != g_head) p = p->next;
+    p->next = t;
+    t->next = g_head;
+}
+
+int sched_remove(task_t *t) {
+    if (!t || !g_head || t == g_current) return 0;
+
+    task_t *prev = g_head;
+    while (prev->next != t && prev->next != g_head) prev = prev->next;
+    if (prev->next != t) return 0;
+
+    if (t == g_head) g_head = (t->next == t) ? 0 : t->next;
+    prev->next = t->next;
+    t->next = 0;
+    return 1;
+}
+
+int sched_set_reaper(task_t *t) {
+    if (!t || find_task(t->id) != t ||
+        t->state == TASK_DEAD || t->state == TASK_REAPED) {
+        return 0;
+    }
+
+    g_reaper_id = t->id;
+    return 1;
+}
+
+void sched_reparent_children(uint64_t parent_id) {
+    if (!g_head) return;
+
+    if (parent_id == g_reaper_id) g_reaper_id = 0;
+    task_t *reaper = find_task(g_reaper_id);
+    if (!reaper || reaper->state == TASK_DEAD ||
+        reaper->state == TASK_REAPED || reaper->id == parent_id) {
+        reaper = 0;
+    }
+
+    task_t *p = g_head;
+    do {
+        if (p->parent_id == parent_id) {
+            p->parent_id = reaper ? reaper->id : 0;
+        }
+        p = p->next;
+    } while (p != g_head);
+}
+
+static void reap_dead_orphans(task_t *exclude) {
+    if (!g_head) return;
+
+    uint64_t count = 1;
+    for (task_t *p = g_head->next; p != g_head; p = p->next) count++;
+
+    task_t *p = g_head;
+    for (uint64_t i = 0; i < count && g_head; i++) {
+        task_t *next = p->next;
+        if (p != exclude && p->state == TASK_DEAD && p->parent_id == 0) {
+            sched_reparent_children(p->id);
+            if (sched_remove(p)) task_destroy(p);
+        }
+        p = next;
+    }
+}
+
+static task_t *pick_next(void) {
+    if (!g_current) return g_head;
+
+    task_t *p = g_current->next;
+    while (p != g_current &&
+           (p->state == TASK_DEAD || p->state == TASK_BLOCKED ||
+            p->state == TASK_REAPED)) {
+        p = p->next;
+    }
+    return p;
+}
+
+uint64_t sched_yield_from_frame(uint64_t sp) {
+    task_t *prev = g_current;
+    if (!prev) return sp;
+
+    if (g_in_syscall) reap_dead_orphans(prev);
+    task_t *next = pick_next();
+    if (!next || next == prev) return sp;
+
+    if (prev) prev->sp_saved = sp;
+    g_current = next;
+
+
+    // Переключение TTBR0 с ASID. Без TLB flush: записи предыдущей
+    // задачи остаются в TLB, помеченные её ASID.
+    if (next->ttbr0_pa) {
+        mmu_switch_ttbr0(next->ttbr0_pa, next->asid);
+    } else {
+        mmu_switch_ttbr0(mmu_get_empty_l0_pa(), 0);
+    }
+
+    if (prev && prev->state != TASK_DEAD && prev->state != TASK_BLOCKED)
+        prev->state = TASK_READY;
+    if (next->state != TASK_DEAD && next->state != TASK_BLOCKED)
+        next->state = TASK_RUNNING;
+
+    return next->sp_saved;
+}
+
+uint64_t sched_block_retry(uint64_t sp) {
+    uint64_t *frame = (uint64_t *)sp;
+    task_t *current = g_current;
+    if (!current || !sp) return sp;
+
+    frame[0x100 / 8] -= 4;
+    current->state = TASK_BLOCKED;
+    uint64_t next_sp = sched_yield_from_frame(sp);
+    if (next_sp == sp) {
+        current->state = TASK_RUNNING;
+        frame[0x100 / 8] += 4;
+    }
+    return next_sp;
+}
+
+void sched_wake_blocked(void) {
+    if (!g_head) return;
+    task_t *p = g_head;
+    do {
+        if (p->state == TASK_BLOCKED) p->state = TASK_READY;
+        p = p->next;
+    } while (p != g_head);
+}
+
+void sched_start(void) {
+    if (!g_head) return;
+
+    // Keep timer IRQs from switching away before the first task frame is restored.
+#ifndef SCHED_HOST_TEST
+    __asm__ volatile("msr daifset, #2\n\tisb" ::: "memory");
+#endif
+    g_current = g_head;
+    g_current->state = TASK_RUNNING;
+    if (g_current->ttbr0_pa) mmu_switch_ttbr0(g_current->ttbr0_pa, g_current->asid);
+    jump_to_frame(g_current->sp_saved);
+}
+
+task_t *sched_current(void) { return g_current; }
+
+task_t *sched_first(void) { return g_head; }
+// BrainixKernel — task.h
+#ifndef BRAINIX_TASK_H
+#define BRAINIX_TASK_H
+
+#include <stdint.h>
+#include "elf.h"
+#include "cred.h"
+#include "ipc.h"
+
+#define TASK_NAME_MAX   16
+#define TASK_STACK_SIZE 8192
+#define TASK_USTACK_SIZE 4096
+#define TASK_MAX_ARGC   16
+#define TASK_MAX_FDS    16
+
+#define SPSR_EL1H_UNMASKED 0x5ULL
+#define SPSR_EL0T_UNMASKED 0x0ULL
+
+// Тип источника fd.
+#define TFD_UNUSED      0
+#define TFD_INITRD      1
+#define TFD_BKFS        2
+#define TFD_PIPE_READ   3
+#define TFD_PIPE_WRITE  4
+#define TFD_SOCKET      5
+#define TFD_TCP         6
+#define TFD_IPC         7
+
+#define FD_RIGHT_READ     IPC_FILE_RIGHT_READ
+#define FD_RIGHT_WRITE    IPC_FILE_RIGHT_WRITE
+#define FD_RIGHT_DELEGATE IPC_FILE_RIGHT_DELEGATE
+#define FD_RIGHT_ALL      IPC_FILE_RIGHT_ALL
+
+typedef struct {
+    int      used;
+    int      src;         // TFD_*
+    int      flags;
+    uint32_t offset;
+
+    // TFD_INITRD:
+    const void *file;
+
+    // TFD_BKFS:
+    int      bkfs_inode;
+
+    // TFD_PIPE_*:
+    int      pipe_idx;
+
+    // TFD_SOCKET:
+    int      sock_idx;
+
+    // TFD_TCP:
+    int      tcp_idx;
+
+    // TFD_IPC:
+    int      ipc_idx;
+    uint8_t  ipc_endpoint;
+    uint8_t  ipc_rights;
+    uint8_t  file_rights;
+    uint8_t  vfs_proxy;
+} task_fd_t;
+
+typedef enum {
+    TASK_READY   = 0,
+    TASK_RUNNING = 1,
+    TASK_BLOCKED = 2,
+    TASK_DEAD    = 3,
+    TASK_REAPED  = 4,
+} task_state_t;
+
+typedef struct task {
+    uint64_t      sp_saved;
+    uint64_t      id;
+    char          name[TASK_NAME_MAX];
+    task_state_t  state;
+    struct task  *next;
+    int           to_window;
+    int           console_server;
+    int           vfs_backend;
+    uint64_t      kstack_base;
+    uint64_t      ttbr0_pa;
+    uint16_t      asid;
+    uint64_t      heap_end;
+    uint64_t      parent_id;
+    uint64_t      exit_code;
+    task_fd_t     fds[TASK_MAX_FDS];
+    struct cred  *cred;
+} task_t;
+
+static inline void task_clear_service_roles(task_t *task) {
+    if (!task) return;
+    task->console_server = 0;
+    task->vfs_backend = 0;
+}
+
+task_t *task_create(const char *name, void (*fn)(void));
+task_t *task_create_user(const char *name, const void *code, unsigned long code_size);
+task_t *task_create_from_elf(const char *name, const void *elf, uint32_t elf_size);
+task_t *task_create_from_elf_ex(const char *name, const void *elf, uint32_t elf_size,
+                                int argc, const char *const *argv);
+
+int task_load_elf_into(uint64_t l0_pa, uint16_t asid,
+                       const void *elf, uint32_t elf_size,
+                       elf_info_t *out_info);
+
+int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
+                          int argc, const char *const *argv,
+                          uint64_t *out_sp, uint64_t *out_argv);
+
+task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
+                       uint64_t parent_frame_sp);
+int task_fd_retain(task_fd_t *fd);
+void task_fd_release(task_fd_t *fd);
+int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
+                              uint8_t rights);
+int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
+                               uint8_t endpoint, uint8_t rights);
+void task_destroy(task_t *t);
+
+#endif
+// BrainixKernel — task.c
+
+#include <stdint.h>
+#include <stddef.h>
+#include "task.h"
+#include "heap.h"
+#include "physmem.h"
+#include "mmu.h"
+#include "elf.h"
+#include "pipe.h"
+#include "socket.h"
+#include "tcp.h"
+#include "ipc.h"
+#include "bkfs.h"
+#include "sched.h"
+
+#define FRAME_SIZE 0x120
+
+static uint64_t g_next_id = 1;
+
+extern void uart_puts(const char *s);
+
+static void copy_name(task_t *t, const char *name) {
+    int i = 0;
+    if (name) {
+        while (name[i] && i < TASK_NAME_MAX - 1) {
+            t->name[i] = name[i];
+            i++;
+        }
+    }
+    t->name[i] = '\0';
+}
+
+static void fds_init(task_fd_t *fds) {
+    for (int i = 0; i < TASK_MAX_FDS; i++) {
+        fds[i].used       = 0;
+        fds[i].src        = TFD_UNUSED;
+        fds[i].flags      = 0;
+        fds[i].offset     = 0;
+        fds[i].file       = 0;
+        fds[i].bkfs_inode = -1;
+        fds[i].pipe_idx   = -1;
+        fds[i].sock_idx   = -1;
+        fds[i].tcp_idx    = -1;
+        fds[i].ipc_idx    = -1;
+        fds[i].ipc_endpoint = 0;
+        fds[i].ipc_rights = 0;
+        fds[i].file_rights = 0;
+        fds[i].vfs_proxy = 0;
+    }
+}
+
+static task_t *alloc_task(const char *name,
+                          uint8_t **kstack_out,
+                          uint64_t *frame_sp_out) {
+    task_t *t = (task_t *)kmalloc(sizeof(task_t));
+    if (!t) return 0;
+
+    t->cred = cred_alloc_unprivileged();
+    if (!t->cred) { kfree(t); return 0; }
+
+    uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint8_t *kstack_kva = (uint8_t *)phys_alloc_pages(kpages);
+    if (!kstack_kva) { cred_free(t->cred); kfree(t); return 0; }
+
+    copy_name(t, name);
+    t->id         = g_next_id++;
+    t->state      = TASK_READY;
+    t->next       = 0;
+    t->to_window  = 0;
+    t->console_server = 0;
+    t->vfs_backend = 0;
+    t->kstack_base = (uint64_t)kstack_kva;
+    t->ttbr0_pa   = 0;
+    t->asid       = 0;
+    t->heap_end   = 0;
+    t->parent_id  = 0;
+    t->exit_code  = 0;
+    fds_init(t->fds);
+
+    uint64_t kstack_top = (uint64_t)(kstack_kva + kpages * PAGE_SIZE);
+    uint64_t frame_sp   = (kstack_top - FRAME_SIZE) & ~0xFull;
+
+    uint64_t *f = (uint64_t *)frame_sp;
+    for (int k = 0; k < (int)(FRAME_SIZE / 8); k++) f[k] = 0;
+
+    *kstack_out   = kstack_kva;
+    *frame_sp_out = frame_sp;
+    return t;
+}
+
+int task_fd_retain(task_fd_t *fd) {
+    if (!fd || !fd->used) return 1;
+    if (fd->src == TFD_BKFS &&
+        bkfs_inode_retain(fd->bkfs_inode) != BKFS_OK) return 0;
+    if (fd->src == TFD_PIPE_READ) pipe_ref_read(fd->pipe_idx);
+    if (fd->src == TFD_PIPE_WRITE) pipe_ref_write(fd->pipe_idx);
+    if (fd->src == TFD_SOCKET) sock_ref(fd->sock_idx);
+    if (fd->src == TFD_TCP) tcp_ref(fd->tcp_idx);
+    if (fd->src == TFD_IPC) ipc_ref(fd->ipc_idx, fd->ipc_endpoint);
+    return 1;
+}
+
+static void task_set_ipc_descriptor(task_fd_t *descriptor, int ipc_idx,
+                                    uint8_t endpoint) {
+    descriptor->used = 1;
+    descriptor->src = TFD_IPC;
+    descriptor->flags = 0;
+    descriptor->offset = 0;
+    descriptor->file = 0;
+    descriptor->bkfs_inode = -1;
+    descriptor->pipe_idx = -1;
+    descriptor->sock_idx = -1;
+    descriptor->tcp_idx = -1;
+    descriptor->ipc_idx = ipc_idx;
+    descriptor->ipc_endpoint = endpoint;
+    descriptor->ipc_rights = IPC_RIGHT_ALL;
+    descriptor->file_rights = 0;
+    descriptor->vfs_proxy = 0;
+}
+
+int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
+                              uint8_t rights) {
+    if (!task || endpoint > 1 || !ipc_shared_page(ipc_idx) ||
+        rights == 0 || (rights & ~IPC_RIGHT_ALL) != 0) return -1;
+    for (int fd = 3; fd < TASK_MAX_FDS; fd++) {
+        if (task->fds[fd].used) continue;
+        task_set_ipc_descriptor(&task->fds[fd], ipc_idx, endpoint);
+        task->fds[fd].ipc_rights = rights;
+        ipc_ref(ipc_idx, endpoint);
+        return fd;
+    }
+    return -1;
+}
+
+int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
+                               uint8_t endpoint, uint8_t rights) {
+    if (!task || fd < 3 || fd >= TASK_MAX_FDS || endpoint > 1 ||
+        task->fds[fd].used || !ipc_shared_page(ipc_idx) ||
+        rights == 0 || (rights & ~IPC_RIGHT_ALL) != 0) return -1;
+    task_set_ipc_descriptor(&task->fds[fd], ipc_idx, endpoint);
+    task->fds[fd].ipc_rights = rights;
+    return fd;
+}
+
+void task_fd_release(task_fd_t *fd) {
+    if (!fd || !fd->used) return;
+    if (fd->src == TFD_BKFS) bkfs_inode_release(fd->bkfs_inode);
+    if (fd->src == TFD_PIPE_READ) pipe_close_read(fd->pipe_idx);
+    if (fd->src == TFD_PIPE_WRITE) pipe_close_write(fd->pipe_idx);
+    if (fd->src == TFD_SOCKET) sock_free(fd->sock_idx);
+    if (fd->src == TFD_TCP) tcp_free(fd->tcp_idx);
+    if (fd->src == TFD_IPC) {
+        ipc_close(fd->ipc_idx, fd->ipc_endpoint);
+        sched_wake_blocked();
+    }
+    fd->used       = 0;
+    fd->src        = TFD_UNUSED;
+    fd->flags      = 0;
+    fd->offset     = 0;
+    fd->file       = 0;
+    fd->bkfs_inode = -1;
+    fd->pipe_idx   = -1;
+    fd->sock_idx   = -1;
+    fd->tcp_idx    = -1;
+    fd->ipc_idx   = -1;
+    fd->ipc_endpoint = 0;
+    fd->ipc_rights = 0;
+    fd->file_rights = 0;
+    fd->vfs_proxy = 0;
+}
+
+void task_destroy(task_t *t) {
+    if (!t) return;
+
+    for (int i = 0; i < TASK_MAX_FDS; i++) task_fd_release(&t->fds[i]);
+    if (t->ttbr0_pa) {
+        mmu_destroy_user_as(t->ttbr0_pa, t->asid);
+        mmu_release_asid(t->asid);
+    }
+    cred_free(t->cred);
+    if (t->kstack_base) {
+        uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (uint64_t i = 0; i < kpages; i++) {
+            phys_free_page((void *)(t->kstack_base + i * PAGE_SIZE));
+        }
+    }
+    kfree(t);
+}
+
+task_t *task_create(const char *name, void (*fn)(void)) {
+    uint8_t  *kstack;
+    uint64_t  frame_sp;
+    task_t *t = alloc_task(name, &kstack, &frame_sp);
+    if (!t) return 0;
+
+    uint64_t *f = (uint64_t *)frame_sp;
+    f[0x100 / 8] = (uint64_t)fn;
+    f[0x108 / 8] = SPSR_EL1H_UNMASKED;
+
+    t->sp_saved = frame_sp;
+    return t;
+}
+
+task_t *task_create_user(const char *name, const void *code, unsigned long code_size) {
+    uint8_t  *kstack;
+    uint64_t  frame_sp;
+    task_t *t = alloc_task(name, &kstack, &frame_sp);
+    if (!t) return 0;
+
+    uint8_t *code_page_kva = (uint8_t *)phys_alloc_page();
+    if (!code_page_kva) { task_destroy(t); return 0; }
+
+    uint8_t *ustack_kva = (uint8_t *)phys_alloc_page();
+    if (!ustack_kva) {
+        phys_free_page(code_page_kva);
+        task_destroy(t);
+        return 0;
+    }
+
+    uint64_t code_pa   = KVA_TO_PA(code_page_kva);
+    uint64_t ustack_pa = KVA_TO_PA(ustack_kva);
+
+    if (code_size > PAGE_SIZE) code_size = PAGE_SIZE;
+    for (unsigned long i = 0; i < code_size; i++) {
+        code_page_kva[i] = ((const uint8_t *)code)[i];
+    }
+
+    uint64_t l0_pa = mmu_create_user_as();
+    if (!l0_pa) {
+        phys_free_page(code_page_kva);
+        phys_free_page(ustack_kva);
+        task_destroy(t);
+        return 0;
+    }
+    t->ttbr0_pa = l0_pa;
+
+    uint16_t asid = mmu_alloc_asid();
+    if (asid == 0) {
+        phys_free_page(code_page_kva);
+        phys_free_page(ustack_kva);
+        task_destroy(t);
+        return 0;
+    }
+    t->asid = asid;
+
+    if (!mmu_map_user_page_prot(l0_pa, USER_CODE_BASE, code_pa,
+                                VM_READ | VM_EXEC, asid)) {
+        phys_free_page(code_page_kva);
+        phys_free_page(ustack_kva);
+        task_destroy(t);
+        return 0;
+    }
+    if (!mmu_map_user_page_prot(l0_pa, USER_STACK_TOP - PAGE_SIZE, ustack_pa,
+                                VM_READ | VM_WRITE, asid)) {
+        phys_free_page(ustack_kva);
+        task_destroy(t);
+        return 0;
+    }
+
+    t->heap_end = USER_HEAP_BASE;
+
+    uint64_t *f = (uint64_t *)frame_sp;
+    f[0x100 / 8] = USER_CODE_BASE;
+    f[0x108 / 8] = SPSR_EL0T_UNMASKED;
+    f[0x110 / 8] = USER_STACK_TOP;
+
+    t->sp_saved = frame_sp;
+    return t;
+}
+
+static void *ustack_kva_for(const uint64_t *stack_pas, uint64_t stack_base,
+                            uint64_t va)
+{
+    if (va < stack_base || va >= USER_STACK_TOP) return 0;
+    uint64_t off = va - stack_base;
+    uint64_t page_idx = off / PAGE_SIZE;
+    uint64_t in_page = off % PAGE_SIZE;
+    return (void *)PA_TO_KVA(stack_pas[page_idx] + in_page);
+}
+
+static void ustack_write(const uint64_t *stack_pas, uint64_t stack_base,
+                         uint64_t va, const void *data, uint64_t len)
+{
+    const uint8_t *src = (const uint8_t *)data;
+    for (uint64_t i = 0; i < len; i++) {
+        void *dst = ustack_kva_for(stack_pas, stack_base, va + i);
+        if (dst) *(volatile uint8_t *)dst = src[i];
+    }
+}
+
+static void ustack_write_u64(const uint64_t *stack_pas, uint64_t stack_base,
+                             uint64_t va, uint64_t val)
+{
+    ustack_write(stack_pas, stack_base, va, &val, 8);
+}
+
+int task_load_elf_into(uint64_t l0_pa, uint16_t asid,
+                       const void *elf, uint32_t elf_size,
+                       elf_info_t *out_info)
+{
+    if (!elf_parse(elf, elf_size, out_info)) {
+        uart_puts("[elf] parse failed: ");
+        uart_puts(elf_last_error());
+        uart_puts("\n");
+        return 0;
+    }
+
+    const uint8_t *elf_bytes = (const uint8_t *)elf;
+
+    for (int i = 0; i < out_info->num_segments; i++) {
+        const elf_segment_t *s = &out_info->segments[i];
+        uint32_t prot = VM_READ;
+        if (s->flags & ELF_PF_W) prot |= VM_WRITE;
+        if (s->flags & ELF_PF_X) prot |= VM_EXEC;
+
+        uint64_t pages = (s->memsz + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (uint64_t p = 0; p < pages; p++) {
+            uint8_t *pg = (uint8_t *)phys_alloc_page();
+            if (!pg) return 0;
+
+            uint64_t off_in_seg = p * PAGE_SIZE;
+            uint64_t copy_len = 0;
+            if (off_in_seg < s->filesz) {
+                copy_len = s->filesz - off_in_seg;
+                if (copy_len > PAGE_SIZE) copy_len = PAGE_SIZE;
+            }
+            for (uint64_t j = 0; j < copy_len; j++) {
+                pg[j] = elf_bytes[s->offset + off_in_seg + j];
+            }
+            for (uint64_t j = copy_len; j < PAGE_SIZE; j++) pg[j] = 0;
+
+            if (!mmu_map_user_page_prot(l0_pa, s->vaddr + off_in_seg,
+                                        KVA_TO_PA(pg), prot, asid)) {
+                phys_free_page(pg);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
+                          int argc, const char *const *argv,
+                          uint64_t *out_sp, uint64_t *out_argv)
+{
+    uint64_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
+    if (stack_pages == 0) stack_pages = 1;
+    if (stack_pages > 16) stack_pages = 16;
+
+    uint64_t stack_base = USER_STACK_TOP - stack_pages * PAGE_SIZE;
+    uint64_t stack_pas[16];
+
+    for (uint64_t p = 0; p < stack_pages; p++) {
+        uint8_t *pg = (uint8_t *)phys_alloc_page();
+        if (!pg) return 0;
+        for (int j = 0; j < (int)PAGE_SIZE; j++) pg[j] = 0;
+        stack_pas[p] = KVA_TO_PA(pg);
+        if (!mmu_map_user_page_prot(l0_pa, stack_base + p * PAGE_SIZE,
+                                    stack_pas[p], VM_READ | VM_WRITE, asid)) {
+            phys_free_page(pg);
+            return 0;
+        }
+    }
+
+    if (argc < 0) argc = 0;
+    if (argc > TASK_MAX_ARGC) argc = TASK_MAX_ARGC;
+
+    uint64_t sp = USER_STACK_TOP;
+    uint64_t argv_user = 0;
+
+    if (argc > 0) {
+        uint64_t string_addrs[TASK_MAX_ARGC];
+
+        for (int i = argc - 1; i >= 0; i--) {
+            const char *s = (argv && argv[i]) ? argv[i] : "";
+            uint64_t len = 0;
+            while (s[len]) len++;
+            len += 1;
+
+            sp -= len;
+            ustack_write(stack_pas, stack_base, sp, s, len);
+            string_addrs[i] = sp;
+        }
+
+        sp &= ~0xFULL;
+        sp -= 8;
+        ustack_write_u64(stack_pas, stack_base, sp, 0);
+
+        for (int i = argc - 1; i >= 0; i--) {
+            sp -= 8;
+            ustack_write_u64(stack_pas, stack_base, sp, string_addrs[i]);
+        }
+        argv_user = sp;
+    }
+    if (argc == 0) sp = USER_STACK_TOP - 16;
+
+    *out_sp = sp;
+    *out_argv = argv_user;
+    return 1;
+}
+
+static task_t *create_from_elf_common(const char *name,
+                                       const void *elf, uint32_t elf_size,
+                                       int argc, const char *const *argv)
+{
+    uint8_t  *kstack;
+    uint64_t  frame_sp;
+    task_t *t = alloc_task(name, &kstack, &frame_sp);
+    if (!t) return 0;
+
+    uint64_t l0_pa = mmu_create_user_as();
+    if (!l0_pa) { task_destroy(t); return 0; }
+    t->ttbr0_pa = l0_pa;
+
+    uint16_t asid = mmu_alloc_asid();
+    if (asid == 0) { task_destroy(t); return 0; }
+    t->asid = asid;
+
+    elf_info_t info;
+    if (!task_load_elf_into(l0_pa, asid, elf, elf_size, &info)) {
+        task_destroy(t);
+        return 0;
+    }
+
+    uint64_t sp, argv_user;
+    if (!task_setup_user_stack(l0_pa, asid, argc, argv, &sp, &argv_user)) {
+        task_destroy(t);
+        return 0;
+    }
+
+    t->heap_end = USER_HEAP_BASE;
+
+    uint64_t *f = (uint64_t *)frame_sp;
+    f[0x000 / 8] = (uint64_t)argc;
+    f[0x008 / 8] = argv_user;
+    f[0x100 / 8] = info.entry;
+    f[0x108 / 8] = SPSR_EL0T_UNMASKED;
+    f[0x110 / 8] = sp;
+
+    t->sp_saved = frame_sp;
+    return t;
+}
+
+task_t *task_create_from_elf(const char *name, const void *elf, uint32_t elf_size) {
+    return create_from_elf_common(name, elf, elf_size, 0, 0);
+}
+
+task_t *task_create_from_elf_ex(const char *name, const void *elf, uint32_t elf_size,
+                                int argc, const char *const *argv)
+{
+    return create_from_elf_common(name, elf, elf_size, argc, argv);
+}
+
+task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
+                       uint64_t parent_frame_sp)
+{
+    if (!parent) return 0;
+
+    task_t *child = (task_t *)kmalloc(sizeof(task_t));
+    if (!child) return 0;
+
+    for (uint64_t i = 0; i < sizeof(task_t); i++) ((uint8_t *)child)[i] = 0;
+    uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint8_t *kstack = (uint8_t *)phys_alloc_pages(kpages);
+    if (!kstack) { kfree(child); return 0; }
+    child->kstack_base = (uint64_t)kstack;
+
+    // Copy task state before rebuilding the child's owned descriptor references.
+    // (struct task_t имеет тривиальные поля, memcpy корректен.)
+    {
+        const uint8_t *s = (const uint8_t *)parent;
+        uint8_t *d = (uint8_t *)child;
+        for (uint64_t i = 0; i < sizeof(task_t); i++) d[i] = s[i];
+    }
+
+    child->kstack_base = (uint64_t)kstack;
+    child->cred = cred_copy(parent->cred);
+    if (!child->cred) {
+        for (uint64_t i = 0; i < kpages; i++)
+            phys_free_page(kstack + i * PAGE_SIZE);
+        kfree(child);
+        return 0;
+    }
+
+    child->id         = g_next_id++;
+    child->state      = TASK_READY;
+    child->next       = 0;
+    task_clear_service_roles(child);
+    child->ttbr0_pa   = new_l0;
+    child->asid       = new_asid;
+    child->parent_id  = parent->id;
+    child->exit_code  = 0;
+
+    // Имя: parent + "c".
+    int nl = 0;
+    while (parent->name[nl] && nl < TASK_NAME_MAX - 2) {
+        child->name[nl] = parent->name[nl];
+        nl++;
+    }
+    child->name[nl++] = 'c';
+    child->name[nl]   = 0;
+
+    fds_init(child->fds);
+    for (int i = 0; i < TASK_MAX_FDS; i++) {
+        child->fds[i] = parent->fds[i];
+        if (!task_fd_retain(&child->fds[i])) {
+            child->fds[i].used = 0;
+            for (int j = 0; j < i; j++) task_fd_release(&child->fds[j]);
+            cred_free(child->cred);
+            for (uint64_t j = 0; j < kpages; j++)
+                phys_free_page(kstack + j * PAGE_SIZE);
+            kfree(child);
+            return 0;
+        }
+    }
+
+    // Kernel-стек: копия frame'а.
+    uint64_t kstack_top = (uint64_t)(kstack + kpages * PAGE_SIZE);
+    uint64_t frame_sp   = (kstack_top - FRAME_SIZE) & ~0xFull;
+
+    uint64_t *cf = (uint64_t *)frame_sp;
+    uint64_t *pf = (uint64_t *)parent_frame_sp;
+    for (int i = 0; i < (int)(FRAME_SIZE / 8); i++) cf[i] = pf[i];
+
+    // Ребёнок видит fork() == 0.
+    cf[0x000 / 8] = 0;
+
+    child->sp_saved = frame_sp;
+    return child;
+}
+// BrainixKernel — physmem.h
+#ifndef BRAINIX_PHYSMEM_H
+#define BRAINIX_PHYSMEM_H
+
+#include <stdint.h>
+
+#define PAGE_SIZE 4096ull
+
+void physmem_init(void);
+
+// Одна страница.
+void  *phys_alloc_page(void);
+void   phys_free_page(void *pa);
+
+// N подряд идущих страниц. Возвращает базовый адрес или NULL.
+// Банки RAM между собой не склеиваются — блок должен уместиться
+// целиком в одном банке.
+void  *phys_alloc_pages(uint64_t n);
+
+// Ref-counting для COW.
+// Каждая страница имеет счётчик ссылок. Обычная аллокация — 1.
+// phys_inc_ref() — увеличить, phys_free_page() — уменьшить,
+// физически освобождает при достижении 0.
+void     phys_inc_ref(void *pa);
+uint16_t phys_get_ref(void *pa);
+
+// Tracks user mappings to prevent writable/executable physical aliases.
+int phys_mapping_add(void *pa, int writable, int executable);
+void phys_mapping_remove(void *pa, int writable, int executable);
+
+uint64_t physmem_total_pages(void);
+uint64_t physmem_free_pages(void);
+
+#endif// BrainixKernel — physmem.c
+// Bitmap-аллокатор. Возвращает KVA-указатели (PA + KERNEL_VA_OFFSET).
+
+#include <stdint.h>
+#include "physmem.h"
+#include "dtb.h"
+#include "mmu.h"
+
+#define MAX_BANKS 4
+#define MAX_PAGES (1024ull * 1024)
+
+typedef struct {
+    uint64_t base;         // PA
+    uint64_t first_page;
+    uint64_t num_pages;
+} bank_t;
+
+static bank_t   g_banks[MAX_BANKS];
+static int      g_num_banks   = 0;
+static uint64_t g_total_pages = 0;
+
+static uint64_t bitmap[MAX_PAGES / 64];
+static uint16_t g_refcount[MAX_PAGES];
+static uint16_t g_writable_mappings[MAX_PAGES];
+static uint16_t g_executable_mappings[MAX_PAGES];
+
+extern char _end;
+
+static inline void bm_set  (uint64_t i) { bitmap[i / 64] |=  (1ull << (i % 64)); }
+static inline void bm_clear(uint64_t i) { bitmap[i / 64] &= ~(1ull << (i % 64)); }
+static inline int  bm_test (uint64_t i) { return (bitmap[i / 64] >> (i % 64)) & 1; }
+
+static uint64_t page_index_of(uint64_t pa);
+
+static int bank_of(uint64_t pa) {
+    for (int i = 0; i < g_num_banks; i++) {
+        uint64_t s = g_banks[i].base;
+        uint64_t e = s + g_banks[i].num_pages * PAGE_SIZE;
+        if (pa >= s && pa < e) return i;
+    }
+    return -1;
+}
+
+static void reserve_range(uint64_t pa_start, uint64_t pa_end) {
+    for (int b = 0; b < g_num_banks; b++) {
+        uint64_t b_start = g_banks[b].base;
+        uint64_t b_end   = b_start + g_banks[b].num_pages * PAGE_SIZE;
+
+        uint64_t s = pa_start > b_start ? pa_start : b_start;
+        uint64_t e = pa_end   < b_end   ? pa_end   : b_end;
+        if (s >= e) continue;
+
+        uint64_t first = g_banks[b].first_page + (s - b_start) / PAGE_SIZE;
+        uint64_t last  = g_banks[b].first_page +
+                         (e - b_start + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (uint64_t i = first; i < last; i++) bm_set(i);
+    }
+}
+
+static uint64_t fdt_size(const void *dtb_kva) {
+    if (!dtb_kva) return 0;
+    const uint8_t *p = (const uint8_t *)dtb_kva;
+    uint32_t magic = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                     ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+    if (magic != 0xD00DFEEDu) return 0;
+    return ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+           ((uint64_t)p[6] << 8)  |  (uint64_t)p[7];
+}
+
+void physmem_init(void) {
+    ram_bank_t dtb_banks[MAX_BANKS];
+    int n = dtb_get_ram_banks(dtb_banks, MAX_BANKS);
+
+    if (n == 0) {
+        dtb_banks[0].base = 0x40000000ull;
+        dtb_banks[0].size = 128ull * 1024 * 1024;
+        n = 1;
+    }
+
+    g_num_banks = 0;
+    g_total_pages = 0;
+
+    for (int i = 0; i < n; i++) {
+        uint64_t pages = dtb_banks[i].size / PAGE_SIZE;
+        if (pages == 0) continue;
+        if (g_total_pages + pages > MAX_PAGES) break;
+
+        g_banks[g_num_banks].base       = dtb_banks[i].base;
+        g_banks[g_num_banks].first_page = g_total_pages;
+        g_banks[g_num_banks].num_pages  = pages;
+
+        g_total_pages += pages;
+        g_num_banks++;
+    }
+
+    for (uint64_t i = 0; i < MAX_PAGES / 64; i++) bitmap[i] = 0;
+    for (uint64_t i = 0; i < MAX_PAGES; i++) {
+        g_refcount[i] = 0;
+        g_writable_mappings[i] = 0;
+        g_executable_mappings[i] = 0;
+    }
+
+    // Kernel image занимает PA [base, _end-PA).
+    // `_end` — high VA. Convert to PA.
+    if (g_num_banks > 0) {
+        uint64_t end_pa = (uint64_t)&_end - KERNEL_VA_OFFSET;
+        reserve_range(g_banks[0].base, end_pa);
+    }
+
+    // DTB занимает PA [dtb_pa, dtb_pa + dsz).
+    const void *dtb_kva = dtb_get_ptr();
+    uint64_t dsz = fdt_size(dtb_kva);
+    if (dsz > 0) {
+        uint64_t dtb_pa = (uint64_t)dtb_kva - KERNEL_VA_OFFSET;
+        reserve_range(dtb_pa, dtb_pa + dsz);
+    }
+}
+
+void *phys_alloc_page(void) {
+    for (uint64_t i = 0; i < g_total_pages; i++) {
+        if (bm_test(i)) continue;
+        bm_set(i);
+
+        g_refcount[i] = 1;
+        g_writable_mappings[i] = 0;
+        g_executable_mappings[i] = 0;
+        for (int b = 0; b < g_num_banks; b++) {
+            if (i < g_banks[b].first_page + g_banks[b].num_pages) {
+                uint64_t off = i - g_banks[b].first_page;
+                uint64_t pa  = g_banks[b].base + off * PAGE_SIZE;
+                return PA_TO_KVA(pa);
+            }
+        }
+    }
+    return 0;
+}
+
+void *phys_alloc_pages(uint64_t n) {
+    if (n == 0 || n > g_total_pages) return 0;
+    if (n == 1) return phys_alloc_page();
+
+    for (int b = 0; b < g_num_banks; b++) {
+        uint64_t first = g_banks[b].first_page;
+        uint64_t count = g_banks[b].num_pages;
+        if (n > count) continue;
+
+        uint64_t run = 0;
+        for (uint64_t i = 0; i < count; i++) {
+            if (bm_test(first + i)) {
+                run = 0;
+                continue;
+            }
+            if (++run != n) continue;
+
+            uint64_t start = i + 1 - n;
+            for (uint64_t k = 0; k < n; k++) {
+                bm_set(first + start + k);
+                g_refcount[first + start + k] = 1;
+                g_writable_mappings[first + start + k] = 0;
+                g_executable_mappings[first + start + k] = 0;
+            }
+            uint64_t pa = g_banks[b].base + start * PAGE_SIZE;
+            return PA_TO_KVA(pa);
+        }
+    }
+    return 0;
+}
+
+void phys_free_page(void *kva) {
+    if (!kva) return;
+    uint64_t pa = (uint64_t)kva - KERNEL_VA_OFFSET;
+    if (pa & (PAGE_SIZE - 1)) return;
+
+    int b = bank_of(pa);
+    if (b < 0) return;
+
+    uint64_t off = (pa - g_banks[b].base) / PAGE_SIZE;
+    uint64_t idx = g_banks[b].first_page + off;
+
+    if (g_refcount[idx] > 1) {
+        g_refcount[idx]--;
+        return;
+    }
+    if (g_writable_mappings[idx] || g_executable_mappings[idx]) return;
+    g_refcount[idx] = 0;
+    bm_clear(idx);
+}
+
+// ------------------------------------------------------------------
+// Ref-counting для COW.
+// ------------------------------------------------------------------
+
+static uint64_t page_index_of(uint64_t pa) {
+    int b = bank_of(pa);
+    if (b < 0) return (uint64_t)-1;
+    uint64_t off = (pa - g_banks[b].base) / PAGE_SIZE;
+    return g_banks[b].first_page + off;
+}
+
+int phys_mapping_add(void *kva, int writable, int executable) {
+    if (!kva || (writable && executable)) return 0;
+    uint64_t pa = (uint64_t)kva - KERNEL_VA_OFFSET;
+    if (pa & (PAGE_SIZE - 1)) return 0;
+    uint64_t idx = page_index_of(pa);
+    if (idx == (uint64_t)-1 || g_refcount[idx] == 0) return 0;
+    if ((writable && g_executable_mappings[idx] != 0) ||
+        (executable && g_writable_mappings[idx] != 0) ||
+        (writable && g_writable_mappings[idx] == UINT16_MAX) ||
+        (executable && g_executable_mappings[idx] == UINT16_MAX)) {
+        return 0;
+    }
+    if (writable) g_writable_mappings[idx]++;
+    if (executable) g_executable_mappings[idx]++;
+    return 1;
+}
+
+void phys_mapping_remove(void *kva, int writable, int executable) {
+    if (!kva || (writable && executable)) return;
+    uint64_t pa = (uint64_t)kva - KERNEL_VA_OFFSET;
+    if (pa & (PAGE_SIZE - 1)) return;
+    uint64_t idx = page_index_of(pa);
+    if (idx == (uint64_t)-1) return;
+    if (writable && g_writable_mappings[idx] != 0)
+        g_writable_mappings[idx]--;
+    if (executable && g_executable_mappings[idx] != 0)
+        g_executable_mappings[idx]--;
+}
+
+void phys_inc_ref(void *kva) {
+    if (!kva) return;
+    uint64_t pa = (uint64_t)kva - KERNEL_VA_OFFSET;
+    if (pa & (PAGE_SIZE - 1)) return;
+    uint64_t idx = page_index_of(pa);
+    if (idx == (uint64_t)-1) return;
+    if (g_refcount[idx] < 0xFFFF) g_refcount[idx]++;
+}
+
+uint16_t phys_get_ref(void *kva) {
+    if (!kva) return 0;
+    uint64_t pa = (uint64_t)kva - KERNEL_VA_OFFSET;
+    if (pa & (PAGE_SIZE - 1)) return 0;
+    uint64_t idx = page_index_of(pa);
+    if (idx == (uint64_t)-1) return 0;
+    return g_refcount[idx];
+}
+
+uint64_t physmem_total_pages(void) { return g_total_pages; }
+
+uint64_t physmem_free_pages(void) {
+    uint64_t free = 0;
+    for (uint64_t i = 0; i < g_total_pages; i++) {
+        if (!bm_test(i)) free++;
+    }
+    return free;
+}// BrainixKernel — mmu.h
+#ifndef BRAINIX_MMU_H
+#define BRAINIX_MMU_H
+
+#include <stdint.h>
+
+// Смещение ядра: KVA = PA + KERNEL_VA_OFFSET (верхняя половина VA).
+#define KERNEL_VA_OFFSET  0xFFFF000000000000ULL
+
+#ifdef MMU_HOST_TEST
+#define PA_TO_KVA(pa)  ((void *)(uintptr_t)(pa))
+#define KVA_TO_PA(kva) ((uint64_t)(uintptr_t)(kva))
+#else
+#define PA_TO_KVA(pa)  ((void *)((uint64_t)(pa) + KERNEL_VA_OFFSET))
+#define KVA_TO_PA(kva) ((uint64_t)(kva) - KERNEL_VA_OFFSET)
+#endif
+
+// User VA layout (нижняя половина, TTBR0).
+#define USER_CODE_BASE    0x0000000000010000ULL
+#define USER_STACK_TOP    0x000000007FFFF000ULL
+#define USER_STACK_SIZE   0x0000000000004000ULL   // 16 KB (4 страницы)
+
+// Верхняя граница user VA. Всё, что выше — kernel VA (TTBR1).
+#define USER_VA_LIMIT     0x0000800000000000ULL
+
+// Heap user-задачи.
+#define USER_HEAP_BASE    0x0000000001000000ULL   // 16 MB
+#define USER_HEAP_MAX     0x0000000040000000ULL   // 1 GB (stack выше)
+
+#define VM_READ  1u
+#define VM_WRITE 2u
+#define VM_EXEC  4u
+
+// ---------- ASID (Address Space ID) ----------
+// 8-битный ASID (TCR_EL1.AS = 0 по умолчанию).
+// Значение 0 зарезервировано для kernel (TTBR0 не используется).
+#define ASID_USER_FIRST  1
+#define ASID_MAX         255
+
+// Выдать новый ASID. Возвращает 0, если исчерпаны.
+uint16_t mmu_alloc_asid(void);
+// После освобождения адресного пространства инвалидирует его TLB-записи
+// и возвращает ASID в пул.
+void mmu_release_asid(uint16_t asid);
+
+// Установить TTBR0 для задачи с заданным ASID. Без TLB flush:
+// записи TLB, помеченные этим ASID, остаются валидными.
+void mmu_switch_ttbr0(uint64_t l0_pa, uint16_t asid);
+
+// Сбросить TLB только для одного ASID.
+void mmu_flush_asid(uint16_t asid);
+
+// Инициализация MMU.
+void mmu_init(void);
+
+// Создаёт пустую L0 для user-задачи. Возвращает PA.
+uint64_t mmu_create_user_as(void);
+// Освобождает пользовательские таблицы страниц и отображённые страницы.
+// Адресное пространство должно быть неактивно.
+void mmu_destroy_user_as(uint64_t l0_pa, uint16_t asid);
+
+// Мапит одну 4 KB страницу в TTBR0 user-задачи.
+// is_code=1 → RX (UXN=0, writable=0). is_code=0 → RW+UXN.
+void mmu_map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
+                       int is_code, uint16_t asid);
+
+// prot: VM_READ | VM_WRITE | VM_EXEC. W^X: EXEC снимает WRITE.
+int mmu_map_user_page_prot(uint64_t l0_pa, uint64_t va, uint64_t pa,
+                           uint32_t prot, uint16_t asid);
+int mmu_unmap_user_page(uint64_t l0_pa, uint64_t va, uint16_t asid);
+// Maps a writable page that remains shared and writable across COW fork.
+int mmu_map_user_shared_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
+                             uint16_t asid);
+
+int  mmu_pan_supported(void);
+void mmu_pan_enable(void);
+void mmu_pan_off(void);
+void mmu_pan_on(void);
+
+// Клонирует user AS: все валидные страницы из src_l0_pa копируются
+// в новые физические страницы и мапятся в dst_l0_pa. Используется fork.
+// Возвращает 1/0.
+int mmu_clone_user_as(uint64_t src_l0_pa, uint64_t dst_l0_pa, uint16_t dst_asid);
+
+// COW-клон: листовые страницы шарим (refcount++), промежуточные
+// таблицы копируем. Обычные writable страницы становятся read-only; shared
+// mappings остаются writable в обоих адресных пространствах.
+//
+// src_asid и dst_asid нужны, чтобы инвалидировать TLB **обоих**
+// процессов: после клона COW PTE родителя стали RO, но его TLB
+// ещё помнит RW — без flush родитель писал бы в общую страницу
+// без fault'а.
+int mmu_clone_user_as_cow(uint64_t src_l0_pa, uint16_t src_asid,
+                          uint64_t dst_l0_pa, uint16_t dst_asid);
+
+// Обработчик Data Abort (write на shared RO page).
+//   ttbr0_pa — AS задачи
+//   asid     — ASID задачи
+//   va       — fault-адрес (FAR_EL1)
+// Возврат 1, если страница разрешена (можно retry). 0 — не COW.
+int mmu_cow_fault(uint64_t ttbr0_pa, uint16_t asid, uint64_t va);
+
+uint64_t mmu_get_empty_l0_pa(void);
+
+#endif// BrainixKernel — ipc.h
+#ifndef BRAINIX_IPC_H
+#define BRAINIX_IPC_H
+
+#include <stdint.h>
+
+#define IPC_MAX             16
+#define IPC_QUEUE_DEPTH     8
+#define IPC_MESSAGE_MAX     256
+
+#define IPC_EAGAIN          (-2)
+
+#define IPC_RIGHT_SEND      0x01
+#define IPC_RIGHT_RECEIVE   0x02
+#define IPC_RIGHT_MAP       0x04
+#define IPC_RIGHT_DELEGATE  0x08
+#define IPC_RIGHT_ALL       (IPC_RIGHT_SEND | IPC_RIGHT_RECEIVE | \
+                             IPC_RIGHT_MAP | IPC_RIGHT_DELEGATE)
+
+#define IPC_TRANSFER_NONE     0
+#define IPC_TRANSFER_ENDPOINT 1
+#define IPC_TRANSFER_INITRD   2
+#define IPC_TRANSFER_BKFS     3
+#define IPC_TRANSFER_VFS      4
+
+#define IPC_FILE_RIGHT_READ     0x01
+#define IPC_FILE_RIGHT_WRITE    0x02
+#define IPC_FILE_RIGHT_DELEGATE 0x04
+#define IPC_FILE_RIGHT_ALL      0x07
+
+int ipc_alloc(void);
+void ipc_abort(int idx);
+void ipc_ref(int idx, uint8_t endpoint);
+void ipc_close(int idx, uint8_t endpoint);
+int ipc_register_vfs_proxy(int idx, uint8_t endpoint, uint8_t rights);
+int ipc_vfs_proxy_rights(int idx, uint8_t endpoint);
+int ipc_send(int idx, uint8_t endpoint, const void *message, uint32_t len);
+int ipc_send_endpoint(int idx, uint8_t endpoint, const void *message,
+                      uint32_t len, int transfer_idx,
+                      uint8_t transfer_endpoint, uint8_t transfer_rights);
+int ipc_send_vfs(int idx, uint8_t endpoint, const void *message,
+                 uint32_t len, int transfer_idx,
+                 uint8_t transfer_endpoint, uint8_t transfer_rights);
+int ipc_send_initrd(int idx, uint8_t endpoint, const void *message,
+                    uint32_t len, uintptr_t file, uint32_t offset,
+                    uint8_t transfer_rights);
+int ipc_send_bkfs(int idx, uint8_t endpoint, const void *message,
+                  uint32_t len, int inode, uint32_t offset,
+                  uint8_t transfer_rights);
+int ipc_peek(int idx, uint8_t endpoint, void *message, uint32_t capacity);
+int ipc_peek_endpoint(int idx, uint8_t endpoint, void *message,
+                      uint32_t capacity, int *transfer_idx,
+                      uint8_t *transfer_endpoint, uint8_t *transfer_rights);
+int ipc_peek_vfs(int idx, uint8_t endpoint, void *message, uint32_t capacity,
+                 int *transfer_idx, uint8_t *transfer_endpoint,
+                 uint8_t *transfer_rights);
+int ipc_peek_initrd(int idx, uint8_t endpoint, void *message,
+                    uint32_t capacity, uintptr_t *file, uint32_t *offset,
+                    uint8_t *transfer_rights);
+int ipc_peek_bkfs(int idx, uint8_t endpoint, void *message,
+                  uint32_t capacity, int *inode, uint32_t *offset,
+                  uint8_t *transfer_rights);
+int ipc_consume(int idx, uint8_t endpoint);
+int ipc_consume_endpoint(int idx, uint8_t endpoint, int *transfer_idx,
+                         uint8_t *transfer_endpoint,
+                         uint8_t *transfer_rights);
+int ipc_consume_vfs(int idx, uint8_t endpoint, int *transfer_idx,
+                    uint8_t *transfer_endpoint, uint8_t *transfer_rights);
+int ipc_consume_initrd(int idx, uint8_t endpoint, uintptr_t *file,
+                       uint32_t *offset, uint8_t *transfer_rights);
+int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,
+                     uint32_t *offset, uint8_t *transfer_rights);
+void *ipc_shared_page(int idx);
+
+#endif
+// BrainixKernel — ipc.c
+
+#include "ipc.h"
+#include "bkfs.h"
+#include "physmem.h"
+
+typedef struct {
+    uint16_t len;
+    int transfer_idx;
+    uint8_t transfer_endpoint;
+    uint8_t transfer_rights;
+    uint8_t transfer_type;
+    uintptr_t transfer_file;
+    int transfer_inode;
+    uint32_t transfer_offset;
+    uint8_t data[IPC_MESSAGE_MAX];
+} ipc_message_t;
+
+typedef struct {
+    uint8_t head;
+    uint8_t count;
+    ipc_message_t messages[IPC_QUEUE_DEPTH];
+} ipc_queue_t;
+
+typedef struct {
+    int used;
+    uint16_t refs[2];
+    uint8_t vfs_proxy_rights[2];
+    ipc_queue_t inbox[2];
+    void *shared_page;
+} ipc_channel_t;
+
+static ipc_channel_t g_channels[IPC_MAX];
+
+static void release_channel(ipc_channel_t *channel) {
+    int released_idx = (int)(channel - g_channels);
+    int transfers[IPC_QUEUE_DEPTH * 2];
+    uint8_t endpoints[IPC_QUEUE_DEPTH * 2];
+    int transfer_count = 0;
+    int inodes[IPC_QUEUE_DEPTH * 2];
+    int inode_count = 0;
+    for (int q = 0; q < 2; q++) {
+        ipc_queue_t *queue = &channel->inbox[q];
+        for (uint8_t i = 0; i < queue->count; i++) {
+            uint8_t slot = (uint8_t)((queue->head + i) % IPC_QUEUE_DEPTH);
+            ipc_message_t *message = &queue->messages[slot];
+            if (message->transfer_type == IPC_TRANSFER_ENDPOINT ||
+                message->transfer_type == IPC_TRANSFER_VFS) {
+                transfers[transfer_count] = message->transfer_idx;
+                endpoints[transfer_count++] = message->transfer_endpoint;
+            } else if (message->transfer_type == IPC_TRANSFER_BKFS) {
+                inodes[inode_count++] = message->transfer_inode;
+            }
+            message->transfer_idx = -1;
+            message->transfer_rights = 0;
+            message->transfer_type = IPC_TRANSFER_NONE;
+            message->transfer_file = 0;
+            message->transfer_inode = -1;
+            message->transfer_offset = 0;
+        }
+    }
+    if (channel->shared_page) phys_free_page(channel->shared_page);
+    channel->shared_page = 0;
+    channel->used = 0;
+    channel->refs[0] = 0;
+    channel->refs[1] = 0;
+    channel->vfs_proxy_rights[0] = 0;
+    channel->vfs_proxy_rights[1] = 0;
+    for (int i = 0; i < transfer_count; i++) {
+        if (transfers[i] != released_idx)
+            ipc_close(transfers[i], endpoints[i]);
+    }
+    for (int i = 0; i < inode_count; i++)
+        bkfs_inode_release(inodes[i]);
+}
+
+static int valid_endpoint(int idx, uint8_t endpoint) {
+    return idx >= 0 && idx < IPC_MAX && endpoint < 2 &&
+           g_channels[idx].used && g_channels[idx].refs[endpoint] != 0;
+}
+
+static int has_transfer_path(int from, int target) {
+    int stack[IPC_MAX];
+    uint8_t seen[IPC_MAX] = {0};
+    int stack_size = 0;
+    stack[stack_size++] = from;
+    seen[from] = 1;
+
+    while (stack_size > 0) {
+        int current = stack[--stack_size];
+        if (current == target) return 1;
+        ipc_channel_t *channel = &g_channels[current];
+        for (int endpoint = 0; endpoint < 2; endpoint++) {
+            ipc_queue_t *queue = &channel->inbox[endpoint];
+            for (uint8_t i = 0; i < queue->count; i++) {
+                uint8_t slot = (uint8_t)((queue->head + i) % IPC_QUEUE_DEPTH);
+                int next = queue->messages[slot].transfer_idx;
+                if (next < 0 || seen[next]) continue;
+                seen[next] = 1;
+                stack[stack_size++] = next;
+            }
+        }
+    }
+    return 0;
+}
+
+int ipc_alloc(void) {
+    for (int i = 0; i < IPC_MAX; i++) {
+        ipc_channel_t *channel = &g_channels[i];
+        if (channel->used) continue;
+
+        void *shared_page = phys_alloc_page();
+        if (!shared_page) return -1;
+        uint8_t *bytes = (uint8_t *)shared_page;
+        for (uint32_t j = 0; j < PAGE_SIZE; j++) bytes[j] = 0;
+
+        channel->used = 1;
+        channel->refs[0] = 0;
+        channel->refs[1] = 0;
+        channel->vfs_proxy_rights[0] = 0;
+        channel->vfs_proxy_rights[1] = 0;
+        channel->shared_page = shared_page;
+        for (int endpoint = 0; endpoint < 2; endpoint++) {
+            channel->inbox[endpoint].head = 0;
+            channel->inbox[endpoint].count = 0;
+            for (int slot = 0; slot < IPC_QUEUE_DEPTH; slot++) {
+                channel->inbox[endpoint].messages[slot].transfer_idx = -1;
+                channel->inbox[endpoint].messages[slot].transfer_type =
+                    IPC_TRANSFER_NONE;
+                channel->inbox[endpoint].messages[slot].transfer_endpoint = 0;
+            }
+        }
+        return i;
+    }
+    return -1;
+}
+
+void ipc_abort(int idx) {
+    if (idx < 0 || idx >= IPC_MAX) return;
+    ipc_channel_t *channel = &g_channels[idx];
+    if (channel->refs[0] == 0 && channel->refs[1] == 0)
+        release_channel(channel);
+}
+
+void ipc_ref(int idx, uint8_t endpoint) {
+    if (idx < 0 || idx >= IPC_MAX || endpoint >= 2 ||
+        !g_channels[idx].used) return;
+    if (g_channels[idx].refs[endpoint] != UINT16_MAX)
+        g_channels[idx].refs[endpoint]++;
+}
+
+void ipc_close(int idx, uint8_t endpoint) {
+    if (idx < 0 || idx >= IPC_MAX || endpoint >= 2) return;
+    ipc_channel_t *channel = &g_channels[idx];
+    if (!channel->used || channel->refs[endpoint] == 0) return;
+
+    channel->refs[endpoint]--;
+    if (channel->refs[0] == 0 && channel->refs[1] == 0)
+        release_channel(channel);
+}
+
+int ipc_register_vfs_proxy(int idx, uint8_t endpoint, uint8_t rights) {
+    if (!valid_endpoint(idx, endpoint) || rights == 0 ||
+        (rights & ~(IPC_FILE_RIGHT_READ | IPC_FILE_RIGHT_WRITE |
+                    IPC_FILE_RIGHT_DELEGATE)) != 0) {
+        return -1;
+    }
+
+    ipc_channel_t *channel = &g_channels[idx];
+    uint8_t peer = (uint8_t)(endpoint ^ 1u);
+    if (channel->vfs_proxy_rights[peer] != 0 &&
+        channel->vfs_proxy_rights[peer] != rights) {
+        return -1;
+    }
+    channel->vfs_proxy_rights[peer] = rights;
+    return 0;
+}
+
+int ipc_vfs_proxy_rights(int idx, uint8_t endpoint) {
+    if (!valid_endpoint(idx, endpoint)) return -1;
+    return g_channels[idx].vfs_proxy_rights[endpoint];
+}
+
+static int send_message(int idx, uint8_t endpoint, const void *message,
+                        uint32_t len, int transfer_idx,
+                        uint8_t transfer_endpoint, uint8_t transfer_rights,
+                        uint8_t transfer_type, uintptr_t transfer_file,
+                        int transfer_inode, uint32_t transfer_offset) {
+    if (!valid_endpoint(idx, endpoint) || !message ||
+        len == 0 || len > IPC_MESSAGE_MAX) {
+        return -1;
+    }
+    if (transfer_type == IPC_TRANSFER_ENDPOINT ||
+        transfer_type == IPC_TRANSFER_VFS) {
+        if (transfer_idx < 0 || transfer_idx == idx ||
+            transfer_endpoint >= 2 ||
+            !valid_endpoint(transfer_idx, transfer_endpoint) ||
+            transfer_rights == 0 ||
+            (transfer_type == IPC_TRANSFER_ENDPOINT &&
+             (transfer_rights & ~IPC_RIGHT_ALL) != 0) ||
+            (transfer_type == IPC_TRANSFER_VFS &&
+             (transfer_rights & ~(IPC_FILE_RIGHT_READ |
+                                  IPC_FILE_RIGHT_WRITE |
+                                  IPC_FILE_RIGHT_DELEGATE)) != 0) ||
+            has_transfer_path(transfer_idx, idx)) return -1;
+    } else if (transfer_type == IPC_TRANSFER_INITRD) {
+        if (transfer_file == 0 || transfer_rights == 0 ||
+            (transfer_rights & ~IPC_FILE_RIGHT_ALL) != 0) return -1;
+    } else if (transfer_type == IPC_TRANSFER_BKFS) {
+        if (transfer_inode < 0 || transfer_rights == 0 ||
+            (transfer_rights & ~IPC_FILE_RIGHT_ALL) != 0) return -1;
+    } else if (transfer_type != IPC_TRANSFER_NONE || transfer_idx >= 0) {
+        return -1;
+    }
+
+    ipc_channel_t *channel = &g_channels[idx];
+    uint8_t peer = (uint8_t)(endpoint ^ 1u);
+    if (channel->refs[peer] == 0) return -1;
+
+    ipc_queue_t *queue = &channel->inbox[peer];
+    if (queue->count == IPC_QUEUE_DEPTH) return IPC_EAGAIN;
+    if ((transfer_type == IPC_TRANSFER_ENDPOINT ||
+         transfer_type == IPC_TRANSFER_VFS) &&
+        g_channels[transfer_idx].refs[transfer_endpoint] == UINT16_MAX)
+        return -1;
+    if (transfer_type == IPC_TRANSFER_BKFS &&
+        bkfs_inode_retain(transfer_inode) != BKFS_OK) return -1;
+
+    uint8_t slot = (uint8_t)((queue->head + queue->count) % IPC_QUEUE_DEPTH);
+    ipc_message_t *entry = &queue->messages[slot];
+    const uint8_t *src = (const uint8_t *)message;
+    for (uint32_t i = 0; i < len; i++) entry->data[i] = src[i];
+    entry->len = (uint16_t)len;
+    entry->transfer_idx = transfer_idx;
+    entry->transfer_endpoint = transfer_endpoint;
+    entry->transfer_rights = transfer_type != IPC_TRANSFER_NONE
+        ? transfer_rights : 0;
+    entry->transfer_type = transfer_type;
+    entry->transfer_file = transfer_file;
+    entry->transfer_inode = transfer_inode;
+    entry->transfer_offset = transfer_offset;
+    if (transfer_type == IPC_TRANSFER_ENDPOINT ||
+        transfer_type == IPC_TRANSFER_VFS)
+        ipc_ref(transfer_idx, transfer_endpoint);
+    queue->count++;
+    return (int)len;
+}
+
+int ipc_send(int idx, uint8_t endpoint, const void *message, uint32_t len) {
+    return send_message(idx, endpoint, message, len, -1, 0, 0,
+                        IPC_TRANSFER_NONE, 0, -1, 0);
+}
+
+int ipc_send_endpoint(int idx, uint8_t endpoint, const void *message,
+                      uint32_t len, int transfer_idx,
+                      uint8_t transfer_endpoint, uint8_t transfer_rights) {
+    if (transfer_idx < 0) return -1;
+    return send_message(idx, endpoint, message, len, transfer_idx,
+                        transfer_endpoint, transfer_rights,
+                        IPC_TRANSFER_ENDPOINT, 0, -1, 0);
+}
+
+int ipc_send_vfs(int idx, uint8_t endpoint, const void *message,
+                 uint32_t len, int transfer_idx,
+                 uint8_t transfer_endpoint, uint8_t transfer_rights) {
+    if (transfer_idx < 0) return -1;
+    return send_message(idx, endpoint, message, len, transfer_idx,
+                        transfer_endpoint, transfer_rights,
+                        IPC_TRANSFER_VFS, 0, -1, 0);
+}
+
+int ipc_send_initrd(int idx, uint8_t endpoint, const void *message,
+                    uint32_t len, uintptr_t file, uint32_t offset,
+                    uint8_t transfer_rights) {
+    return send_message(idx, endpoint, message, len, -1, 0, transfer_rights,
+                        IPC_TRANSFER_INITRD, file, -1, offset);
+}
+
+int ipc_send_bkfs(int idx, uint8_t endpoint, const void *message,
+                  uint32_t len, int inode, uint32_t offset,
+                  uint8_t transfer_rights) {
+    return send_message(idx, endpoint, message, len, -1, 0, transfer_rights,
+                        IPC_TRANSFER_BKFS, 0, inode, offset);
+}
+
+int ipc_peek_endpoint(int idx, uint8_t endpoint, void *message,
+                      uint32_t capacity, int *transfer_idx,
+                      uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint) || !message) return -1;
+
+    ipc_channel_t *channel = &g_channels[idx];
+    ipc_queue_t *queue = &channel->inbox[endpoint];
+    if (queue->count == 0) {
+        return channel->refs[endpoint ^ 1u] == 0 ? 0 : IPC_EAGAIN;
+    }
+
+    ipc_message_t *entry = &queue->messages[queue->head];
+    if (entry->transfer_type == IPC_TRANSFER_INITRD ||
+        entry->transfer_type == IPC_TRANSFER_VFS ||
+        entry->transfer_type == IPC_TRANSFER_BKFS) return -1;
+    if (capacity < entry->len) return -1;
+    uint8_t *dst = (uint8_t *)message;
+    for (uint16_t i = 0; i < entry->len; i++) dst[i] = entry->data[i];
+    if (transfer_idx)
+        *transfer_idx = entry->transfer_type == IPC_TRANSFER_ENDPOINT
+            ? entry->transfer_idx : -1;
+    if (transfer_endpoint)
+        *transfer_endpoint = entry->transfer_endpoint;
+    if (transfer_rights)
+        *transfer_rights = entry->transfer_type == IPC_TRANSFER_ENDPOINT
+            ? entry->transfer_rights : 0;
+    return entry->len;
+}
+
+int ipc_peek_vfs(int idx, uint8_t endpoint, void *message, uint32_t capacity,
+                 int *transfer_idx, uint8_t *transfer_endpoint,
+                 uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint) || !message || !transfer_idx ||
+        !transfer_endpoint || !transfer_rights) return -1;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) {
+        return g_channels[idx].refs[endpoint ^ 1u] == 0 ? 0 : IPC_EAGAIN;
+    }
+
+    ipc_message_t *entry = &queue->messages[queue->head];
+    if (entry->transfer_type != IPC_TRANSFER_VFS ||
+        capacity < entry->len) return -1;
+    for (uint16_t i = 0; i < entry->len; i++)
+        ((uint8_t *)message)[i] = entry->data[i];
+    *transfer_idx = entry->transfer_idx;
+    *transfer_endpoint = entry->transfer_endpoint;
+    *transfer_rights = entry->transfer_rights;
+    return entry->len;
+}
+
+int ipc_peek_initrd(int idx, uint8_t endpoint, void *message,
+                    uint32_t capacity, uintptr_t *file, uint32_t *offset,
+                    uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint) || !message) return -1;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) {
+        return g_channels[idx].refs[endpoint ^ 1u] == 0 ? 0 : IPC_EAGAIN;
+    }
+
+    ipc_message_t *entry = &queue->messages[queue->head];
+    if (entry->transfer_type == IPC_TRANSFER_ENDPOINT ||
+        entry->transfer_type == IPC_TRANSFER_VFS ||
+        entry->transfer_type == IPC_TRANSFER_BKFS ||
+        capacity < entry->len) return -1;
+    uint8_t *dst = (uint8_t *)message;
+    for (uint16_t i = 0; i < entry->len; i++) dst[i] = entry->data[i];
+    if (file) *file = entry->transfer_type == IPC_TRANSFER_INITRD
+        ? entry->transfer_file : 0;
+    if (offset) *offset = entry->transfer_offset;
+    if (transfer_rights)
+        *transfer_rights = entry->transfer_type == IPC_TRANSFER_INITRD
+            ? entry->transfer_rights : 0;
+    return entry->len;
+}
+
+int ipc_peek_bkfs(int idx, uint8_t endpoint, void *message,
+                  uint32_t capacity, int *inode, uint32_t *offset,
+                  uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint) || !message) return -1;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) {
+        return g_channels[idx].refs[endpoint ^ 1u] == 0 ? 0 : IPC_EAGAIN;
+    }
+
+    ipc_message_t *entry = &queue->messages[queue->head];
+    if (entry->transfer_type == IPC_TRANSFER_ENDPOINT ||
+        entry->transfer_type == IPC_TRANSFER_VFS ||
+        entry->transfer_type == IPC_TRANSFER_INITRD ||
+        capacity < entry->len) return -1;
+    uint8_t *dst = (uint8_t *)message;
+    for (uint16_t i = 0; i < entry->len; i++) dst[i] = entry->data[i];
+    if (inode) *inode = entry->transfer_type == IPC_TRANSFER_BKFS
+        ? entry->transfer_inode : -1;
+    if (offset) *offset = entry->transfer_offset;
+    if (transfer_rights)
+        *transfer_rights = entry->transfer_type == IPC_TRANSFER_BKFS
+            ? entry->transfer_rights : 0;
+    return entry->len;
+}
+
+int ipc_peek(int idx, uint8_t endpoint, void *message, uint32_t capacity) {
+    int transfer_idx = -1;
+    int result = ipc_peek_endpoint(idx, endpoint, message, capacity,
+                                   &transfer_idx, 0, 0);
+    return result > 0 && transfer_idx >= 0 ? -1 : result;
+}
+
+int ipc_consume(int idx, uint8_t endpoint) {
+    int transfer_idx = -1;
+    uint8_t transfer_endpoint = 0;
+    int result = ipc_consume_endpoint(idx, endpoint, &transfer_idx,
+                                      &transfer_endpoint, 0);
+    if (result && transfer_idx >= 0)
+        ipc_close(transfer_idx, transfer_endpoint);
+    return result;
+}
+
+int ipc_consume_initrd(int idx, uint8_t endpoint, uintptr_t *file,
+                       uint32_t *offset, uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint)) return 0;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) return 0;
+    ipc_message_t *message = &queue->messages[queue->head];
+    if (message->transfer_type == IPC_TRANSFER_ENDPOINT ||
+        message->transfer_type == IPC_TRANSFER_VFS ||
+        message->transfer_type == IPC_TRANSFER_BKFS) return 0;
+    if (file) *file = message->transfer_type == IPC_TRANSFER_INITRD
+        ? message->transfer_file : 0;
+    if (offset) *offset = message->transfer_offset;
+    if (transfer_rights)
+        *transfer_rights = message->transfer_type == IPC_TRANSFER_INITRD
+            ? message->transfer_rights : 0;
+    message->transfer_idx = -1;
+    message->transfer_endpoint = 0;
+    message->transfer_rights = 0;
+    message->transfer_type = IPC_TRANSFER_NONE;
+    message->transfer_file = 0;
+    message->transfer_inode = -1;
+    message->transfer_offset = 0;
+    queue->head = (uint8_t)((queue->head + 1) % IPC_QUEUE_DEPTH);
+    queue->count--;
+    return 1;
+}
+
+int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,
+                     uint32_t *offset, uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint)) return 0;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) return 0;
+    ipc_message_t *message = &queue->messages[queue->head];
+    if (message->transfer_type == IPC_TRANSFER_ENDPOINT ||
+        message->transfer_type == IPC_TRANSFER_VFS ||
+        message->transfer_type == IPC_TRANSFER_INITRD) return 0;
+    int transferred_inode = message->transfer_type == IPC_TRANSFER_BKFS
+        ? message->transfer_inode : -1;
+    if (inode) *inode = transferred_inode;
+    if (offset) *offset = message->transfer_offset;
+    if (transfer_rights)
+        *transfer_rights = message->transfer_type == IPC_TRANSFER_BKFS
+            ? message->transfer_rights : 0;
+    message->transfer_idx = -1;
+    message->transfer_endpoint = 0;
+    message->transfer_rights = 0;
+    message->transfer_type = IPC_TRANSFER_NONE;
+    message->transfer_file = 0;
+    message->transfer_inode = -1;
+    message->transfer_offset = 0;
+    queue->head = (uint8_t)((queue->head + 1) % IPC_QUEUE_DEPTH);
+    queue->count--;
+    if (transferred_inode >= 0) bkfs_inode_release(transferred_inode);
+    return 1;
+}
+
+int ipc_consume_endpoint(int idx, uint8_t endpoint, int *transfer_idx,
+                         uint8_t *transfer_endpoint,
+                         uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint)) return 0;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) return 0;
+
+    ipc_message_t *message = &queue->messages[queue->head];
+    if (message->transfer_type == IPC_TRANSFER_INITRD ||
+        message->transfer_type == IPC_TRANSFER_VFS ||
+        message->transfer_type == IPC_TRANSFER_BKFS) return 0;
+    if (message->transfer_type == IPC_TRANSFER_ENDPOINT &&
+        (!transfer_idx || !transfer_endpoint)) return 0;
+    if (transfer_idx)
+        *transfer_idx = message->transfer_type == IPC_TRANSFER_ENDPOINT
+            ? message->transfer_idx : -1;
+    if (transfer_endpoint)
+        *transfer_endpoint = message->transfer_endpoint;
+    if (transfer_rights)
+        *transfer_rights = message->transfer_type == IPC_TRANSFER_ENDPOINT
+            ? message->transfer_rights : 0;
+    message->transfer_idx = -1;
+    message->transfer_endpoint = 0;
+    message->transfer_rights = 0;
+    message->transfer_type = IPC_TRANSFER_NONE;
+    message->transfer_file = 0;
+    message->transfer_inode = -1;
+    message->transfer_offset = 0;
+    queue->head = (uint8_t)((queue->head + 1) % IPC_QUEUE_DEPTH);
+    queue->count--;
+    return 1;
+}
+
+int ipc_consume_vfs(int idx, uint8_t endpoint, int *transfer_idx,
+                    uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
+    if (!valid_endpoint(idx, endpoint) || !transfer_idx ||
+        !transfer_endpoint || !transfer_rights) return 0;
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0) return 0;
+
+    ipc_message_t *message = &queue->messages[queue->head];
+    if (message->transfer_type != IPC_TRANSFER_VFS) return 0;
+    *transfer_idx = message->transfer_idx;
+    *transfer_endpoint = message->transfer_endpoint;
+    *transfer_rights = message->transfer_rights;
+    message->transfer_idx = -1;
+    message->transfer_endpoint = 0;
+    message->transfer_rights = 0;
+    message->transfer_type = IPC_TRANSFER_NONE;
+    message->transfer_file = 0;
+    message->transfer_inode = -1;
+    message->transfer_offset = 0;
+    queue->head = (uint8_t)((queue->head + 1) % IPC_QUEUE_DEPTH);
+    queue->count--;
+    return 1;
+}
+
+void *ipc_shared_page(int idx) {
+    if (idx < 0 || idx >= IPC_MAX || !g_channels[idx].used) return 0;
+    return g_channels[idx].shared_page;
+}
+// BrainixKernel — exception.c
+// Обработчик синхронных исключений: SVC, Data/Instruction Abort,
+// recovery для uaccess. Диагностика EL0-fault'ов пишется в UART
+// и (если задача помечена to_window) в ksh-окно.
+
+#include <stdint.h>
+#include "task.h"
+#include "sched.h"
+#include "syscall.h"
+#include "uaccess.h"
+#include "mmu.h"
+#include "ksh.h"
+
+// Флаг: мы внутри syscall_dispatch. Устанавливается в
+// exception_sync_handler на время обработки SVC, чтобы timer IRQ
+// не переключал задачу через sched_yield_from_frame
+// (иначе вложенные frames путаются).
+volatile int g_in_syscall = 0;
+
+extern void uart_puts(const char *s);
+extern void uart_puthex(uint64_t v);
+
+// ============================================================
+// Форматирование диагностики.
+// ============================================================
+
+static int fmt_hex(char *dst, uint64_t v) {
+    static const char hx[] = "0123456789ABCDEF";
+    dst[0] = '0'; dst[1] = 'x';
+    for (int i = 0; i < 16; i++)
+        dst[2 + i] = hx[(v >> (60 - i * 4)) & 0xF];
+    return 18;
+}
+
+static int fmt_str(char *dst, const char *s) {
+    int n = 0;
+    while (s[n]) { dst[n] = s[n]; n++; }
+    return n;
+}
+
+// Decode FSC (DFSC/IFSC) в человекочитаемую строку.
+static const char *fsc_str(uint32_t fsc) {
+    switch (fsc) {
+        case 0x01: return "alignment";
+        case 0x04: return "translation L0";
+        case 0x05: return "translation L1";
+        case 0x06: return "translation L2";
+        case 0x07: return "translation L3";
+        case 0x08: return "access-flag L0";
+        case 0x09: return "access-flag L1";
+        case 0x0A: return "access-flag L2";
+        case 0x0B: return "access-flag L3";
+        case 0x0C: return "permission L0";
+        case 0x0D: return "permission L1";
+        case 0x0E: return "permission L2";
+        case 0x0F: return "permission L3";
+        case 0x10: return "synchronous-external";
+        case 0x11: return "sync-ext tblwalk L0";
+        case 0x13: return "sync-ext tblwalk L2";
+        case 0x15: return "sync-ext tblwalk L1";
+        case 0x17: return "sync-ext tblwalk L3";
+        case 0x21: return "alignment (prefetch)";
+        default:   return "?";
+    }
+}
+
+// [fault] task=NAME kind=W/R far=0x... fsc=... elr=0x...
+// Пишем в UART; если задача to_window — ещё и в ksh-окно.
+static void fault_report(const char *kind, int is_write,
+                         uint64_t esr, uint64_t far, uint64_t elr)
+{
+    char buf[256];
+    int n = 0;
+
+    n += fmt_str(buf + n, "\n[fault] ");
+
+    task_t *cur = sched_current();
+    if (cur) {
+        n += fmt_str(buf + n, "task=");
+        n += fmt_str(buf + n, cur->name);
+        n += fmt_str(buf + n, " ");
+    }
+
+    n += fmt_str(buf + n, kind);
+    n += fmt_str(buf + n, is_write ? " W" : " R");
+
+    n += fmt_str(buf + n, " far="); n += fmt_hex(buf + n, far);
+    n += fmt_str(buf + n, " fsc=");
+    n += fmt_str(buf + n, fsc_str((uint32_t)(esr & 0x3F)));
+    n += fmt_str(buf + n, " elr="); n += fmt_hex(buf + n, elr);
+    n += fmt_str(buf + n, "\n");
+    buf[n] = 0;
+
+    uart_puts(buf);
+
+    if (cur && cur->to_window) {
+        ksh_out_write(buf, (uint32_t)n);
+        ksh_out_flush_partial();
+    }
+}
+
+// ============================================================
+// Main handler.
+// ============================================================
+
+uint64_t exception_sync_handler(uint64_t sp) {
+    uint64_t esr, elr, spsr, far = 0;
+    __asm__ volatile("mrs %0, esr_el1"  : "=r"(esr));
+    __asm__ volatile("mrs %0, elr_el1"  : "=r"(elr));
+    __asm__ volatile("mrs %0, spsr_el1" : "=r"(spsr));
+    __asm__ volatile("mrs %0, far_el1"  : "=r"(far));
+
+    uint32_t ec = (uint32_t)((esr >> 26) & 0x3F);
+    int from_el0 = ((spsr & 0xF) == 0);
+
+    // ---------- SVC (syscall) ----------
+    if (ec == 0x15) {
+        if (from_el0) {
+            g_in_syscall = 1;
+            uint64_t r = syscall_dispatch(sp);
+            g_in_syscall = 0;
+            return r;
+        }
+        // SVC из EL1 (kernel_yield).
+        return sched_yield_from_frame(sp);
+    }
+
+    // ---------- Data Abort из EL1 во время uaccess — recovery ----------
+    if (ec == 0x25 && !from_el0 && __uaccess_active) {
+        if (far >= __uaccess_start && far < __uaccess_end) {
+            if ((esr & 0x3F) == 0x0F && ((esr >> 6) & 1)) {
+                task_t *cur = sched_current();
+                if (cur && cur->ttbr0_pa &&
+                    mmu_cow_fault(cur->ttbr0_pa, cur->asid, far)) {
+                    return sp;
+                }
+            }
+            __uaccess_active = 0;
+            uint64_t *f = (uint64_t *)sp;
+            f[0x100 / 8] = __uaccess_recovery_elr;
+            return sp;
+        }
+    }
+
+    // ---------- Data Abort из EL0 ----------
+    if (ec == 0x24 && from_el0) {
+        uint32_t fsc = (uint32_t)(esr & 0x3F);
+        int is_write = (int)((esr >> 6) & 1);
+
+        // COW — только на write-fault уровня permission L3 (FSC=0x0F).
+        // На любом другом FSC не пытаемся: mmu_cow_fault может вернуть 1
+        // без реального изменения PTE, и мы уйдём в бесконечный retry.
+        if (is_write && fsc == 0x0F) {
+            task_t *cur = sched_current();
+            if (cur && mmu_cow_fault(cur->ttbr0_pa, cur->asid, far)) {
+                return sp;   // retry инструкции
+            }
+        }
+
+        fault_report("Data", is_write, esr, far, elr);
+        task_t *cur = sched_current();
+        if (cur) {
+            cur->exit_code = 0xDEAD0000ULL | fsc;
+            cur->state     = TASK_DEAD;
+            sched_reparent_children(cur->id);
+        }
+        return sched_yield_from_frame(sp);
+    }
+
+    // ---------- Instruction Abort из EL0 ----------
+    if (ec == 0x20 && from_el0) {
+        fault_report("Instr", 0, esr, far, elr);
+        task_t *cur = sched_current();
+        if (cur) {
+            cur->exit_code = 0xDEAD0000ULL | (esr & 0x3F);
+            cur->state     = TASK_DEAD;
+            sched_reparent_children(cur->id);
+        }
+        return sched_yield_from_frame(sp);
+    }
+
+    // ---------- Прочее из EL0 — тоже убиваем, но логируем ----------
+    if (from_el0) {
+        fault_report("Other", 0, esr, far, elr);
+        task_t *cur = sched_current();
+        if (cur) {
+            cur->exit_code = 0xDEAD0000ULL | ec;
+            cur->state     = TASK_DEAD;
+            sched_reparent_children(cur->id);
+        }
+        return sched_yield_from_frame(sp);
+    }
+
+    // ---------- Fault из ядра — panic ----------
+    {
+        char buf[256];
+        int n = 0;
+        n += fmt_str(buf + n, "\n[kernel fault] EC="); n += fmt_hex(buf + n, ec);
+        n += fmt_str(buf + n, " ESR="); n += fmt_hex(buf + n, esr);
+        n += fmt_str(buf + n, " ELR="); n += fmt_hex(buf + n, elr);
+        n += fmt_str(buf + n, " FAR="); n += fmt_hex(buf + n, far);
+        n += fmt_str(buf + n, "\n[halted]\n");
+        buf[n] = 0;
+        uart_puts(buf);
+    }
+    for (;;) __asm__ volatile("wfe");
+}// BrainixKernel kernel — boot stub + diagnostics.
+//
+// Печатает цифры в UART0 по мере продвижения:
+//   1 — _start
+//   2 — EL2 detected (drop на EL1)
+//   3 — EL1 entry
+//   4 — SP set (boot stack)
+//   5 — MMU on (всё ещё low VA)
+//   6 — high_entry (PC = high VA)
+//   S — SP переключён на high VA стек
+//   7 — BSS cleared
+//   8 — перед mmu_init
+//   9 — после mmu_init
+//   X — сразу после mmu_init (маркер)
+//   Y — до ldr x1, =kernel_main
+//   Z — перед br x1
+//
+// ВАЖНО: до mmu_init TTBR0 = boot_l0 (identity map), поэтому PUTC
+// пишет в UART по low VA 0x09000000. После mmu_init TTBR0 = l0_empty
+// (пустая таблица для user-AS), поэтому low VA недоступен везде,
+// включая старый SP=boot_stack_top. Поэтому SP переключаем на high
+// VA __stack_top сразу в high_entry.
+//
+// ВАЖНО #2: PUTCH клобберит x1 и x2. Не размещайте между
+//   ldr x1, =addr
+//   br  x1
+// без перезагрузки x1 после последнего PUTCH.
+
+.section .boot.head, "ax"
+.global _start
+.global exception_vectors
+.global jump_to_frame
+.extern kernel_main
+.extern exception_sync_handler
+.extern irq_handler
+.extern mmu_init
+
+// UART через low VA. Работает ТОЛЬКО пока TTBR0 = boot_l0.
+.macro PUTC ch
+    movz x1, #0x0900, lsl #16
+    mov  w2, #\ch
+    str  w2, [x1]
+.endm
+
+// UART через high VA (TTBR1). Клобберит x1 и x2.
+.macro PUTCH ch
+    movz x1, #0x0900, lsl #16
+    movk x1, #0xFFFF, lsl #48
+    mov  w2, #\ch
+    str  w2, [x1]
+.endm
+
+.macro VEC target
+    b   \target
+    .balign 0x80
+.endm
+
+.macro SAVE_FULL_FRAME
+    sub sp, sp, #0x120
+    stp x0,  x1,  [sp, #0x00]
+    stp x2,  x3,  [sp, #0x10]
+    stp x4,  x5,  [sp, #0x20]
+    stp x6,  x7,  [sp, #0x30]
+    stp x8,  x9,  [sp, #0x40]
+    stp x10, x11, [sp, #0x50]
+    stp x12, x13, [sp, #0x60]
+    stp x14, x15, [sp, #0x70]
+    stp x16, x17, [sp, #0x80]
+    stp x18, x19, [sp, #0x90]
+    stp x20, x21, [sp, #0xA0]
+    stp x22, x23, [sp, #0xB0]
+    stp x24, x25, [sp, #0xC0]
+    stp x26, x27, [sp, #0xD0]
+    stp x28, x29, [sp, #0xE0]
+    str x30,      [sp, #0xF0]
+    mrs x0, elr_el1
+    mrs x1, spsr_el1
+    stp x0, x1,   [sp, #0x100]
+    mrs x0, sp_el0
+    str x0,       [sp, #0x110]
+.endm
+
+.macro RESTORE_FULL_FRAME
+    ldr x0,       [sp, #0x110]
+    msr sp_el0, x0
+    ldp x0, x1,   [sp, #0x100]
+    msr elr_el1, x0
+    msr spsr_el1, x1
+    ldr x30,      [sp, #0xF0]
+    ldp x28, x29, [sp, #0xE0]
+    ldp x26, x27, [sp, #0xD0]
+    ldp x24, x25, [sp, #0xC0]
+    ldp x22, x23, [sp, #0xB0]
+    ldp x20, x21, [sp, #0xA0]
+    ldp x18, x19, [sp, #0x90]
+    ldp x16, x17, [sp, #0x80]
+    ldp x14, x15, [sp, #0x70]
+    ldp x12, x13, [sp, #0x60]
+    ldp x10, x11, [sp, #0x50]
+    ldp x8,  x9,  [sp, #0x40]
+    ldp x6,  x7,  [sp, #0x30]
+    ldp x4,  x5,  [sp, #0x20]
+    ldp x2,  x3,  [sp, #0x10]
+    ldp x0,  x1,  [sp, #0x00]
+    add sp, sp, #0x120
+.endm
+
+// ============================================================
+_start:
+    mov  x19, x0                // save DTB PA
+
+    mrs x0, CurrentEL
+    lsr x0, x0, #2
+    cmp x0, #2
+    b.lt el1_boot
+
+    // EL2 → EL1 drop.
+    mov x0, #0x80000000
+    msr hcr_el2, x0
+    mov x0, #3
+    msr cnthctl_el2, x0
+    mov x0, #0x3C5
+    msr spsr_el2, x0
+    adr x0, el1_boot
+    msr elr_el2, x0
+    isb
+    eret
+
+el1_boot:
+    msr daifset, #0xF
+
+    // Временный стек в .boot (low VA). Используется только до
+    // момента входа в high_entry.
+    adr x0, boot_stack_top
+    mov sp, x0
+
+    bl  boot_mmu_setup
+
+    ldr x0, =high_entry
+    br  x0
+
+// ============================================================
+// boot_mmu_setup — минимальная MMU: 1GB блоки, TTBR0 = TTBR1.
+// ============================================================
+boot_mmu_setup:
+    movz x0, #0xFF
+    msr mair_el1, x0
+
+    ldr x0, =0x2B5103510
+    msr tcr_el1, x0
+
+    adr x0, boot_l0
+    msr ttbr0_el1, x0
+    msr ttbr1_el1, x0
+
+    dsb sy
+    isb
+
+    mrs x0, sctlr_el1
+    orr x0, x0, #1
+    orr x0, x0, #(1 << 2)
+    orr x0, x0, #(1 << 12)
+    msr sctlr_el1, x0
+    isb
+    ret
+
+// ============================================================
+// Boot BSS: временный стек. До high_entry используется для
+// bl boot_mmu_setup (C-вызовов нет, но BL сохраняет x30 в LR,
+// не в стек — так что стек тут только на всякий случай).
+// ============================================================
+.section .boot.bss, "aw", @nobits
+.align 12
+boot_stack_bottom:
+    .skip 4096
+boot_stack_top:
+
+// ============================================================
+// Boot data: page tables.
+// ============================================================
+.section .boot.data, "aw"
+.align 12
+.global boot_l0
+boot_l0:
+    .quad boot_l1 + 3
+    .rept 511
+    .quad 0
+    .endr
+
+.align 12
+.global boot_l1
+boot_l1:
+    // [0, 1GB): Device nGnRnE, PA=0, PXN=1, UXN=1, AttrIdx=1
+    .quad 0x0060000000000405
+    // [1GB, 2GB): Normal WB, PA=0x40000000, PXN=0, UXN=1, SH=Inner
+    .quad 0x0040000040000701
+    // [2GB, 3GB): Normal WB, PA=0x80000000, PXN=1, UXN=1, SH=Inner
+    .quad 0x0060000080000701
+    // [3GB, 4GB): Normal WB, PA=0xC0000000, PXN=1, UXN=1, SH=Inner
+    .quad 0x00600000C0000701
+    .rept 508
+    .quad 0
+    .endr
+
+// ============================================================
+// Main kernel: .text (VMA = high).
+// ============================================================
+.section .text, "ax"
+
+high_entry:
+
+    // *** КРИТИЧНО ***
+    // Переключаем SP на high VA стек из .stack (linker.ld).
+    // До mmu_init этот стек в TTBR1 по адресу __stack_top, и
+    // до mmu_init он нам не нужен. После mmu_init TTBR0 = l0_empty,
+    // и старый low VA SP становится недоступным — первое же
+    // сохранение в стек (stp в прологе kernel_main) даст
+    // Data Abort.
+    ldr x0, =__stack_top
+    mov sp, x0
+
+    ldr x0, =exception_vectors
+    msr vbar_el1, x0
+    isb
+
+    // Обнуляем .bss (high VA).
+    ldr x0, =__bss_start
+    ldr x1, =__bss_end
+    mov x2, #0
+1:  cmp x0, x1
+    b.hs 2f
+    str x2, [x0], #8
+    b 1b
+2:
+
+    msr daifclr, #0xF
+
+
+    bl  mmu_init
+    // После этой точки TTBR0 = l0_empty. Low VA MMIO недоступен.
+    // SP уже high VA — все push/pop работают через TTBR1.
+
+
+    mov x0, x19
+    ldr x1, =kernel_main
+    ldr x1, =kernel_main        // перезагрузка x1 (PUTCH клобберит x1)
+    br  x1
+
+hang:
+    dsb sy
+    wfe
+    b hang
+
+.p2align 11
+exception_vectors:
+    VEC vec_sync
+    VEC vec_irq
+    VEC vec_fiq
+    VEC vec_serror
+    VEC vec_sync
+    VEC vec_irq
+    VEC vec_fiq
+    VEC vec_serror
+    VEC vec_sync
+    VEC vec_irq
+    VEC vec_fiq
+    VEC vec_serror
+    VEC vec_sync
+    VEC vec_irq
+    VEC vec_fiq
+    VEC vec_serror
+
+vec_sync:
+    SAVE_FULL_FRAME
+    mov x0, sp
+    bl exception_sync_handler
+    mov sp, x0
+    RESTORE_FULL_FRAME
+    eret
+
+vec_irq:
+    SAVE_FULL_FRAME
+    mov x0, sp
+    bl irq_handler
+    mov sp, x0
+    RESTORE_FULL_FRAME
+    eret
+
+vec_fiq:
+    dsb sy
+    wfe
+    b vec_fiq
+vec_serror:
+    dsb sy
+    wfe
+    b vec_serror
+
+jump_to_frame:
+    mov sp, x0
+    RESTORE_FULL_FRAME
+    eret// BrainixKernel — switch.S
+// context_switch(task_t *prev, task_t *next)
+//
+// Сохраняет callee-saved регистры (x19..x30, sp) в prev и
+// восстанавливает их из next. Если prev == NULL — только загрузка.
+//
+// Layout task_t (см. task.h):
+//   offset 0   : x19
+//   offset 8   : x20
+//   ...
+//   offset 72  : x27
+//   offset 80  : x28
+//   offset 88  : fp (x29)
+//   offset 96  : lr (x30)
+//   offset 104 : sp
+
+.section .text
+.global context_switch
+context_switch:
+    cbz x0, 1f
+
+    // Сохранить callee-saved в prev (x0)
+    stp x19, x20, [x0, #0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    mov x2, sp
+    str x2,       [x0, #96]
+
+1:
+    // Восстановить из next (x1)
+    ldp x19, x20, [x1, #0]
+    ldp x21, x22, [x1, #16]
+    ldp x23, x24, [x1, #32]
+    ldp x25, x26, [x1, #48]
+    ldp x27, x28, [x1, #64]
+    ldp x29, x30, [x1, #80]
+    ldr x2,       [x1, #96]
+    mov sp, x2
+
+    ret

@@ -6,12 +6,25 @@
 #include "sched.h"
 #include "task.h"
 #include "mmu.h"
+#include "spinlock.h"
+
+static spinlock_t sched_lock = SPINLOCK_INIT;
 
 
 static task_t *g_head    = 0;
 static task_t *g_current = 0;
 static uint64_t g_reaper_id;
-extern volatile int g_in_syscall;
+extern volatile int g_in_syscall[4];
+
+static inline int get_cpu_id(void) {
+#ifdef SCHED_HOST_TEST
+    return 0; // Имитация одноядерной системы для хост-тестов
+#else
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return (int)(mpidr & 0xFF);
+#endif
+}
 
 static task_t *find_task(uint64_t id) {
     if (!g_head || id == 0) return 0;
@@ -26,15 +39,17 @@ static task_t *find_task(uint64_t id) {
 
 void sched_add(task_t *t) {
     if (!t) return;
-    if (!g_head) { g_head = t; t->next = t; return; }
+    spinlock_lock(&sched_lock);
+    if (!g_head) { g_head = t; t->next = t; spinlock_unlock(&sched_lock); return; }
 
     task_t *p = g_head;
     while (p->next != g_head) p = p->next;
     p->next = t;
     t->next = g_head;
+    spinlock_unlock(&sched_lock);
 }
 
-int sched_remove(task_t *t) {
+static int sched_remove_unlocked(task_t *t) {
     if (!t || !g_head || t == g_current) return 0;
 
     task_t *prev = g_head;
@@ -45,6 +60,14 @@ int sched_remove(task_t *t) {
     prev->next = t->next;
     t->next = 0;
     return 1;
+}
+
+int sched_remove(task_t *t) {
+    if (!t || !g_head || t == g_current) return 0;
+    spinlock_lock(&sched_lock);
+    int result = sched_remove_unlocked(t);
+    spinlock_unlock(&sched_lock);
+    return result;
 }
 
 int sched_set_reaper(task_t *t) {
@@ -87,7 +110,7 @@ static void reap_dead_orphans(task_t *exclude) {
         task_t *next = p->next;
         if (p != exclude && p->state == TASK_DEAD && p->parent_id == 0) {
             sched_reparent_children(p->id);
-            if (sched_remove(p)) task_destroy(p);
+            if (sched_remove_unlocked(p)) task_destroy(p);
         }
         p = next;
     }
@@ -106,10 +129,14 @@ static task_t *pick_next(void) {
 }
 
 uint64_t sched_yield_from_frame(uint64_t sp) {
+    spinlock_lock(&sched_lock);
     task_t *prev = g_current;
-    if (!prev) return sp;
+    if (!prev) {
+        spinlock_unlock(&sched_lock);
+        return sp;
+    }
 
-    if (g_in_syscall) reap_dead_orphans(prev);
+    if (g_in_syscall[get_cpu_id()]) reap_dead_orphans(prev);
     task_t *next = pick_next();
     if (!next || next == prev) return sp;
 
@@ -130,7 +157,9 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
     if (next->state != TASK_DEAD && next->state != TASK_BLOCKED)
         next->state = TASK_RUNNING;
 
-    return next->sp_saved;
+    uint64_t next_sp = next->sp_saved;
+    spinlock_unlock(&sched_lock);
+    return next_sp;
 }
 
 uint64_t sched_block_retry(uint64_t sp) {
@@ -149,12 +178,17 @@ uint64_t sched_block_retry(uint64_t sp) {
 }
 
 void sched_wake_blocked(void) {
-    if (!g_head) return;
+    spinlock_lock(&sched_lock);
+    if (!g_head) {
+        spinlock_unlock(&sched_lock);
+        return;
+    }
     task_t *p = g_head;
     do {
         if (p->state == TASK_BLOCKED) p->state = TASK_READY;
         p = p->next;
     } while (p != g_head);
+    spinlock_unlock(&sched_lock);
 }
 
 void sched_start(void) {

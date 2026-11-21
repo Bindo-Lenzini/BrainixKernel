@@ -5,6 +5,9 @@
 #include "physmem.h"
 #include "dtb.h"
 #include "mmu.h"
+#include "spinlock.h"
+
+static spinlock_t phys_lock = SPINLOCK_INIT;
 
 #define MAX_BANKS 4
 #define MAX_PAGES (1024ull * 1024)
@@ -117,6 +120,7 @@ void physmem_init(void) {
 }
 
 void *phys_alloc_page(void) {
+    spinlock_lock(&phys_lock);
     for (uint64_t i = 0; i < g_total_pages; i++) {
         if (bm_test(i)) continue;
         bm_set(i);
@@ -128,10 +132,12 @@ void *phys_alloc_page(void) {
             if (i < g_banks[b].first_page + g_banks[b].num_pages) {
                 uint64_t off = i - g_banks[b].first_page;
                 uint64_t pa  = g_banks[b].base + off * PAGE_SIZE;
+                spinlock_unlock(&phys_lock);
                 return PA_TO_KVA(pa);
             }
         }
     }
+    spinlock_unlock(&phys_lock);
     return 0;
 }
 
@@ -177,13 +183,19 @@ void phys_free_page(void *kva) {
     uint64_t off = (pa - g_banks[b].base) / PAGE_SIZE;
     uint64_t idx = g_banks[b].first_page + off;
 
+    spinlock_lock(&phys_lock);
     if (g_refcount[idx] > 1) {
         g_refcount[idx]--;
+        spinlock_unlock(&phys_lock);
         return;
     }
-    if (g_writable_mappings[idx] || g_executable_mappings[idx]) return;
+    if (g_writable_mappings[idx] || g_executable_mappings[idx]) {
+        spinlock_unlock(&phys_lock);
+        return;
+    }
     g_refcount[idx] = 0;
     bm_clear(idx);
+    spinlock_unlock(&phys_lock);
 }
 
 // ------------------------------------------------------------------

@@ -41,6 +41,7 @@ kernel-security focus.
 - [Build and run](#build-and-run)
 - [Testing and CI](#testing-and-ci)
 - [Security status and limitations](#security-status-and-limitations)
+- [Syscall authorization matrix](./SYSCALL-AUTHORIZATION.md)
 - [Roadmap](#roadmap)
 - [Project layout](#project-layout)
 - [License](#license)
@@ -312,6 +313,20 @@ files. The service runs with the default unprivileged user credentials.
 - Add host tests for completion metadata and framebuffer layout boundaries.
   They do not emulate a faulty GPU or test DMA cancellation.
 
+### 2026-11-04 — syscall authorization matrix and console capability check
+
+- Document the authorization rule for every implemented syscall and the
+  kernel resources it reaches in `SYSCALL-AUTHORIZATION.md`.
+- Bind user-task stdin/stdout routing to the explicit console IPC endpoint
+  rights inherited through the task's descriptor table. A user task without
+  the endpoint can no longer consume global console input or write through
+  the console syscall path.
+- Clear kernel-assigned console-server and VFS-backend roles on `fork` and
+  `exec`; window output context is retained, but it no longer bypasses stdin
+  authorization.
+- Add a QEMU user-space regression that closes the inherited console endpoint
+  in a child and verifies both stdin and stdout are denied.
+
 ## Build and run
 
 ### Requirements
@@ -415,6 +430,13 @@ certification.
   credentials. Low-level BKFS sector/inode APIs remain trusted kernel
   interfaces; UI code must use the credential-checked high-level operations.
 - Credential and capability enforcement across syscalls remains partial.
+- The syscall authorization inventory is documented in
+  [SYSCALL-AUTHORIZATION.md](./SYSCALL-AUTHORIZATION.md); it is an audit aid,
+  not proof that each path is complete or that the kernel has a complete
+  object-capability model.
+- Network socket syscalls currently authorize through descriptor ownership
+  only. There is no per-task network capability, privileged-port boundary,
+  destination policy, inbound firewall, or traffic quota.
 - Address spaces, kernel stacks, credentials, and inherited descriptors are
   reclaimed when a parent reaps a dead child. Orphaned tasks are reparented to
   the registered user-shell reaper; if no live reaper exists, dead parentless

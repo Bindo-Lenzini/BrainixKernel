@@ -100,6 +100,20 @@ static int bkfs_access_allowed(task_t *task, int inode, int want) {
     return cred_may_access(task->cred, mode, uid, gid, want);
 }
 
+static int task_has_console_right(const task_t *task, uint8_t right) {
+    if (!task || g_console_ipc_idx < 0) return 0;
+    for (int i = 0; i < TASK_MAX_FDS; i++) {
+        const task_fd_t *descriptor = &task->fds[i];
+        if (descriptor->used && descriptor->src == TFD_IPC &&
+            descriptor->ipc_idx == g_console_ipc_idx &&
+            descriptor->ipc_endpoint == CONSOLE_IPC_ENDPOINT &&
+            (descriptor->ipc_rights & right) == right) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // ------------------------------------------------------------------
 // write
 // ------------------------------------------------------------------
@@ -110,11 +124,16 @@ static uint64_t sys_write(int fd, const void *user_buf, size_t len) {
 
     // fd 1/2 без override — идут в UART или ksh.
     if (!f && (fd == 1 || fd == 2)) {
+        task_t *cur = sched_current();
+        if (cur && cur->ttbr0_pa && !cur->to_window &&
+            !cur->console_server &&
+            !task_has_console_right(cur, IPC_RIGHT_SEND)) {
+            return (uint64_t)-1;
+        }
         if (len > KIO_BUF) len = KIO_BUF;
         uint8_t kbuf[KIO_BUF];
         if (copy_from_user(kbuf, user_buf, len) < 0) return (uint64_t)-1;
 
-        task_t *cur = sched_current();
         if (cur && cur->to_window) {
             ksh_out_write((const char *)kbuf, (uint32_t)len);
         } else if (g_console_ipc_idx >= 0 && cur &&
@@ -191,9 +210,13 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
 
     // fd 0 без override — UART.
     if (!f && fd == 0) {
+        task_t *cur = sched_current();
+        if (cur && cur->ttbr0_pa && !cur->console_server &&
+            !task_has_console_right(cur, IPC_RIGHT_RECEIVE)) {
+            return (uint64_t)-1;
+        }
         if (len > KIO_BUF) len = KIO_BUF;
         uint8_t kbuf[KIO_BUF];
-        task_t *cur = sched_current();
         if (g_console_ipc_idx >= 0 && cur && !cur->console_server &&
             !cur->to_window) {
             uint32_t capacity = (uint32_t)len;
@@ -1228,7 +1251,7 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     cur->ttbr0_pa = new_l0;
     cur->asid     = new_asid;
     cur->heap_end = USER_HEAP_BASE;
-    cur->vfs_backend = 0;
+    task_clear_service_roles(cur);
 
     mmu_switch_ttbr0(new_l0, new_asid);
 

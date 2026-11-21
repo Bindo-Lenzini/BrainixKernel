@@ -20,6 +20,26 @@ static int exec_rejects_bad_argv(char *const *argv) {
     return status == 42;
 }
 
+static int console_stdio_requires_capability(void) {
+    int child = fork();
+    if (child == 0) {
+        char byte = 0;
+        int close_result = close(3);
+        long read_result = close_result == 0 ? read(0, &byte, 1) : 0;
+        long write_result = close_result == 0 ? write(1, "x", 1) : 0;
+        exit(close_result == 0 && read_result == -1 && write_result == -1
+                 ? 42 : 43);
+    }
+    if (child < 0) return 0;
+
+    int status = IPC_EAGAIN;
+    while (status == IPC_EAGAIN) {
+        status = wait(child);
+        if (status == IPC_EAGAIN) yield();
+    }
+    return status == 42;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--vfs-read-fd") == 0) {
         int fd = atoi(argv[2]);
@@ -48,6 +68,13 @@ int main(int argc, char **argv) {
         puts("[cred] unprivileged identity OK");
     } else {
         puts("[cred] unexpected user identity");
+        failures++;
+    }
+
+    if (console_stdio_requires_capability()) {
+        puts("[console] stdin/stdout require the inherited IPC capability");
+    } else {
+        puts("[console] stdio was available without its IPC capability");
         failures++;
     }
 

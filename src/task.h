@@ -87,6 +87,12 @@ typedef struct task {
     struct cred  *cred;
 } task_t;
 
+static inline void task_clear_service_roles(task_t *task) {
+    if (!task) return;
+    task->console_server = 0;
+    task->vfs_backend = 0;
+}
+
 task_t *task_create(const char *name, void (*fn)(void));
 task_t *task_create_user(const char *name, const void *code, unsigned long code_size);
 task_t *task_create_from_elf(const char *name, const void *elf, uint32_t elf_size);

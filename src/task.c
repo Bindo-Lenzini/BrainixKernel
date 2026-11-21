@@ -64,7 +64,7 @@ static task_t *alloc_task(const char *name,
     if (!kstack_kva) { cred_free(t->cred); kfree(t); return 0; }
 
     copy_name(t, name);
-    t->id         = g_next_id++;
+    t->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
     t->state      = TASK_READY;
     t->next       = 0;
     t->to_window  = 0;
@@ -460,39 +460,35 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     task_t *child = (task_t *)kmalloc(sizeof(task_t));
     if (!child) return 0;
 
+    // 1. Чистая инициализация (никаких memcpy всей структуры!)
     for (uint64_t i = 0; i < sizeof(task_t); i++) ((uint8_t *)child)[i] = 0;
+    
     uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
     uint8_t *kstack = (uint8_t *)phys_alloc_pages(kpages);
     if (!kstack) { kfree(child); return 0; }
-    child->kstack_base = (uint64_t)kstack;
 
-    // Copy task state before rebuilding the child's owned descriptor references.
-    // (struct task_t имеет тривиальные поля, memcpy корректен.)
-    {
-        const uint8_t *s = (const uint8_t *)parent;
-        uint8_t *d = (uint8_t *)child;
-        for (uint64_t i = 0; i < sizeof(task_t); i++) d[i] = s[i];
-    }
-
-    child->kstack_base = (uint64_t)kstack;
     child->cred = cred_copy(parent->cred);
     if (!child->cred) {
-        for (uint64_t i = 0; i < kpages; i++)
-            phys_free_page(kstack + i * PAGE_SIZE);
+        for (uint64_t i = 0; i < kpages; i++) phys_free_page(kstack + i * PAGE_SIZE);
         kfree(child);
         return 0;
     }
 
-    child->id         = g_next_id++;
+    // 2. Явное копирование только нужных полей
+    child->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
     child->state      = TASK_READY;
     child->next       = 0;
-    child->vfs_backend = 0;
+    child->kstack_base = (uint64_t)kstack;
     child->ttbr0_pa   = new_l0;
     child->asid       = new_asid;
     child->parent_id  = parent->id;
     child->exit_code  = 0;
+    child->heap_end   = parent->heap_end;
+    child->to_window  = parent->to_window;
+    child->console_server = 0; // Сбрасываем роли, наследовать их опасно
+    child->vfs_backend = 0;
 
-    // Имя: parent + "c".
+    // Имя: parent + "c"
     int nl = 0;
     while (parent->name[nl] && nl < TASK_NAME_MAX - 2) {
         child->name[nl] = parent->name[nl];
@@ -501,21 +497,25 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->name[nl++] = 'c';
     child->name[nl]   = 0;
 
+    // 3. Безопасный клон дескрипторов
     fds_init(child->fds);
     for (int i = 0; i < TASK_MAX_FDS; i++) {
-        child->fds[i] = parent->fds[i];
-        if (!task_fd_retain(&child->fds[i])) {
-            child->fds[i].used = 0;
-            for (int j = 0; j < i; j++) task_fd_release(&child->fds[j]);
-            cred_free(child->cred);
-            for (uint64_t j = 0; j < kpages; j++)
-                phys_free_page(kstack + j * PAGE_SIZE);
-            kfree(child);
-            return 0;
+        if (parent->fds[i].used) {
+            child->fds[i] = parent->fds[i];
+            if (!task_fd_retain(&child->fds[i])) {
+                // Откат: освобождаем только то, что успели зарезервировать
+                for (int j = 0; j < i; j++) {
+                    if (child->fds[j].used) task_fd_release(&child->fds[j]);
+                }
+                cred_free(child->cred);
+                for (uint64_t j = 0; j < kpages; j++) phys_free_page(kstack + j * PAGE_SIZE);
+                kfree(child);
+                return 0;
+            }
         }
     }
 
-    // Kernel-стек: копия frame'а.
+    // 4. Копирование kernel-стека (фрейма)
     uint64_t kstack_top = (uint64_t)(kstack + kpages * PAGE_SIZE);
     uint64_t frame_sp   = (kstack_top - FRAME_SIZE) & ~0xFull;
 
@@ -525,7 +525,7 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
 
     // Ребёнок видит fork() == 0.
     cf[0x000 / 8] = 0;
-
     child->sp_saved = frame_sp;
+    
     return child;
 }

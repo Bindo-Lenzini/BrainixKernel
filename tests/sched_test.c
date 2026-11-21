@@ -58,6 +58,16 @@ int main(void) {
     task_t dead = {.id = 5, .state = TASK_DEAD};
     int passed = 1;
 
+    task_t service_roles = {
+        .console_server = 1,
+        .vfs_backend = 1,
+        .to_window = 1,
+    };
+    task_clear_service_roles(&service_roles);
+    passed &= check(!service_roles.console_server &&
+                    !service_roles.vfs_backend && service_roles.to_window,
+                    "exec/fork role reset clears service authority but preserves window output context");
+
     sched_add(&init);
     sched_add(&parent);
     sched_add(&child);

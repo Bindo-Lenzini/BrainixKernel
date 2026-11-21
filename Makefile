@@ -220,17 +220,17 @@ smoke: $(KERNEL_BIN) $(DISK_IMG)
 	    --disk "$(DISK_IMG)" --serial-log "$(BUILD_DIR)/smoke-serial.log"
 
 $(BUILD_DIR)/elf_test: tests/elf_test.c $(SRC_DIR)/elf.c $(SRC_DIR)/elf.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/elf_test.c $(SRC_DIR)/elf.c -o $@
 
 $(BUILD_DIR)/bkfs_test: tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c \
                         $(SRC_DIR)/bkfs.h $(SRC_DIR)/blk.h $(SRC_DIR)/cred.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c -o $@
 
 $(BUILD_DIR)/sched_test: tests/sched_test.c $(SRC_DIR)/sched.c \
                          $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DSCHED_HOST_TEST -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DSCHED_HOST_TEST -I$(SRC_DIR) -Iinclude \
 	    tests/sched_test.c $(SRC_DIR)/sched.c -o $@
 
 $(BUILD_DIR)/mmu_cow_test: tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
@@ -241,28 +241,28 @@ $(BUILD_DIR)/mmu_cow_test: tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
 	    $(HOST_GC_SECTIONS) -o $@
 
 $(BUILD_DIR)/ipc_test: tests/ipc_test.c $(SRC_DIR)/ipc.c $(SRC_DIR)/ipc.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/ipc_test.c $(SRC_DIR)/ipc.c -o $@
 
 $(BUILD_DIR)/tcp_recv_test: tests/tcp_recv_test.c $(SRC_DIR)/tcp.c \
                             $(SRC_DIR)/tcp.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/tcp_recv_test.c $(SRC_DIR)/tcp.c -o $@
 
 $(BUILD_DIR)/pipe_recv_test: tests/pipe_recv_test.c $(SRC_DIR)/pipe.c \
                              $(SRC_DIR)/pipe.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/pipe_recv_test.c $(SRC_DIR)/pipe.c -o $@
 
 $(BUILD_DIR)/socket_rx_test: tests/socket_rx_test.c $(SRC_DIR)/socket.c \
                              $(SRC_DIR)/socket.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/socket_rx_test.c $(SRC_DIR)/socket.c -o $@
 
 $(BUILD_DIR)/physmem_test: tests/physmem_test.c $(SRC_DIR)/physmem.c \
                            $(SRC_DIR)/physmem.h $(SRC_DIR)/dtb.h \
                            $(SRC_DIR)/mmu.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/physmem_test.c $(SRC_DIR)/physmem.c -o $@
 
 $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
@@ -279,12 +279,12 @@ $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
 $(BUILD_DIR)/virtio_blk_test: tests/virtio_blk_test.c \
                               $(SRC_DIR)/virtio_blk.h \
                               $(SRC_DIR)/virtio.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/virtio_blk_test.c -o $@
 
 $(BUILD_DIR)/virtio_gpu_test: tests/virtio_gpu_test.c \
                               $(SRC_DIR)/gpu.h $(SRC_DIR)/virtio.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/virtio_gpu_test.c -o $@
 
 -include $(C_OBJS:.o=.d) $(GEN_OBJS:.o=.d)
