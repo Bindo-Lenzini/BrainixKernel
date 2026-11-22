@@ -1,0 +1,377 @@
+src/kernel.c-170-static int        g_win_edit_id   = -1;
+src/kernel.c-171-static int        g_win_files_id  = -1;
+src/kernel.c-172-static int        g_win_pers_id   = -1;
+src/kernel.c-173-static int        g_win_about_id  = -1;
+src/kernel.c-174-
+src/kernel.c:175:static int        g_mouse_x = 640;
+src/kernel.c-176-static int        g_mouse_y = 400;
+src/kernel.c-177-static uint32_t   g_saved_bg[MOUSE_W * FB_SCALE * MOUSE_H * FB_SCALE];
+src/kernel.c-178-static int        g_cursor_drawn = 0;
+src/kernel.c-179-static int        g_ui_ready = 0;
+src/kernel.c-180-
+src/kernel.c-181-static int        g_drag_active = 0;
+src/kernel.c-182-static int        g_drag_win_id = -1;
+src/kernel.c-183-static int        g_drag_off_x = 0;
+src/kernel.c-184-static int        g_drag_off_y = 0;
+src/kernel.c-185-
+src/kernel.c-186-#define SAVE_W 1280
+src/kernel.c-187-#define SAVE_H 800
+src/kernel.c-188-static uint32_t  *g_save_under = 0;
+src/kernel.c-189-static int        g_su_x = 0, g_su_y = 0, g_su_w = 0, g_su_h = 0;
+src/kernel.c-190-static int        g_su_valid = 0;
+--
+src/kernel.c-202-
+src/kernel.c-203-static uint32_t g_last_click_tick = 0;
+src/kernel.c-204-static int      g_last_click_icon = -1;
+src/kernel.c-205-static volatile int g_full_redraw_request = 0;
+src/kernel.c-206-
+src/kernel.c:207:void request_full_redraw(void) { g_full_redraw_request = 1; }
+src/kernel.c-208-int ksh_request_edit(const char *name) {
+src/kernel.c-209-    if (!bkfs_is_ready()) return 0;
+src/kernel.c-210-    int i = 0;
+src/kernel.c-211-    while (name[i] && i < 63) { g_edit_request_name[i] = name[i]; i++; }
+src/kernel.c-212-    g_edit_request_name[i] = 0;
+src/kernel.c-213-    g_edit_request = 1;
+src/kernel.c-214-    return 1;
+src/kernel.c-215-}
+src/kernel.c-216-int ksh_request_personalize(void) { g_pers_request = 1; return 1; }
+src/kernel.c-217-
+src/kernel.c-218-// ---- Dock ----
+src/kernel.c-219-#define DOCK_H        64
+src/kernel.c-220-#define DOCK_W        280
+src/kernel.c-221-#define DOCK_X        ((1280 - DOCK_W) / 2)
+src/kernel.c-222-#define DOCK_Y        (800 - DOCK_H - 12)
+--
+src/kernel.c-252-    {0,0,0,0,0,0,0,0,0,1,0,0},
+src/kernel.c-253-};
+src/kernel.c-254-
+src/kernel.c-255-static void cursor_hide(void) {
+src/kernel.c-256-    if (!g_cursor_drawn) return;
+src/kernel.c:257:    fb_put_pixels(g_mouse_x, g_mouse_y, MOUSE_W, MOUSE_H, g_saved_bg);
+src/kernel.c-258-    g_cursor_drawn = 0;
+src/kernel.c-259-}
+src/kernel.c-260-static void cursor_show(void) {
+src/kernel.c-261-    if (g_cursor_drawn) return;
+src/kernel.c:262:    fb_get_pixels(g_mouse_x, g_mouse_y, MOUSE_W, MOUSE_H, g_saved_bg);
+src/kernel.c-263-    for (int j = 0; j < MOUSE_H; j++) {
+src/kernel.c-264-        for (int i = 0; i < MOUSE_W; i++) {
+src/kernel.c-265-            if (!cursor_pattern[j][i]) continue;
+src/kernel.c-266-            uint32_t col = 0xFFFFFFFF;
+src/kernel.c-267-            if (i == 0 || j == 0 || i == MOUSE_W - 1 ||
+src/kernel.c-268-                cursor_pattern[j][i-1] == 0 || cursor_pattern[j][i+1] == 0)
+src/kernel.c-269-                col = 0xFF000000;
+src/kernel.c:270:            fb_putpixel(g_mouse_x + i, g_mouse_y + j, col);
+src/kernel.c-271-        }
+src/kernel.c-272-    }
+src/kernel.c-273-    g_cursor_drawn = 1;
+src/kernel.c-274-}
+src/kernel.c-275-
+src/kernel.c-276-static void su_save(int x, int y, int w, int h) {
+src/kernel.c-277-    if (!g_save_under) { g_su_valid = 0; return; }
+src/kernel.c-278-    if (x < 0) { w += x; x = 0; }
+src/kernel.c-279-    if (y < 0) { h += y; y = 0; }
+src/kernel.c-280-    if (x + w > 1280) w = 1280 - x;
+src/kernel.c-281-    if (y + h > 800)  h = 800  - y;
+src/kernel.c-282-    if (w <= 0 || h <= 0) { g_su_valid = 0; return; }
+src/kernel.c-283-    for (int j = 0; j < h; j++) {
+src/kernel.c-284-        uint32_t *dst = g_save_under + (uint64_t)j * SAVE_W;
+src/kernel.c-285-        for (int i = 0; i < w; i++)
+--
+src/kernel.c-308-}
+src/kernel.c-309-
+src/kernel.c-310-static void draw_desktop(void);
+src/kernel.c-311-static void full_redraw(void) {
+src/kernel.c-312-    draw_desktop();
+src/kernel.c:313:    wm_draw_all(draw_content);
+src/kernel.c:314:    startmenu_draw(g_mouse_x, g_mouse_y);
+src/kernel.c-315-}
+src/kernel.c-316-
+src/kernel.c-317-static void ui_handle_mouse(void) {
+src/kernel.c:318:    int rx = mouse_x();
+src/kernel.c-319-    int ry = mouse_y();
+src/kernel.c-320-    int nx = rx * 1280 / 32767;
+src/kernel.c-321-    int ny = ry * 800 / 32767;
+src/kernel.c-322-    if (nx < 0) nx = 0; if (nx > 1280 - MOUSE_W) nx = 1280 - MOUSE_W;
+src/kernel.c-323-    if (ny < 0) ny = 0; if (ny > 800 - MOUSE_H) ny = 800 - MOUSE_H;
+src/kernel.c:324:    if (nx == g_mouse_x && ny == g_mouse_y) return;
+src/kernel.c-325-
+src/kernel.c-326-    if (g_resize_active && g_resize_win_id >= 0) {
+src/kernel.c-327-        int dx = nx - g_resize_start_mx;
+src/kernel.c-328-        int dy = ny - g_resize_start_my;
+src/kernel.c-329-        cursor_hide();
+src/kernel.c-330-        su_restore();
+src/kernel.c-331-        wnd_t *w = wm_get(g_resize_win_id);
+src/kernel.c-332-        if (w) {
+src/kernel.c-333-            wm_set_size(g_resize_win_id, g_resize_start_w + dx, g_resize_start_h + dy);
+src/kernel.c-334-            int margin = 16;
+src/kernel.c-335-            su_save(w->x - margin, w->y - margin, w->w + 2*margin, w->h + 2*margin);
+src/kernel.c-336-            wm_draw_window_only(g_resize_win_id, draw_content);
+src/kernel.c-337-        }
+src/kernel.c:338:        g_mouse_x = nx; g_mouse_y = ny;
+src/kernel.c-339-        cursor_show(); fb_flush_dirty();
+src/kernel.c-340-        return;
+src/kernel.c-341-    }
+src/kernel.c-342-    if (g_drag_active && g_drag_win_id >= 0) {
+src/kernel.c-343-        wnd_t *w = wm_get(g_drag_win_id);
+src/kernel.c-344-        if (w) {
+src/kernel.c-345-            int new_x = nx - g_drag_off_x;
+src/kernel.c-346-            int new_y = ny - g_drag_off_y;
+src/kernel.c-347-            if (new_x < 0) new_x = 0;
+src/kernel.c-348-            if (new_y < 0) new_y = 0;
+src/kernel.c-349-            if (new_x > 1280 - w->w) new_x = 1280 - w->w;
+src/kernel.c-350-            if (new_y > 800  - w->h) new_y = 800  - w->h;
+src/kernel.c-351-            if (new_x == w->x && new_y == w->y) return;
+src/kernel.c-352-            cursor_hide();
+src/kernel.c-353-            su_restore();
+src/kernel.c-354-            w->x = new_x; w->y = new_y;
+src/kernel.c-355-            int margin = 16;
+src/kernel.c-356-            su_save(w->x - margin, w->y - margin, w->w + 2*margin, w->h + 2*margin);
+src/kernel.c-357-            wm_draw_window_only(g_drag_win_id, draw_content);
+src/kernel.c-358-        }
+src/kernel.c:359:        g_mouse_x = nx; g_mouse_y = ny;
+src/kernel.c-360-        cursor_show(); fb_flush_dirty();
+src/kernel.c-361-        return;
+src/kernel.c-362-    }
+src/kernel.c-363-
+src/kernel.c-364-    cursor_hide();
+src/kernel.c:365:    g_mouse_x = nx; g_mouse_y = ny;
+src/kernel.c-366-    cursor_show();
+src/kernel.c-367-    if (startmenu_is_open()) { full_redraw(); cursor_show(); }
+src/kernel.c-368-}
+src/kernel.c-369-
+src/kernel.c-370-void kwin_cmd_help(win_t *w) {
+src/kernel.c-371-    win_puts(w, "ksh (KernelShell) commands:");
+src/kernel.c-372-    win_puts(w, "  help / ver / tasks / mem / sysinfo");
+src/kernel.c-373-    win_puts(w, "  disk / ls / cat <file> / motd");
+src/kernel.c-374-    win_puts(w, "  mkfs / lsw / touch / write / rm");
+src/kernel.c-375-    win_puts(w, "  edit <file> - open in editor");
+src/kernel.c-376-    win_puts(w, "  wallpaper [preset|image]");
+src/kernel.c-377-    win_puts(w, "  images - photos - personalize");
+src/kernel.c-378-}
+src/kernel.c-379-void kwin_cmd_ver(win_t *w) {
+src/kernel.c-380-    win_puts(w, "BrainixKernel kernel v" BRAINIX_VERSION);
+--
+src/kernel.c-573-        // vnc_poll();
+src/kernel.c-574-
+src/kernel.c-575-
+src/kernel.c-576-        if (g_ui_ready) {
+src/kernel.c-577-            if (mouse_left_pressed()) {
+src/kernel.c:578:                int cx = g_mouse_x, cy = g_mouse_y;
+src/kernel.c-579-                int sm_item = startmenu_hit(cx, cy);
+src/kernel.c-580-                if (sm_item >= 0) {
+src/kernel.c-581-                    handle_startmenu_click(sm_item);
+src/kernel.c-582-                    full_redraw(); cursor_show();
+src/kernel.c-583-                } else {
+src/kernel.c-584-                    if (startmenu_is_open()) startmenu_close();
+src/kernel.c-585-                    int close_id  = wm_hit_close(cx, cy);
+src/kernel.c-586-                    int max_id    = wm_hit_maximize(cx, cy);
+src/kernel.c-587-                    int min_id    = wm_hit_minimize(cx, cy);
+src/kernel.c-588-                    int resize_id = wm_hit_resize(cx, cy);
+src/kernel.c-589-                    int dock_cell = dock_hit(cx, cy);
+src/kernel.c-590-
+src/kernel.c-591-                    if (close_id >= 0) {
+src/kernel.c-592-                        wnd_t *w = wm_get(close_id);
+src/kernel.c-593-                        if (w) {
+--
+src/kernel.c-620-                        full_redraw(); cursor_show();
+src/kernel.c-621-                    } else if (dock_cell >= 0) {
+src/kernel.c-622-                        handle_dock_click(dock_cell);
+src/kernel.c-623-                        full_redraw(); cursor_show();
+src/kernel.c-624-                    } else {
+src/kernel.c:625:                        int title_id   = wm_hit_title(cx, cy);
+src/kernel.c-626-                        int content_id = wm_hit_content(cx, cy);
+src/kernel.c-627-                        int body_id    = wm_hit_test(cx, cy);
+src/kernel.c-628-                        int di         = desktop_hit(cx, cy);
+src/kernel.c-629-
+src/kernel.c-630-                        if (title_id >= 0) {
+src/kernel.c-631-                            wm_raise(title_id);
+src/kernel.c-632-                            wnd_t *w = wm_get(title_id);
+src/kernel.c-633-                            if (w) {
+src/kernel.c-634-                                g_drag_active = 1;
+src/kernel.c-635-                                g_drag_win_id = title_id;
+src/kernel.c-636-                                g_drag_off_x = cx - w->x;
+src/kernel.c-637-                                g_drag_off_y = cy - w->y;
+src/kernel.c-638-                                int margin = 16;
+src/kernel.c-639-                                su_save(w->x - margin, w->y - margin,
+src/kernel.c-640-                                        w->w + 2*margin, w->h + 2*margin);
+--
+src/kernel.c-683-                        }
+src/kernel.c-684-                    }
+src/kernel.c-685-                }
+src/kernel.c-686-            }
+src/kernel.c-687-
+src/kernel.c:688:            if (!mouse_left_down()) {
+src/kernel.c-689-                g_drag_active = 0; g_drag_win_id = -1;
+src/kernel.c-690-                g_resize_active = 0; g_resize_win_id = -1;
+src/kernel.c-691-                g_su_valid = 0;
+src/kernel.c-692-            }
+src/kernel.c-693-            ui_handle_mouse();
+src/kernel.c-694-
+src/kernel.c-695-            if (g_edit_request) {
+src/kernel.c-696-                g_edit_request = 0;
+src/kernel.c-697-                open_editor(g_edit_request_name);
+src/kernel.c-698-                full_redraw(); cursor_show();
+src/kernel.c-699-            }
+src/kernel.c-700-            if (g_pers_request) {
+src/kernel.c-701-                g_pers_request = 0;
+src/kernel.c-702-                open_personalize_window();
+src/kernel.c-703-                full_redraw(); cursor_show();
+--
+src/kernel.c-781-    backdrop_draw_frosted(DOCK_X, DOCK_Y, DOCK_W, DOCK_H, 16,
+src/kernel.c-782-                          0xFF0A1828, 190);
+src/kernel.c-783-    fb_blend_round_rect_aa(DOCK_X + 4, DOCK_Y + 1, DOCK_W - 8, 1, 1,
+src/kernel.c-784-                           0xFFFFFFFF, 90);
+src/kernel.c-785-
+src/kernel.c:786:    int hover = dock_hit(g_mouse_x, g_mouse_y);
+src/kernel.c-787-    wnd_t *foc = wm_focused();
+src/kernel.c-788-    int ksh_sel   = (foc && foc->type == WND_KSH) ? 1 : 0;
+src/kernel.c-789-    int files_sel = (foc && foc->type == WND_FILES) ? 1 : 0;
+src/kernel.c-790-    int edit_sel  = (foc && foc->type == WND_EDITOR && editor_is_open(&g_edit)) ? 1 : 0;
+src/kernel.c-791-
+src/kernel.c-792-    int ksh_min   = wm_is_minimized_any(WND_KSH);
+src/kernel.c-793-    int files_min = wm_is_minimized_any(WND_FILES);
+src/kernel.c-794-    int edit_min  = wm_is_minimized_any(WND_EDITOR);
+src/kernel.c-795-
+src/kernel.c-796-    int y_offset[4] = { 0, 0, 0, 0 };
+src/kernel.c-797-    if (hover >= 0 && hover < 4) y_offset[hover] = -6;
+src/kernel.c-798-    int base_y = DOCK_Y + 8;
+src/kernel.c-799-
+src/kernel.c-800-    draw_dock_cell(g_cell_x[0], base_y + y_offset[0], startmenu_is_open(), hover == 0, 0);
+src/kernel.c-801-    draw_dock_cell(g_cell_x[1], base_y + y_offset[1], ksh_sel,   hover == 1, 1);
+--
+src/mouse.c-39-static int g_x_raw = 0;
+src/mouse.c-40-static int g_y_raw = 0;
+src/mouse.c-41-static int g_btn_left = 0;
+src/mouse.c-42-static int g_btn_left_pressed_flag = 0;
+src/mouse.c-43-
+src/mouse.c:44:int mouse_x(void) { return g_x_raw; }
+src/mouse.c-45-int mouse_y(void) { return g_y_raw; }
+src/mouse.c-46-int mouse_left_pressed(void) { return g_btn_left_pressed_flag; }
+src/mouse.c:47:int mouse_left_down(void) { return g_btn_left; }
+src/mouse.c-48-
+src/mouse.c-49-int mouse_init(uint64_t ecam_base) {
+src/mouse.c-50-    g_ready = 0;
+src/mouse.c-51-
+src/mouse.c-52-    int b, d, f;
+src/mouse.c-53-    if (!pci_find_device_nth(ecam_base, 0x1AF4, 0x1052, 1, &b, &d, &f)) {
+src/mouse.c-54-        return 0;
+src/mouse.c-55-    }
+src/mouse.c-56-
+src/mouse.c-57-    uint32_t bar4 = pci_cfg_read32(ecam_base, b, d, f, 0x10 + 4 * 4);
+src/mouse.c-58-    if ((bar4 & ~0xFull) == 0) {
+src/mouse.c-59-        pci_assign_bar64(ecam_base, b, d, f, 4, 0x10200000ull);
+src/mouse.c-60-        dsb_sy();
+src/mouse.c-61-    }
+src/mouse.c-62-
+--
+src/win.c-22-extern void kwin_cmd_mem(win_t *w);
+src/win.c-23-extern int      ksh_launch_program(const char *name);
+src/win.c-24-extern uint64_t blk_capacity(void);
+src/win.c-25-extern int      ksh_request_edit(const char *name);
+src/win.c-26-extern int      ksh_request_personalize(void);
+src/win.c:27:extern void     request_full_redraw(void);
+src/win.c-28-
+src/win.c-29-#define CLR_BODY      0xFF1A2E4A
+src/win.c-30-#define CLR_FG        0xFFE0E0E0
+src/win.c-31-#define CLR_PROMPT    0xFF7AB8FF
+src/win.c-32-#define CLR_INPUT_BG  0xFF15243A
+src/win.c-33-#define CLR_CURSOR    0xFF7AB8FF
+src/win.c-34-#define LINE_H        14
+src/win.c-35-#define FONT_W        8
+src/win.c-36-#define PROMPT_W      (4 * FONT_W)
+src/win.c-37-
+src/win.c-38-static void str_copy(char *dst, const char *src, int max) {
+src/win.c-39-    int i = 0;
+src/win.c-40-    while (src[i] && i < max - 1) { dst[i] = src[i]; i++; }
+src/win.c-41-    dst[i] = 0;
+src/win.c-42-}
+--
+src/win.c-523-    }
+src/win.c-524-    if (str_eq_prefix(cmd, "wallpaper ")) {
+src/win.c-525-        const char *name = cmd + 10;
+src/win.c-526-        if (wallpaper_set_by_name(name)) {
+src/win.c-527-            win_puts(w, "wallpaper changed");
+src/win.c:528:            request_full_redraw();
+src/win.c-529-        } else {
+src/win.c-530-            const char *reason = wallpaper_last_reason();
+src/win.c-531-            if (reason && reason[0]) {
+src/win.c-532-                char buf[WIN_LINE_MAX]; int bi = 0;
+src/win.c-533-                const char *pre2 = "cannot set wallpaper: ";
+src/win.c-534-                for (int j = 0; pre2[j] && bi < WIN_LINE_MAX - 1; j++) buf[bi++] = pre2[j];
+src/win.c-535-                for (int j = 0; reason[j] && bi < WIN_LINE_MAX - 1; j++) buf[bi++] = reason[j];
+src/win.c-536-                buf[bi] = 0; win_puts(w, buf);
+src/win.c-537-            } else win_puts(w, "cannot set wallpaper");
+src/win.c-538-        }
+src/win.c-539-        return;
+src/win.c-540-    }
+src/win.c-541-    if (str_eq(cmd, "mkfs")) {
+src/win.c-542-        int r = bkfs_format_for(cred_ui());
+src/win.c-543-        win_puts(w, r == BKFS_OK ? "formatted" : "permission denied");
+--
+src/wm.c-306-    }
+src/wm.c-307-    *out_idx = best_i;
+src/wm.c-308-    return best_z;
+src/wm.c-309-}
+src/wm.c-310-
+src/wm.c:311:void wm_draw_all(wm_draw_content_fn draw_content) {
+src/wm.c-312-    int prev_z = -1, idx = -1;
+src/wm.c-313-    for (int k = 0; k < g_count; k++) {
+src/wm.c-314-        int z = z_order_next(prev_z, &idx);
+src/wm.c-315-        if (idx < 0) return;
+src/wm.c-316-        prev_z = z;
+src/wm.c-317-        wnd_t *w = &g_wnd[idx];
+src/wm.c-318-        if (!w->visible) continue;
+src/wm.c-319-        draw_window_frame(w);
+src/wm.c-320-        int cx = w->x + 4;
+src/wm.c-321-        int cy = w->y + TITLEBAR_H + 4;
+src/wm.c-322-        int cw = w->w - 8;
+src/wm.c-323-        int ch = w->h - TITLEBAR_H - 8;
+src/wm.c-324-        if (draw_content) draw_content(w->type, cx, cy, cw, ch);
+src/wm.c-325-        if (!w->maximized) {
+src/wm.c-326-            int hx = w->x + w->w - RESIZE_SIZE;
+--
+src/wm.c-367-        if (x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h)
+src/wm.c-368-            if (w->z > best_z) { best_z = w->z; best_i = i; }
+src/wm.c-369-    }
+src/wm.c-370-    return best_i;
+src/wm.c-371-}
+src/wm.c:372:int wm_hit_title(int x, int y) {
+src/wm.c-373-    int i = wm_hit_test(x, y);
+src/wm.c-374-    if (i < 0) return -1;
+src/wm.c-375-    wnd_t *w = &g_wnd[i];
+src/wm.c-376-    if (y >= w->y && y < w->y + TITLEBAR_H) return i;
+src/wm.c-377-    return -1;
+src/wm.c-378-}
+src/wm.c-379-int wm_hit_close(int x, int y) {
+src/wm.c:380:    int i = wm_hit_title(x, y);
+src/wm.c-381-    if (i < 0) return -1;
+src/wm.c-382-    wnd_t *w = &g_wnd[i];
+src/wm.c-383-    int bx = w->x + w->w - 20, by = w->y + 10;
+src/wm.c-384-    if (x >= bx && x < bx + 10 && y >= by && y < by + 10) return i;
+src/wm.c-385-    return -1;
+src/wm.c-386-}
+src/wm.c-387-int wm_hit_minimize(int x, int y) {
+src/wm.c:388:    int i = wm_hit_title(x, y);
+src/wm.c-389-    if (i < 0) return -1;
+src/wm.c-390-    wnd_t *w = &g_wnd[i];
+src/wm.c-391-    int bx = w->x + w->w - 20 - 16, by = w->y + 10;
+src/wm.c-392-    if (x >= bx && x < bx + 10 && y >= by && y < by + 10) return i;
+src/wm.c-393-    return -1;
+src/wm.c-394-}
+src/wm.c-395-int wm_hit_maximize(int x, int y) {
+src/wm.c:396:    int i = wm_hit_title(x, y);
+src/wm.c-397-    if (i < 0) return -1;
+src/wm.c-398-    wnd_t *w = &g_wnd[i];
+src/wm.c-399-    int bx = w->x + w->w - 20 - 32, by = w->y + 10;
+src/wm.c-400-    if (x >= bx && x < bx + 10 && y >= by && y < by + 10) return i;
+src/wm.c-401-    return -1;
+src/wm.c-402-}
+src/wm.c-403-int wm_hit_resize(int x, int y) {
+src/wm.c-404-    int best_z = -1, best_i = -1;
+src/wm.c-405-    for (int i = 0; i < g_count; i++) {
+src/wm.c-406-        wnd_t *w = &g_wnd[i];
+src/wm.c-407-        if (!w->visible || w->minimized || w->maximized) continue;
+src/wm.c-408-        int rx = w->x + w->w - RESIZE_SIZE;
+src/wm.c-409-        int ry = w->y + w->h - RESIZE_SIZE;
+src/wm.c-410-        if (x >= rx && x < w->x + w->w && y >= ry && y < w->y + w->h)
+src/wm.c-411-            if (w->z > best_z) { best_z = w->z; best_i = i; }

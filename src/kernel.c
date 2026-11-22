@@ -23,6 +23,7 @@
 #include "bkfs.h"
 #include "editor.h"
 #include "wm.h"
+#include "theme.h"
 #include "icons.h"
 #include "files.h"
 #include "startmenu.h"
@@ -183,11 +184,6 @@ static int        g_drag_win_id = -1;
 static int        g_drag_off_x = 0;
 static int        g_drag_off_y = 0;
 
-#define SAVE_W 1280
-#define SAVE_H 800
-static uint32_t  *g_save_under = 0;
-static int        g_su_x = 0, g_su_y = 0, g_su_w = 0, g_su_h = 0;
-static int        g_su_valid = 0;
 
 static int        g_resize_active = 0;
 static int        g_resize_win_id = -1;
@@ -273,31 +269,6 @@ static void cursor_show(void) {
     g_cursor_drawn = 1;
 }
 
-static void su_save(int x, int y, int w, int h) {
-    if (!g_save_under) { g_su_valid = 0; return; }
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > 1280) w = 1280 - x;
-    if (y + h > 800)  h = 800  - y;
-    if (w <= 0 || h <= 0) { g_su_valid = 0; return; }
-    for (int j = 0; j < h; j++) {
-        uint32_t *dst = g_save_under + (uint64_t)j * SAVE_W;
-        for (int i = 0; i < w; i++)
-            dst[i] = fb_getpixel(x + i, y + j);
-    }
-    g_su_x = x; g_su_y = y; g_su_w = w; g_su_h = h;
-    g_su_valid = 1;
-}
-static void su_restore(void) {
-    if (!g_su_valid) return;
-    for (int j = 0; j < g_su_h; j++) {
-        const uint32_t *src = g_save_under + (uint64_t)j * SAVE_W;
-        int py = g_su_y + j;
-        for (int i = 0; i < g_su_w; i++)
-            fb_putpixel(g_su_x + i, py, src[i]);
-    }
-    g_su_valid = 0;
-}
 
 static void draw_content(wnd_type_t type, int cx, int cy, int cw, int ch) {
     if (type == WND_KSH)              win_draw_content(&g_term, cx, cy, cw, ch);
@@ -326,14 +297,16 @@ static void ui_handle_mouse(void) {
     if (g_resize_active && g_resize_win_id >= 0) {
         int dx = nx - g_resize_start_mx;
         int dy = ny - g_resize_start_my;
-        cursor_hide();
-        su_restore();
         wnd_t *w = wm_get(g_resize_win_id);
         if (w) {
-            wm_set_size(g_resize_win_id, g_resize_start_w + dx, g_resize_start_h + dy);
-            int margin = 16;
-            su_save(w->x - margin, w->y - margin, w->w + 2*margin, w->h + 2*margin);
-            wm_draw_window_only(g_resize_win_id, draw_content);
+            int new_w = g_resize_start_w + dx;
+            int new_h = g_resize_start_h + dy;
+            if (new_w != w->w || new_h != w->h) {
+                cursor_hide();
+                wm_set_size(g_resize_win_id, new_w, new_h);
+                static int resize_cnt = 0;
+                if (++resize_cnt % 3 == 0) full_redraw();
+            }
         }
         g_mouse_x = nx; g_mouse_y = ny;
         cursor_show(); fb_flush_dirty();
@@ -348,13 +321,12 @@ static void ui_handle_mouse(void) {
             if (new_y < 0) new_y = 0;
             if (new_x > 1280 - w->w) new_x = 1280 - w->w;
             if (new_y > 800  - w->h) new_y = 800  - w->h;
-            if (new_x == w->x && new_y == w->y) return;
-            cursor_hide();
-            su_restore();
-            w->x = new_x; w->y = new_y;
-            int margin = 16;
-            su_save(w->x - margin, w->y - margin, w->w + 2*margin, w->h + 2*margin);
-            wm_draw_window_only(g_drag_win_id, draw_content);
+            if (new_x != w->x || new_y != w->y) {
+                w->x = new_x; w->y = new_y;
+                cursor_hide();
+                static int drag_cnt = 0;
+                if (++drag_cnt % 3 == 0) full_redraw();
+            }
         }
         g_mouse_x = nx; g_mouse_y = ny;
         cursor_show(); fb_flush_dirty();
@@ -613,9 +585,6 @@ uint64_t irq_handler(uint64_t sp) {
                             g_resize_win_id = resize_id;
                             g_resize_start_mx = cx; g_resize_start_my = cy;
                             g_resize_start_w  = w->w; g_resize_start_h = w->h;
-                            int margin = 16;
-                            su_save(w->x - margin, w->y - margin,
-                                    w->w + 2*margin, w->h + 2*margin);
                         }
                         full_redraw(); cursor_show();
                     } else if (dock_cell >= 0) {
@@ -635,9 +604,6 @@ uint64_t irq_handler(uint64_t sp) {
                                 g_drag_win_id = title_id;
                                 g_drag_off_x = cx - w->x;
                                 g_drag_off_y = cy - w->y;
-                                int margin = 16;
-                                su_save(w->x - margin, w->y - margin,
-                                        w->w + 2*margin, w->h + 2*margin);
                             }
                             full_redraw(); cursor_show();
                         } else if (content_id >= 0) {
@@ -688,7 +654,6 @@ uint64_t irq_handler(uint64_t sp) {
             if (!mouse_left_down()) {
                 g_drag_active = 0; g_drag_win_id = -1;
                 g_resize_active = 0; g_resize_win_id = -1;
-                g_su_valid = 0;
             }
             ui_handle_mouse();
 
@@ -953,11 +918,9 @@ void kernel_main(uint64_t dtb) {
     else uart_puts("  [mouse] ready\n");
 
     uart_puts("[step 25] wm_init\n"); wm_init();
+    theme_init();
 
     {
-        uint64_t pages = ((uint64_t)SAVE_W * SAVE_H * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
-        g_save_under = (uint32_t *)phys_alloc_pages(pages);
-        if (!g_save_under) panic("save-under alloc failed");
     }
 
     uart_puts("[step 43] create ksh window\n");

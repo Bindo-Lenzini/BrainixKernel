@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "wm.h"
 #include "fb.h"
+#include "theme.h"
 
 extern void uart_puts(const char *s);
 
@@ -14,14 +15,34 @@ extern void uart_puts(const char *s);
 #define RADIUS     8
 #define TITLE_R    6
 
-#define CLR_BORDER      0xFF5AA0F0
-#define CLR_BORDER_NF   0xFF3A5570
-#define CLR_TITLE_TOP   0xFF3B6FB8
-#define CLR_TITLE_BOT   0xFF1F3F6F
-#define CLR_TITLE_NF    0xFF2A3F55
-#define CLR_TITLE_FG    0xFFF0F0F0
-#define CLR_BODY        0xFF1A2E4A
-#define CLR_HANDLE      0xFF7AB8FF
+#define CLR_BORDER      g_theme.window_border
+#define CLR_BORDER_NF   g_theme.window_border_inactive
+#define CLR_TITLE_TOP   g_theme.titlebar_top
+#define CLR_TITLE_BOT   g_theme.titlebar_bottom
+#define CLR_TITLE_NF    g_theme.titlebar_inactive
+#define CLR_TITLE_FG    g_theme.titlebar_text
+#define CLR_BODY        g_theme.window_body
+#define CLR_HANDLE      g_theme.resize_handle
+
+
+// ============================================================
+// Тема интерфейса (определения здесь, чтобы не линковать theme.o)
+// ============================================================
+theme_t g_theme = {
+    .titlebar_top          = 0xFF3B6FB8,
+    .titlebar_bottom       = 0xFF1F3F6F,
+    .titlebar_inactive     = 0xFF2A3F55,
+    .titlebar_text         = 0xFFF0F0F0,
+    .window_body           = 0xFF1A2E4A,
+    .window_border         = 0xFF5AA0F0,
+    .window_border_inactive= 0xFF3A5570,
+    .resize_handle         = 0xFF7AB8FF,
+};
+
+extern void request_full_redraw(void);
+
+void theme_init(void) { /* статическая инициализация выше */ }
+void theme_apply(void) { request_full_redraw(); }
 
 static wnd_t g_wnd[WM_MAX];
 static int   g_count = 0;

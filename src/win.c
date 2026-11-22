@@ -15,6 +15,7 @@
 #include "physmem.h"
 #include "blk.h"
 #include "kbd.h"
+#include "theme.h"
 
 extern void kwin_cmd_help(win_t *w);
 extern void kwin_cmd_ver(win_t *w);
@@ -479,6 +480,27 @@ static void exec_cmd(win_t *w, const char *cmd) {
 
     if (!cmd[0]) return;
     if (str_eq(cmd, "help"))  { kwin_cmd_help(w); return; }
+    if (str_eq_prefix(cmd, "theme ")) {
+        const char *arg = cmd + 6;
+        if (str_eq_prefix(arg, "titlebar ")) {
+            const char *cs = arg + 9;
+            uint32_t color = 0;
+            for (int i = 0; cs[i]; i++) {
+                char c = cs[i];
+                color <<= 4;
+                if (c >= '0' && c <= '9') color |= (c - '0');
+                else if (c >= 'a' && c <= 'f') color |= (c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') color |= (c - 'A' + 10);
+            }
+            g_theme.titlebar_top = color;
+            g_theme.titlebar_bottom = color;
+            theme_apply();
+            win_puts(w, "titlebar color changed");
+        } else {
+            win_puts(w, "usage: theme titlebar <hex_color>");
+        }
+        return;
+    }
     if (str_eq(cmd, "ver"))   { kwin_cmd_ver(w); return; }
     if (str_eq(cmd, "tasks")) { kwin_cmd_tasks(w); return; }
     if (str_eq(cmd, "mem"))   { kwin_cmd_mem(w); return; }
