@@ -312,3 +312,6 @@ clean:
 	rm -rf $(BUILD_DIR)
 	rm -f $(MEDIA_IMG)
 	rm -f $(NET_PCAP)
+
+build/cap.o: src/cap.c include/cap.h
+	$(CC) $(CFLAGS) -c $< -o $@

@@ -1,3 +1,4 @@
+#include "cap.h"
 // BrainixKernel — task.h
 #ifndef BRAINIX_TASK_H
 #define BRAINIX_TASK_H
@@ -69,6 +70,7 @@ typedef enum {
 } task_state_t;
 
 typedef struct task {
+    cspace_t *cspace;    // Capability Space (Этап 2)
     uint64_t      sp_saved;
     uint64_t      id;
     char          name[TASK_NAME_MAX];
