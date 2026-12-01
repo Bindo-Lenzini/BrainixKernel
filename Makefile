@@ -228,59 +228,59 @@ smoke: $(KERNEL_BIN) $(DISK_IMG)
 	    --disk "$(DISK_IMG)" --serial-log "$(BUILD_DIR)/smoke-serial.log"
 
 $(BUILD_DIR)/elf_test: tests/elf_test.c $(SRC_DIR)/elf.c $(SRC_DIR)/elf.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/elf_test.c $(SRC_DIR)/elf.c -o $@
 
 $(BUILD_DIR)/bkfs_test: tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c \
                         $(SRC_DIR)/bkfs.h $(SRC_DIR)/blk.h $(SRC_DIR)/cred.h \
                         $(SRC_DIR)/spinlock.h include/spinlock.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -iquote $(SRC_DIR) -Iinclude \
 	    tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c -o $@
 
 $(BUILD_DIR)/sched_test: tests/sched_test.c $(SRC_DIR)/sched.c \
                          $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
                          $(SRC_DIR)/smp.h $(SRC_DIR)/spinlock.h \
                          include/spinlock.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DSCHED_HOST_TEST -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DSCHED_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
 	    tests/sched_test.c $(SRC_DIR)/sched.c -o $@
 
 $(BUILD_DIR)/mmu_cow_test: tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
                            $(SRC_DIR)/mmu.h $(SRC_DIR)/physmem.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DMMU_HOST_TEST \
-	    -ffunction-sections -fdata-sections -I$(SRC_DIR) \
+	    -ffunction-sections -fdata-sections -iquote $(SRC_DIR) \
 	    tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
 	    $(HOST_GC_SECTIONS) -o $@
 
 $(BUILD_DIR)/ipc_test: tests/ipc_test.c $(SRC_DIR)/ipc.c $(SRC_DIR)/ipc.h \
                        $(SRC_DIR)/spinlock.h include/spinlock.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -iquote $(SRC_DIR) -Iinclude \
 	    tests/ipc_test.c $(SRC_DIR)/ipc.c -o $@
 
 $(BUILD_DIR)/tcp_recv_test: tests/tcp_recv_test.c $(SRC_DIR)/tcp.c \
                             $(SRC_DIR)/tcp.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/tcp_recv_test.c $(SRC_DIR)/tcp.c -o $@
 
 $(BUILD_DIR)/pipe_recv_test: tests/pipe_recv_test.c $(SRC_DIR)/pipe.c \
                              $(SRC_DIR)/pipe.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/pipe_recv_test.c $(SRC_DIR)/pipe.c -o $@
 
 $(BUILD_DIR)/socket_rx_test: tests/socket_rx_test.c $(SRC_DIR)/socket.c \
                              $(SRC_DIR)/socket.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/socket_rx_test.c $(SRC_DIR)/socket.c -o $@
 
 $(BUILD_DIR)/physmem_test: tests/physmem_test.c $(SRC_DIR)/physmem.c \
                            $(SRC_DIR)/physmem.h $(SRC_DIR)/dtb.h \
                            $(SRC_DIR)/mmu.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -iquote $(SRC_DIR) -Iinclude \
 	    tests/physmem_test.c $(SRC_DIR)/physmem.c -o $@
 
 $(BUILD_DIR)/heap_test: tests/heap_test.c $(SRC_DIR)/heap.c \
                         $(SRC_DIR)/heap.h $(SRC_DIR)/physmem.h \
                         include/spinlock.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/heap_test.c $(SRC_DIR)/heap.c -o $@
 
 $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
@@ -289,7 +289,7 @@ $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
                              $(SRC_DIR)/socket.c | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror \
 	    -fsanitize=address,undefined -fno-omit-frame-pointer \
-	    -ffunction-sections -fdata-sections -I$(SRC_DIR) \
+	    -ffunction-sections -fdata-sections -iquote $(SRC_DIR) \
 	    tests/net_input_test.c $(SRC_DIR)/ipv4.c $(SRC_DIR)/icmp.c \
 	    $(SRC_DIR)/udp.c \
 	    $(SRC_DIR)/tcp.c $(SRC_DIR)/socket.c $(HOST_GC_SECTIONS) -o $@
@@ -297,12 +297,12 @@ $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
 $(BUILD_DIR)/virtio_blk_test: tests/virtio_blk_test.c \
                               $(SRC_DIR)/virtio_blk.h \
                               $(SRC_DIR)/virtio.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/virtio_blk_test.c -o $@
 
 $(BUILD_DIR)/virtio_gpu_test: tests/virtio_gpu_test.c \
                               $(SRC_DIR)/gpu.h $(SRC_DIR)/virtio.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/virtio_gpu_test.c -o $@
 
 -include $(C_OBJS:.o=.d) $(GEN_OBJS:.o=.d)
