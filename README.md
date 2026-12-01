@@ -22,13 +22,14 @@ feature is complete or fully validated.
 
 | Workstream | Status |
 | --- | --- |
-| Planned update | **January 2027** — target month only; exact date is pending validation |
+| Six-stage roadmap | **Target: through February 2027** — approximate planning window, not a release commitment |
 | SMP | In progress. Secondary CPUs boot and park; running tasks on APs is still disabled |
 | Capability security | Partial foundations exist; a complete per-task CSpace and revocation model remain unfinished |
 
 The update previously planned for December 4–5, 2026 has been moved to January
-2027. The date is provisional and depends on completing the SMP and capability
-work safely; the project will not describe either stage as complete before its
+2027, and completing the six-stage roadmap may take until approximately
+February 2027. These are planning estimates, not promised release dates. Work
+will proceed in order, and a stage will be called complete only after its
 validation gates pass.
 
 ## Project identity
@@ -226,8 +227,12 @@ files. The service runs with the default unprivileged user credentials.
   transactions, IPC FIFO traffic, and UI credentials.
 - Keep secondary CPUs parked: host concurrency tests and QEMU multi-CPU boot
   do not yet validate task execution on APs, so SMP remains unfinished.
+- Publish a sequential six-stage planning window: finish SMP first; target
+  capability security and user-space drivers for January 2027; then target
+  reincarnation, Crypto Vault, and zero-copy for late January through February.
+  These estimates depend on validation and may change.
 - Move the update previously planned for December 4–5, 2026 to January 2027;
-  the target month is provisional pending SMP and capability validation.
+  completion of all six stages may extend to approximately February 2027.
 - License the root repository under MIT. The nested `BrainixKernel/` directory
   retains its separate license.
 
@@ -550,18 +555,26 @@ Implementation prerequisites:
 
 ## Roadmap
 
-Near-term development priorities:
+The six milestones are planned sequentially. The dates below are approximate
+targets for planning, not guarantees; correctness and validation take
+precedence over the calendar.
 
-1. Complete capability authorization across every syscall and kernel resource;
-   current file, endpoint, and VFS-proxy controls are not a complete
-   object-capability system.
-2. Expand malformed-input and failure-injection testing for filesystem and
-   device interfaces; the network parser corpus is bounded regression
-   fuzzing, not exhaustive fuzzing.
-3. Review future VM and kernel mapping APIs against the physical W^X alias
-   tracker and define a policy for privileged writable aliases.
-4. Complete the lock-order and task-lifecycle audit, then validate AP task
-   execution under multi-core QEMU stress before calling SMP support complete.
+| Stage | Milestone | Target window | Status |
+| --- | --- | --- | --- |
+| 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026–early January 2027 | **In progress** — APs currently boot and park; AP task scheduling is disabled |
+| 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | Planned |
+| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | Planned |
+| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | Planned |
+| 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | Planned |
+| 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
+
+Stage 1 is the active priority; later stages will not be started ahead of their
+prerequisites. Scope and target windows will be revised if implementation or
+validation takes longer than estimated.
+
+Additional kernel-hardening priorities include expanding malformed-input and
+failure-injection testing for filesystem and device interfaces, and reviewing
+future VM and kernel mapping APIs against the physical W^X alias tracker.
 
 Longer-term goals include `mmap`, demand paging, a page cache, broader SMP
 validation and scheduling,

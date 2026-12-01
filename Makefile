@@ -268,7 +268,7 @@ $(BUILD_DIR)/socket_rx_test: tests/socket_rx_test.c $(SRC_DIR)/socket.c \
 $(BUILD_DIR)/physmem_test: tests/physmem_test.c $(SRC_DIR)/physmem.c \
                            $(SRC_DIR)/physmem.h $(SRC_DIR)/dtb.h \
                            $(SRC_DIR)/mmu.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -I$(SRC_DIR) -Iinclude \
 	    tests/physmem_test.c $(SRC_DIR)/physmem.c -o $@
 
 $(BUILD_DIR)/heap_test: tests/heap_test.c $(SRC_DIR)/heap.c \
