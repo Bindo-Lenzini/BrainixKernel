@@ -14,6 +14,14 @@
 #define FDT_PROP       3u
 #define FDT_NOP        4u
 #define FDT_END        9u
+#define FDT_HEADER_SIZE 40u
+
+typedef struct {
+    const uint8_t *structure;
+    const uint8_t *strings;
+    uint32_t structure_size;
+    uint32_t strings_size;
+} fdt_view_t;
 
 static const void *g_dtb = 0;
 
@@ -45,6 +53,221 @@ static int compat_contains(const uint8_t *val, uint32_t len, const char *s) {
         off += l + 1;
     }
     return 0;
+}
+
+static int fdt_view_init(fdt_view_t *view) {
+    if (!g_dtb || !view) return 0;
+    const uint8_t *base = (const uint8_t *)g_dtb;
+    if (be32(base) != FDT_MAGIC) return 0;
+
+    uint32_t total = be32(base + 4);
+    uint32_t structure_offset = be32(base + 8);
+    uint32_t strings_offset = be32(base + 12);
+    uint32_t strings_size = be32(base + 32);
+    uint32_t structure_size = be32(base + 36);
+    if (total < FDT_HEADER_SIZE ||
+        structure_offset > total || structure_size > total - structure_offset ||
+        strings_offset > total || strings_size > total - strings_offset) {
+        return 0;
+    }
+
+    view->structure = base + structure_offset;
+    view->strings = base + strings_offset;
+    view->structure_size = structure_size;
+    view->strings_size = strings_size;
+    return 1;
+}
+
+static const char *fdt_property_name(const fdt_view_t *view, uint32_t offset) {
+    if (offset >= view->strings_size) return 0;
+    const char *name = (const char *)(view->strings + offset);
+    uint32_t i = offset;
+    while (i < view->strings_size && view->strings[i] != 0) i++;
+    return i < view->strings_size ? name : 0;
+}
+
+static int fdt_advance_value(const fdt_view_t *view, uint32_t *offset,
+                             uint32_t length) {
+    if (*offset > view->structure_size ||
+        length > view->structure_size - *offset) {
+        return 0;
+    }
+
+    uint32_t end = *offset + length;
+    if (end > UINT32_MAX - 3u) return 0;
+    uint32_t aligned_end = (end + 3u) & ~3u;
+    if (aligned_end > view->structure_size) return 0;
+    *offset = aligned_end;
+    return 1;
+}
+
+static int fdt_node_name(const fdt_view_t *view, uint32_t *offset,
+                         const char **name) {
+    uint32_t start = *offset;
+    uint32_t end = start;
+    while (end < view->structure_size && view->structure[end] != 0) end++;
+    if (end == view->structure_size) return 0;
+
+    uint32_t next = (end + 4u) & ~3u;
+    if (next < end || next > view->structure_size) return 0;
+    *name = (const char *)(view->structure + start);
+    *offset = next;
+    return 1;
+}
+
+static int fdt_string_is(const uint8_t *value, uint32_t length,
+                         const char *expected) {
+    uint32_t i = 0;
+    while (expected[i] != '\0') {
+        if (i >= length || value[i] != (uint8_t)expected[i]) return 0;
+        i++;
+    }
+    return i + 1 == length && value[i] == 0;
+}
+
+int dtb_get_psci_method(dtb_psci_method_t *out) {
+    if (!out) return 0;
+    *out = DTB_PSCI_NONE;
+
+    fdt_view_t view;
+    if (!fdt_view_init(&view)) return 0;
+
+    uint32_t offset = 0;
+    int depth = -1;
+    int psci_depth = -1;
+    while (offset <= view.structure_size &&
+           view.structure_size - offset >= 4) {
+        uint32_t token = be32(view.structure + offset);
+        offset += 4;
+
+        if (token == FDT_BEGIN_NODE) {
+            const char *name;
+            if (!fdt_node_name(&view, &offset, &name)) return 0;
+            depth++;
+            if (depth == 1 && str_eq(name, "psci")) psci_depth = depth;
+        } else if (token == FDT_END_NODE) {
+            if (depth == psci_depth) psci_depth = -1;
+            if (depth < 0) return 0;
+            depth--;
+        } else if (token == FDT_PROP) {
+            if (view.structure_size - offset < 8) return 0;
+            uint32_t length = be32(view.structure + offset);
+            uint32_t name_offset = be32(view.structure + offset + 4);
+            offset += 8;
+            uint32_t value_offset = offset;
+            if (!fdt_advance_value(&view, &offset, length)) return 0;
+
+            const char *name = fdt_property_name(&view, name_offset);
+            if (!name) return 0;
+            const uint8_t *value = view.structure + value_offset;
+            if (depth == psci_depth && str_eq(name, "method")) {
+                if (fdt_string_is(value, length, "hvc"))
+                    *out = DTB_PSCI_HVC;
+                else if (fdt_string_is(value, length, "smc"))
+                    *out = DTB_PSCI_SMC;
+                return *out != DTB_PSCI_NONE;
+            }
+        } else if (token == FDT_NOP) {
+        } else if (token == FDT_END) {
+            return 0;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+int dtb_get_cpu_ids(uint64_t *out, int max) {
+    if (!out || max <= 0) return 0;
+
+    fdt_view_t view;
+    if (!fdt_view_init(&view)) return 0;
+
+    uint32_t offset = 0;
+    int depth = -1;
+    int cpus_depth = -1;
+    int cpu_depth = -1;
+    uint32_t address_cells = 1;
+    uint64_t cpu_id = 0;
+    int cpu_has_reg = 0;
+    int cpu_enabled = 1;
+    int count = 0;
+    int saw_root = 0;
+    int ended = 0;
+
+    while (offset <= view.structure_size &&
+           view.structure_size - offset >= 4) {
+        uint32_t token = be32(view.structure + offset);
+        offset += 4;
+
+        if (token == FDT_BEGIN_NODE) {
+            const char *name;
+            if (!fdt_node_name(&view, &offset, &name)) return 0;
+            depth++;
+            if (depth == 0) saw_root = 1;
+            if (depth == 1 && str_eq(name, "cpus")) {
+                cpus_depth = depth;
+            } else if (cpus_depth >= 0 && depth == cpus_depth + 1 &&
+                       name_is(name, "cpu")) {
+                cpu_depth = depth;
+                cpu_id = 0;
+                cpu_has_reg = 0;
+                cpu_enabled = 1;
+            }
+        } else if (token == FDT_END_NODE) {
+            if (depth == cpu_depth) {
+                if (cpu_enabled && cpu_has_reg) {
+                    for (int i = 0; i < count; i++) {
+                        if (out[i] == cpu_id) return 0;
+                    }
+                    if (count >= max) return 0;
+                    out[count++] = cpu_id;
+                }
+                cpu_depth = -1;
+            }
+            if (depth == cpus_depth) cpus_depth = -1;
+            if (depth < 0) return 0;
+            depth--;
+        } else if (token == FDT_PROP) {
+            if (view.structure_size - offset < 8) return 0;
+            uint32_t length = be32(view.structure + offset);
+            uint32_t name_offset = be32(view.structure + offset + 4);
+            offset += 8;
+            uint32_t value_offset = offset;
+            if (!fdt_advance_value(&view, &offset, length)) return 0;
+
+            const char *name = fdt_property_name(&view, name_offset);
+            if (!name) return 0;
+            const uint8_t *value = view.structure + value_offset;
+
+            if (depth == cpus_depth && str_eq(name, "#address-cells")) {
+                if (length != 4) return 0;
+                address_cells = be32(value);
+                if (address_cells == 0 || address_cells > 2) return 0;
+            } else if (depth == cpu_depth && str_eq(name, "reg")) {
+                if (address_cells == 1 && length >= 4) {
+                    cpu_id = be32(value);
+                } else if (address_cells == 2 && length >= 8) {
+                    cpu_id = be64(value);
+                } else {
+                    return 0;
+                }
+                cpu_has_reg = 1;
+            } else if (depth == cpu_depth && str_eq(name, "status") &&
+                       fdt_string_is(value, length, "disabled")) {
+                cpu_enabled = 0;
+            }
+
+        } else if (token == FDT_NOP) {
+        } else if (token == FDT_END) {
+            ended = 1;
+            break;
+        } else {
+            return 0;
+        }
+    }
+
+    return ended && saw_root && depth == -1 ? count : 0;
 }
 
 int dtb_get_ram_banks(ram_bank_t *out, int max) {

@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "bkfs.h"
 #include "blk.h"
@@ -36,7 +37,21 @@ static uint8_t disk_before[TEST_SECTORS][TEST_BLOCK_SIZE];
 static int fail_write_sector = -1;
 static int fail_read_sector = -1;
 static int failures;
+static struct cred stress_cred;
+static volatile uint32_t stress_ready;
+static volatile uint32_t stress_start;
+static volatile int stress_failed;
 
+typedef struct {
+    uint32_t worker_id;
+} bkfs_worker_arg_t;
+
+typedef struct {
+    struct cred *result;
+} cred_ui_worker_arg_t;
+
+static volatile uint32_t cred_ui_ready;
+static volatile uint32_t cred_ui_start;
 int blk_read_sector(uint64_t sector, void *buf) {
     if (sector >= TEST_SECTORS) return 0;
     if ((int)sector == fail_read_sector) return 0;
@@ -131,10 +146,83 @@ static int rejected_without_disk_write(void) {
     return bkfs_init() == -1 && memcmp(disk, disk_before, sizeof(disk)) == 0;
 }
 
+static void *cred_ui_concurrent_worker(void *argument) {
+    cred_ui_worker_arg_t *worker = (cred_ui_worker_arg_t *)argument;
+    __atomic_add_fetch(&cred_ui_ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&cred_ui_start, __ATOMIC_ACQUIRE)) {
+    }
+    worker->result = cred_ui();
+    return 0;
+}
+
+static void *bkfs_concurrent_worker(void *argument) {
+    const bkfs_worker_arg_t *worker = (const bkfs_worker_arg_t *)argument;
+    __atomic_add_fetch(&stress_ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&stress_start, __ATOMIC_ACQUIRE)) {
+    }
+
+    for (uint32_t i = 0; i < 4; i++) {
+        char name[32];
+        uint8_t expected[4] = {
+            (uint8_t)worker->worker_id, (uint8_t)i, 0xA5, 0x5A,
+        };
+        uint8_t actual[sizeof(expected)] = {0};
+        int name_length = snprintf(name, sizeof(name), "smp-%u-%u",
+                                   worker->worker_id, i);
+        if (name_length <= 0 || (size_t)name_length >= sizeof(name) ||
+            bkfs_create_for(name, &stress_cred, 0600) != BKFS_OK) {
+            __atomic_store_n(&stress_failed, 1, __ATOMIC_RELAXED);
+            continue;
+        }
+
+        int wrote = bkfs_write_for(name, expected, sizeof(expected),
+                                   &stress_cred);
+        int read = wrote == (int)sizeof(expected)
+            ? bkfs_read_for(name, actual, sizeof(actual), &stress_cred) : -1;
+        if (read != (int)sizeof(expected) ||
+            memcmp(actual, expected, sizeof(expected)) != 0) {
+            __atomic_store_n(&stress_failed, 1, __ATOMIC_RELAXED);
+        }
+        if (bkfs_delete_for(name, &stress_cred) != BKFS_OK) {
+            __atomic_store_n(&stress_failed, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     reset_disk();
     check(bkfs_init() == 0, "blank disk identified as unformatted");
     check(bkfs_format() == BKFS_OK, "new v3 filesystem formatted");
+
+    pthread_t cred_threads[4];
+    cred_ui_worker_arg_t cred_arguments[4] = {0};
+    uint32_t cred_threads_created = 0;
+    for (; cred_threads_created < 4; cred_threads_created++) {
+        if (pthread_create(&cred_threads[cred_threads_created], 0,
+                           cred_ui_concurrent_worker,
+                           &cred_arguments[cred_threads_created]) != 0) {
+            break;
+        }
+    }
+    while (__atomic_load_n(&cred_ui_ready, __ATOMIC_ACQUIRE) <
+           cred_threads_created) {
+    }
+    __atomic_store_n(&cred_ui_start, 1, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < cred_threads_created; i++) {
+        pthread_join(cred_threads[i], 0);
+    }
+    int cred_ui_valid = cred_threads_created == 4;
+    for (uint32_t i = 0; i < cred_threads_created; i++) {
+        cred_ui_valid &= cred_arguments[i].result == cred_arguments[0].result;
+    }
+    cred_ui_valid = cred_ui_valid && cred_arguments[0].result &&
+                    cred_arguments[0].result->euid == DEFAULT_UID &&
+                    cred_arguments[0].result->egid == DEFAULT_GID &&
+                    cred_arguments[0].result->cap_effective == 0 &&
+                    cred_arguments[0].result->cap_permitted == 0;
+    check(cred_ui_valid,
+          "concurrent UI credential access observes one initialized identity");
 
     reset_disk();
     disk[100][0] = 0xA5;
@@ -264,19 +352,34 @@ int main(void) {
           "unprivileged writes and truncation clear set-ID mode bits");
     int held_inode = -1;
     check(bkfs_create_for("delete-me", &owner, 0600) == BKFS_OK &&
-          (held_inode = bkfs_open("delete-me")) >= 0 &&
-          bkfs_inode_retain(held_inode) == BKFS_OK &&
+          (held_inode = bkfs_open_or_create_retain(
+               "delete-me", 0, &owner, 0600)) >= 0 &&
           bkfs_inode_retain(held_inode) == BKFS_OK &&
           bkfs_delete_for("delete-me", &other) == BKFS_EINVAL &&
           bkfs_delete_for("delete-me", &owner) == BKFS_EBUSY &&
           bkfs_format() == BKFS_EBUSY,
-          "pinned inode cannot be deleted or invalidated by formatting");
+          "atomic open-retain pins inode against delete and format");
     bkfs_inode_release(held_inode);
     check(bkfs_delete_for("delete-me", &owner) == BKFS_EBUSY,
           "inode remains pinned until every reference is released");
     bkfs_inode_release(held_inode);
     check(bkfs_delete_for("delete-me", &owner) == BKFS_OK,
           "delete helper enforces owner policy");
+    held_inode = bkfs_open_or_create_retain("atomic-create", 1, &owner, 0600);
+    check(held_inode >= 0 &&
+          bkfs_delete_for("atomic-create", &owner) == BKFS_EBUSY,
+          "create-open-retain publishes a pinned inode atomically");
+    bkfs_inode_release(held_inode);
+    check(bkfs_delete_for("atomic-create", &owner) == BKFS_OK,
+          "created inode can be deleted after releasing its pin");
+    held_inode = -1;
+    check(bkfs_create_for("atomic-open", &owner, 0600) == BKFS_OK &&
+          (held_inode = bkfs_open_retain("atomic-open")) >= 0 &&
+          bkfs_delete_for("atomic-open", &owner) == BKFS_EBUSY,
+          "open-retain prevents delete before callers use the inode");
+    bkfs_inode_release(held_inode);
+    check(bkfs_delete_for("atomic-open", &owner) == BKFS_OK,
+          "opened inode can be deleted after its pin is released");
     check(bkfs_create_for("group-file", &root, 0640) == BKFS_OK &&
           bkfs_write_for("group-file", "g", 1, &root) == 1 &&
           bkfs_chown_for("group-file", UINT32_MAX, 3000, &root) == BKFS_OK &&
@@ -362,6 +465,34 @@ int main(void) {
     disk[0][0] = 0x55;
     check(bkfs_init() == -1 && disk[0][0] == 0x55,
           "nonempty foreign disk is not treated as unformatted");
+
+    reset_disk();
+    fail_read_sector = -1;
+    int formatted = bkfs_init() == 0 && bkfs_format() == BKFS_OK;
+    check(formatted, "fresh filesystem prepared for concurrent I/O test");
+    if (formatted) {
+        cred_init_unprivileged(&stress_cred);
+        pthread_t threads[4];
+        bkfs_worker_arg_t arguments[4];
+        uint32_t created = 0;
+        for (; created < 4; created++) {
+            arguments[created].worker_id = created;
+            if (pthread_create(&threads[created], 0, bkfs_concurrent_worker,
+                               &arguments[created]) != 0) {
+                __atomic_store_n(&stress_failed, 1, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+        while (__atomic_load_n(&stress_ready, __ATOMIC_ACQUIRE) < created) {
+        }
+        __atomic_store_n(&stress_start, 1, __ATOMIC_RELEASE);
+        for (uint32_t i = 0; i < created; i++) {
+            pthread_join(threads[i], 0);
+        }
+        check(created == 4 &&
+              !__atomic_load_n(&stress_failed, __ATOMIC_RELAXED),
+              "concurrent BKFS create/write/read/delete transactions stay isolated");
+    }
 
     return failures == 0 ? 0 : 1;
 }

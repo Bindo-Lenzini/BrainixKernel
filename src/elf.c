@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "elf.h"
 #include "mmu.h"
+#include "smp.h"
 
 #define EI_NIDENT 16
 
@@ -45,18 +46,29 @@ typedef struct __attribute__((packed)) {
 #define ELFDATA2LSB      1
 
 // Последняя ошибка.
-static char g_elf_err[100] = {0};
+static char g_elf_err[SMP_MAX_CPUS][100];
 
-static void set_err(const char *s) {
-    int i = 0;
-    while (s[i] && i < 99) { g_elf_err[i] = s[i]; i++; }
-    g_elf_err[i] = 0;
+static uint32_t elf_error_cpu(void) {
+#if defined(__aarch64__) && defined(__STDC_HOSTED__) && !__STDC_HOSTED__
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    uint32_t cpu_id = (uint32_t)(mpidr & 0xFFu);
+    if (cpu_id < SMP_MAX_CPUS) return cpu_id;
+#endif
+    return 0;
 }
 
-const char *elf_last_error(void) { return g_elf_err; }
+static void set_err(const char *s) {
+    char *error = g_elf_err[elf_error_cpu()];
+    int i = 0;
+    while (s[i] && i < 99) { error[i] = s[i]; i++; }
+    error[i] = 0;
+}
+
+const char *elf_last_error(void) { return g_elf_err[elf_error_cpu()]; }
 
 int elf_parse(const uint8_t *data, uint32_t len, elf_info_t *out) {
-    g_elf_err[0] = 0;
+    g_elf_err[elf_error_cpu()][0] = 0;
 
     if (!data || !out) {
         set_err("null pointer");

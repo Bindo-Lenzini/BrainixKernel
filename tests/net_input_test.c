@@ -139,7 +139,6 @@ int main(void) {
           "IPv4 reserved fragment flag is rejected");
 
     int socket_idx = sock_alloc(0x5678);
-    socket_t *socket = sock_get(socket_idx);
     make_ipv4_frame(frame, 28, 17);
     uint8_t *udp = frame + 14 + 20;
     udp[0] = 0x12;
@@ -147,8 +146,12 @@ int main(void) {
     udp[2] = 0x56;
     udp[3] = 0x78;
     udp[5] = 8;
-    check(socket && udp_handle_ipv4(frame + 14, 28) &&
-          socket->rx_head != socket->rx_tail,
+    uint8_t udp_payload[1];
+    uint64_t udp_ticket = 0;
+    check(socket_idx >= 0 && udp_handle_ipv4(frame + 14, 28) &&
+          sock_peek_rx(socket_idx, udp_payload, sizeof(udp_payload), 0, 0,
+                       &udp_ticket) == 0 &&
+          udp_ticket != 0,
           "valid UDP datagram is queued");
     udp[5] = 7;
     check(!udp_handle_ipv4(frame + 14, 28),
@@ -156,26 +159,26 @@ int main(void) {
     udp[5] = 9;
     check(!udp_handle_ipv4(frame + 14, 28),
           "UDP lengths beyond the IPv4 payload are rejected");
-    if (socket_idx >= 0) sock_free(socket_idx);
+    if (socket_idx >= 0) {
+        if (udp_ticket) sock_consume_rx(socket_idx, udp_ticket, 0);
+        sock_free(socket_idx);
+    }
 
     int tcp_idx = tcp_alloc();
-    tcp_conn_t *connection = tcp_get(tcp_idx);
+    uint8_t tcp_local_ip[4] = {10, 0, 0, 1};
+    uint8_t tcp_remote_ip[4] = {1, 2, 3, 4};
     make_ipv4_frame(frame, 40, 6);
     uint8_t *tcp = frame + 14 + 20;
     tcp[0] = 0x12;
     tcp[1] = 0x34;
     tcp[12] = 0xF0;
     tcp[13] = TCP_FIN;
-    if (connection) {
-        connection->state = TCP_ESTABLISHED;
-        connection->remote_port = 0x1234;
-        connection->remote_ip[0] = 1;
-        connection->remote_ip[1] = 2;
-        connection->remote_ip[2] = 3;
-        connection->remote_ip[3] = 4;
-    }
-    check(connection && !tcp_handle_ipv4(frame + 14, 40) &&
-          !connection->peer_closed,
+    int tcp_started = tcp_idx >= 0 &&
+        tcp_connect_start(tcp_idx, tcp_local_ip, 40000,
+                          tcp_remote_ip, 0x1234);
+    check(tcp_started && !tcp_handle_ipv4(frame + 14, 40) &&
+          tcp_connection_state(tcp_idx) == TCP_SYN_SENT &&
+          !tcp_peer_closed(tcp_idx),
           "TCP data offset beyond the IPv4 packet is rejected without state change");
     if (tcp_idx >= 0) tcp_free(tcp_idx);
 

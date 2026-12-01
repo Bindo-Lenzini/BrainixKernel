@@ -2,11 +2,11 @@
 //
 // Двухуровневый аллокатор поверх physmem:
 //
-//   1) Slab для size ≤ 4096:
+//   1) Slab для size ≤ 2048:
 //      страница режется на слоты фиксированного размера, свободные
 //      объекты хранят указатель next на месте payload.
 //
-//   2) Page-based для 4096 < size ≤ 64 KB:
+//   2) Page-based для 2048 < size ≤ 64 KB:
 //      запрашиваем N подряд идущих страниц у physmem, в начале
 //      кладём заголовок, возвращаем payload.
 //
@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include "heap.h"
 #include "physmem.h"
+#include "spinlock.h"
 
 #define HEAP_MAGIC  0xB1055EEDu
 
@@ -46,9 +47,9 @@ typedef struct alloc_hdr {
 //   offset 8: extra (8)
 // → ptr - 8 == &magic, что и использует kfree для диспетчеризации.
 
-#define NUM_BUCKETS 9
+#define NUM_BUCKETS 8
 static const size_t bucket_sizes[NUM_BUCKETS] = {
-    16, 32, 64, 128, 256, 512, 1024, 2048, 4096
+    16, 32, 64, 128, 256, 512, 1024, 2048
 };
 
 // Свободный объект в slab-бакете: первые 8 байт payload хранят next.
@@ -57,6 +58,7 @@ typedef struct free_obj {
 } free_obj_t;
 
 static free_obj_t *buckets[NUM_BUCKETS];
+static spinlock_t heap_lock = SPINLOCK_INIT;
 
 // Размер slab-слота: заголовок + payload, выровнено на 16.
 static size_t slot_size(int i) {
@@ -71,7 +73,10 @@ static int refill(int i) {
 
     size_t ss = slot_size(i);
     size_t n  = PAGE_SIZE / ss;
-    if (n == 0) return -1;
+    if (n == 0) {
+        phys_free_page(page);
+        return -1;
+    }
 
     for (size_t k = 0; k < n; k++) {
         uint8_t *slot = page + k * ss;
@@ -84,7 +89,9 @@ static int refill(int i) {
 }
 
 void heap_init(void) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&heap_lock);
     for (int i = 0; i < NUM_BUCKETS; i++) buckets[i] = 0;
+    spinlock_unlock_irqrestore(&heap_lock, irq_state);
 }
 
 // Найти минимальный бакет, вмещающий size.
@@ -102,8 +109,12 @@ void *kmalloc(size_t size) {
     if (size <= bucket_sizes[NUM_BUCKETS - 1]) {
         int i = find_bucket(size);
         if (i < 0) return 0;
+        spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&heap_lock);
         if (!buckets[i]) {
-            if (refill(i) < 0) return 0;
+            if (refill(i) < 0) {
+                spinlock_unlock_irqrestore(&heap_lock, irq_state);
+                return 0;
+            }
         }
         free_obj_t *fo = buckets[i];
         buckets[i] = fo->next;
@@ -112,6 +123,7 @@ void *kmalloc(size_t size) {
         hdr->magic = HEAP_MAGIC;
         hdr->kind  = KIND_SLAB;
         hdr->extra = (uint64_t)i;
+        spinlock_unlock_irqrestore(&heap_lock, irq_state);
         return (void *)fo;
     }
 
@@ -143,9 +155,11 @@ void kfree(void *ptr) {
     if (hdr->kind == KIND_SLAB) {
         uint32_t b = (uint32_t)hdr->extra;
         if (b >= NUM_BUCKETS) return;
+        spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&heap_lock);
         free_obj_t *fo = (free_obj_t *)ptr;
         fo->next = buckets[b];
         buckets[b] = fo;
+        spinlock_unlock_irqrestore(&heap_lock, irq_state);
         return;
     }
 

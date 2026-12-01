@@ -181,8 +181,13 @@ static int wait_reply(uint8_t want_type, dhcp_reply_t *out, int timeout_iters) {
         uint32_t flen = 0;
         while (vnet_recv(rxbuf, sizeof(rxbuf), &flen)) {
             dhcp_reply_t r;
-            if (parse_dhcp_reply(rxbuf, flen, &r) && r.msg_type == want_type) {
-                *out = r; return 1;
+            if (parse_dhcp_reply(rxbuf, flen, &r)) {
+                if (r.msg_type == want_type) {
+                    *out = r;
+                    return 1;
+                }
+            } else {
+                net_process_frame(rxbuf, flen);
             }
         }
         for (volatile int i = 0; i < 500000; i++) {}
@@ -223,10 +228,15 @@ int dhcp_acquire(void) {
         uart_puts("  [dhcp] no ACK (timeout)\n"); return 0;
     }
     ipv4_t ip;  mem_copy(ip.b, ack.yiaddr, 4);
-    net_set_ip(ip);
-    if (ack.has_mask) { ipv4_t m; mem_copy(m.b, ack.mask, 4); net_set_netmask(m); }
-    else              { ipv4_t m = {{255,255,255,0}};         net_set_netmask(m); }
-    if (ack.has_gw)   { ipv4_t g; mem_copy(g.b, ack.gw, 4);   net_set_gateway(g); }
+    ipv4_t mask;
+    if (ack.has_mask) mem_copy(mask.b, ack.mask, 4);
+    else {
+        ipv4_t default_mask = {{255,255,255,0}};
+        mask = default_mask;
+    }
+    ipv4_t gateway = net_get_gateway();
+    if (ack.has_gw) mem_copy(gateway.b, ack.gw, 4);
+    net_set_config(ip, gateway, mask);
     uart_puts("  [dhcp] ACK: ip=");  net_print_ip("", net_get_ip());
     uart_puts("  [dhcp]      gw=");  net_print_ip("", net_get_gateway());
     uart_puts("  [dhcp]    mask=");  net_print_ip("", net_get_netmask());

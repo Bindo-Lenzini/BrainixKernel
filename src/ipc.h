@@ -28,6 +28,18 @@
 #define IPC_FILE_RIGHT_DELEGATE 0x04
 #define IPC_FILE_RIGHT_ALL      0x07
 
+typedef struct {
+    uint64_t sequence;
+    uint32_t length;
+    uint8_t transfer_type;
+    int transfer_idx;
+    uint8_t transfer_endpoint;
+    uint8_t transfer_rights;
+    uintptr_t transfer_file;
+    int transfer_inode;
+    uint32_t transfer_offset;
+} ipc_message_info_t;
+
 int ipc_alloc(void);
 void ipc_abort(int idx);
 void ipc_ref(int idx, uint8_t endpoint);
@@ -66,6 +78,11 @@ int ipc_consume_endpoint(int idx, uint8_t endpoint, int *transfer_idx,
                          uint8_t *transfer_rights);
 int ipc_consume_vfs(int idx, uint8_t endpoint, int *transfer_idx,
                     uint8_t *transfer_endpoint, uint8_t *transfer_rights);
+int ipc_peek_message(int idx, uint8_t endpoint, void *message,
+                     uint32_t capacity, ipc_message_info_t *out_info);
+/* Consumes only the ticketed head message and transfers any queued reference. */
+int ipc_consume_message(int idx, uint8_t endpoint, uint64_t sequence,
+                        ipc_message_info_t *out_info);
 int ipc_consume_initrd(int idx, uint8_t endpoint, uintptr_t *file,
                        uint32_t *offset, uint8_t *transfer_rights);
 int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,

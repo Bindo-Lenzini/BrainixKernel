@@ -38,6 +38,9 @@ SECTIONS
         __boot_end = .;
     }
 
+    smp_secondary_entry_kva = smp_secondary_entry + KERNEL_VA_OFFSET;
+    smp_boot_status_kva = smp_boot_status + KERNEL_VA_OFFSET;
+
     /* ===================== main kernel ===================== */
     . = __boot_end + KERNEL_VA_OFFSET;
 

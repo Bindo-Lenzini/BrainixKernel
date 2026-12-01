@@ -3,8 +3,14 @@
 #include "heap.h"
 #include <stddef.h>
 
-static struct cred g_ui_cred;
-static int g_ui_cred_initialized;
+static struct cred g_ui_cred = {
+    .uid = DEFAULT_UID,
+    .euid = DEFAULT_UID,
+    .suid = DEFAULT_UID,
+    .gid = DEFAULT_GID,
+    .egid = DEFAULT_GID,
+    .sgid = DEFAULT_GID,
+};
 
 void cred_init_root(struct cred *c) {
     c->supplementary_group_count = 0;
@@ -91,10 +97,6 @@ int cred_set_supplementary_groups(struct cred *c, const gid_t *groups,
 }
 
 struct cred *cred_ui(void) {
-    if (!g_ui_cred_initialized) {
-        cred_init_unprivileged(&g_ui_cred);
-        g_ui_cred_initialized = 1;
-    }
     return &g_ui_cred;
 }
 

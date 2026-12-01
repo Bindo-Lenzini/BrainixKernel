@@ -168,36 +168,21 @@ uint64_t exception_sync_handler(uint64_t sp) {
         }
 
         fault_report("Data", is_write, esr, far, elr);
-        task_t *cur = sched_current();
-        if (cur) {
-            cur->exit_code = 0xDEAD0000ULL | fsc;
-            cur->state     = TASK_DEAD;
-            sched_reparent_children(cur->id);
-        }
+        sched_mark_current_dead(0xDEAD0000ULL | fsc);
         return sched_yield_from_frame(sp);
     }
 
     // ---------- Instruction Abort из EL0 ----------
     if (ec == 0x20 && from_el0) {
         fault_report("Instr", 0, esr, far, elr);
-        task_t *cur = sched_current();
-        if (cur) {
-            cur->exit_code = 0xDEAD0000ULL | (esr & 0x3F);
-            cur->state     = TASK_DEAD;
-            sched_reparent_children(cur->id);
-        }
+        sched_mark_current_dead(0xDEAD0000ULL | (esr & 0x3F));
         return sched_yield_from_frame(sp);
     }
 
     // ---------- Прочее из EL0 — тоже убиваем, но логируем ----------
     if (from_el0) {
         fault_report("Other", 0, esr, far, elr);
-        task_t *cur = sched_current();
-        if (cur) {
-            cur->exit_code = 0xDEAD0000ULL | ec;
-            cur->state     = TASK_DEAD;
-            sched_reparent_children(cur->id);
-        }
+        sched_mark_current_dead(0xDEAD0000ULL | ec);
         return sched_yield_from_frame(sp);
     }
 

@@ -14,7 +14,7 @@ void cspace_init(cspace_t *cs) {
 
 int cspace_alloc(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights, uint32_t *out_cindex) {
     if (!cs || !out_cindex) return -1;
-    spinlock_lock(&cs->lock);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&cs->lock);
     for (int i = 0; i < CSPACE_SIZE; i++) {
         if (cs->caps[i].type == CAP_TYPE_NONE) {
             cs->caps[i].type = type;
@@ -23,10 +23,10 @@ int cspace_alloc(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights, u
             cs->caps[i].generation++;
             cs->used++;
             *out_cindex = i;
-            spinlock_unlock(&cs->lock);
+            spinlock_unlock_irqrestore(&cs->lock, irq_state);
             return 0;
         }
     }
-    spinlock_unlock(&cs->lock);
+    spinlock_unlock_irqrestore(&cs->lock, irq_state);
     return -1;
 }

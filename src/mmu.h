@@ -47,11 +47,13 @@ void mmu_release_asid(uint16_t asid);
 // записи TLB, помеченные этим ASID, остаются валидными.
 void mmu_switch_ttbr0(uint64_t l0_pa, uint16_t asid);
 
-// Сбросить TLB только для одного ASID.
+// Invalidate one ASID's TLB entries across the inner-shareable CPU domain.
 void mmu_flush_asid(uint16_t asid);
 
 // Инициализация MMU.
 void mmu_init(void);
+// Switches a secondary CPU from the temporary boot map to the kernel map.
+void mmu_init_secondary(void);
 
 // Создаёт пустую L0 для user-задачи. Возвращает PA.
 uint64_t mmu_create_user_as(void);

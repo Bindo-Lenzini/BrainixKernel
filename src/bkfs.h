@@ -55,6 +55,10 @@ int  bkfs_list_for(int idx, char *name_out, uint32_t name_max,
 
 // Low-level API (для syscalls).
 int  bkfs_open(const char *name);
+// The retained variants pin the inode until bkfs_inode_release().
+int  bkfs_open_retain(const char *name);
+int  bkfs_open_or_create_retain(const char *name, int create,
+                                const struct cred *cred, uint32_t mode);
 int  bkfs_get_metadata(int inode, uint32_t *uid, uint32_t *gid,
                        uint32_t *mode);
 int  bkfs_size(int inode);

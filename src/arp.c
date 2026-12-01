@@ -5,6 +5,7 @@
 #include "arp.h"
 #include "net.h"
 #include "virtio_net.h"
+#include "spinlock.h"
 
 extern void uart_puts(const char *s);
 extern void uart_putu(uint64_t v);
@@ -19,6 +20,7 @@ typedef struct {
 } arp_entry_t;
 
 static arp_entry_t g_table[ARP_MAX];
+static spinlock_t g_arp_lock = SPINLOCK_INIT;
 
 static void mem_copy(void *d, const void *s, uint32_t n) {
     uint8_t *dd = (uint8_t *)d;
@@ -37,19 +39,26 @@ static arp_entry_t *arp_find(ipv4_t ip) {
 }
 
 static void arp_add(ipv4_t ip, const uint8_t *mac) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_arp_lock);
     arp_entry_t *e = arp_find(ip);
-    if (e) { mem_copy(e->mac.b, mac, 6); return; }
+    if (e) {
+        mem_copy(e->mac.b, mac, 6);
+        spinlock_unlock_irqrestore(&g_arp_lock, irq_state);
+        return;
+    }
     for (int i = 0; i < ARP_MAX; i++) {
         if (!g_table[i].valid) {
             g_table[i].ip = ip;
             mem_copy(g_table[i].mac.b, mac, 6);
             g_table[i].valid = 1;
+            spinlock_unlock_irqrestore(&g_arp_lock, irq_state);
             return;
         }
     }
     g_table[0].ip = ip;
     mem_copy(g_table[0].mac.b, mac, 6);
     g_table[0].valid = 1;
+    spinlock_unlock_irqrestore(&g_arp_lock, irq_state);
 }
 
 static int arp_send_request(ipv4_t target) {
@@ -129,13 +138,21 @@ int arp_handle_frame(const uint8_t *frame, uint32_t len) {
 }
 
 void arp_init(void) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_arp_lock);
     for (int i = 0; i < ARP_MAX; i++) g_table[i].valid = 0;
+    spinlock_unlock_irqrestore(&g_arp_lock, irq_state);
 }
 
 int arp_lookup(ipv4_t ip, mac_t *out_mac) {
+    if (!out_mac) return 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_arp_lock);
     arp_entry_t *e = arp_find(ip);
-    if (!e) return 0;
+    if (!e) {
+        spinlock_unlock_irqrestore(&g_arp_lock, irq_state);
+        return 0;
+    }
     *out_mac = e->mac;
+    spinlock_unlock_irqrestore(&g_arp_lock, irq_state);
     return 1;
 }
 
@@ -146,6 +163,7 @@ int arp_resolve(ipv4_t ip, mac_t *out_mac) {
     uint8_t frame[1600];
     int total_frames = 0;
     for (int attempt = 0; attempt < 200; attempt++) {
+        if (arp_lookup(ip, out_mac)) return 1;
         uint32_t flen = 0;
         while (vnet_recv(frame, sizeof(frame), &flen)) {
             total_frames++;
@@ -162,11 +180,10 @@ int arp_resolve(ipv4_t ip, mac_t *out_mac) {
                 uart_puts("\n");
             }
 
-            if (arp_handle_frame(frame, flen)) {
-                if (arp_lookup(ip, out_mac)) {
-                    uart_puts("  [arp] resolved!\n");
-                    return 1;
-                }
+            net_process_frame(frame, flen);
+            if (arp_lookup(ip, out_mac)) {
+                uart_puts("  [arp] resolved!\n");
+                return 1;
             }
         }
         // ~10 мс

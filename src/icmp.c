@@ -5,6 +5,7 @@
 #include "icmp.h"
 #include "net.h"
 #include "virtio_net.h"
+#include "spinlock.h"
 
 extern void uart_puts(const char *s);
 extern void uart_putu(uint64_t v);
@@ -60,6 +61,7 @@ static uint16_t ip_checksum(const void *data, uint32_t len) {
 static uint16_t g_ident = 0x4242;
 static int      g_got_reply = 0;
 static uint16_t g_reply_seq = 0;
+static spinlock_t g_icmp_lock = SPINLOCK_INIT;
 
 int icmp_handle_frame(const uint8_t *frame, uint32_t len) {
     const uint8_t *ip_bytes;
@@ -84,10 +86,20 @@ int icmp_handle_frame(const uint8_t *frame, uint32_t len) {
     uart_puts("\n");
 
     if (ic->type == ICMP_ECHO_REPLY && ntohs16(ic->ident) == g_ident) {
+        spinlock_irq_state_t irq_state =
+            spinlock_lock_irqsave(&g_icmp_lock);
         g_got_reply = 1;
         g_reply_seq = ntohs16(ic->seq);
+        spinlock_unlock_irqrestore(&g_icmp_lock, irq_state);
     }
     return 1;
+}
+
+static int icmp_reply_received(uint16_t seq) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_icmp_lock);
+    int received = g_got_reply && g_reply_seq == seq;
+    spinlock_unlock_irqrestore(&g_icmp_lock, irq_state);
+    return received;
 }
 
 int icmp_ping(ipv4_t target, mac_t target_mac, uint16_t seq) {
@@ -134,7 +146,10 @@ int icmp_ping(ipv4_t target, mac_t target_mac, uint16_t seq) {
     uart_putu((uint64_t)seq);
     uart_puts("\n");
 
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_icmp_lock);
     g_got_reply = 0;
+    g_reply_seq = 0;
+    spinlock_unlock_irqrestore(&g_icmp_lock, irq_state);
 
     if (!vnet_send(frame, total)) return 0;
 
@@ -142,9 +157,10 @@ int icmp_ping(ipv4_t target, mac_t target_mac, uint16_t seq) {
     for (int iter = 0; iter < 300; iter++) {
         uint32_t flen = 0;
         while (vnet_recv(rxbuf, sizeof(rxbuf), &flen)) {
-            icmp_handle_frame(rxbuf, flen);
-            if (g_got_reply) return 1;
+            net_process_frame(rxbuf, flen);
+            if (icmp_reply_received(seq)) return 1;
         }
+        if (icmp_reply_received(seq)) return 1;
         if ((iter % 20) == 19) {
             for (volatile int i = 0; i < 2000000; i++) {}
         }

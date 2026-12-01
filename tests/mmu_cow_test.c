@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include "mmu.h"
 #include "physmem.h"
 
@@ -135,6 +136,24 @@ static int check(int condition, const char *description) {
     }
     printf("PASS: %s\n", description);
     return 1;
+}
+
+#define ASID_TEST_THREAD_COUNT 6
+#define ASID_TEST_PER_THREAD   32
+
+typedef struct {
+    uint16_t ids[ASID_TEST_PER_THREAD];
+    int count;
+} asid_thread_result_t;
+
+static void *allocate_asids(void *context) {
+    asid_thread_result_t *result = (asid_thread_result_t *)context;
+    for (int i = 0; i < ASID_TEST_PER_THREAD; i++) {
+        uint16_t asid = mmu_alloc_asid();
+        if (asid == 0) break;
+        result->ids[result->count++] = asid;
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -379,5 +398,40 @@ int main(void) {
     passed &= check(mmu_alloc_asid() == 1,
                     "ASID allocator returns to its initial state after release");
     mmu_release_asid(1);
+
+    pthread_t threads[ASID_TEST_THREAD_COUNT];
+    asid_thread_result_t results[ASID_TEST_THREAD_COUNT] = {0};
+    int started = 0;
+    for (; started < ASID_TEST_THREAD_COUNT; started++) {
+        if (pthread_create(&threads[started], NULL, allocate_asids,
+                           &results[started]) != 0) {
+            break;
+        }
+    }
+    int joined = 1;
+    for (int i = 0; i < started; i++) {
+        if (pthread_join(threads[i], NULL) != 0) joined = 0;
+    }
+
+    int unique = started == ASID_TEST_THREAD_COUNT && joined;
+    for (int i = 0; i < started; i++) {
+        if (results[i].count != ASID_TEST_PER_THREAD) unique = 0;
+        for (int j = 0; j < results[i].count; j++) {
+            uint16_t asid = results[i].ids[j];
+            if (asid < ASID_USER_FIRST || asid > ASID_MAX) unique = 0;
+            for (int other = 0; other <= i; other++) {
+                int limit = other == i ? j : results[other].count;
+                for (int k = 0; k < limit; k++) {
+                    if (results[other].ids[k] == asid) unique = 0;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < started; i++) {
+        for (int j = 0; j < results[i].count; j++)
+            mmu_release_asid(results[i].ids[j]);
+    }
+    passed &= check(unique,
+                    "concurrent ASID allocations remain unique and in range");
     return passed ? 0 : 1;
 }

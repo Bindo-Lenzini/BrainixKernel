@@ -120,7 +120,7 @@ void physmem_init(void) {
 }
 
 void *phys_alloc_page(void) {
-    spinlock_lock(&phys_lock);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
     for (uint64_t i = 0; i < g_total_pages; i++) {
         if (bm_test(i)) continue;
         bm_set(i);
@@ -132,12 +132,12 @@ void *phys_alloc_page(void) {
             if (i < g_banks[b].first_page + g_banks[b].num_pages) {
                 uint64_t off = i - g_banks[b].first_page;
                 uint64_t pa  = g_banks[b].base + off * PAGE_SIZE;
-                spinlock_unlock(&phys_lock);
+                spinlock_unlock_irqrestore(&phys_lock, irq_state);
                 return PA_TO_KVA(pa);
             }
         }
     }
-    spinlock_unlock(&phys_lock);
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
     return 0;
 }
 
@@ -145,6 +145,7 @@ void *phys_alloc_pages(uint64_t n) {
     if (n == 0 || n > g_total_pages) return 0;
     if (n == 1) return phys_alloc_page();
 
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
     for (int b = 0; b < g_num_banks; b++) {
         uint64_t first = g_banks[b].first_page;
         uint64_t count = g_banks[b].num_pages;
@@ -166,9 +167,11 @@ void *phys_alloc_pages(uint64_t n) {
                 g_executable_mappings[first + start + k] = 0;
             }
             uint64_t pa = g_banks[b].base + start * PAGE_SIZE;
+            spinlock_unlock_irqrestore(&phys_lock, irq_state);
             return PA_TO_KVA(pa);
         }
     }
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
     return 0;
 }
 
@@ -183,19 +186,19 @@ void phys_free_page(void *kva) {
     uint64_t off = (pa - g_banks[b].base) / PAGE_SIZE;
     uint64_t idx = g_banks[b].first_page + off;
 
-    spinlock_lock(&phys_lock);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
     if (g_refcount[idx] > 1) {
         g_refcount[idx]--;
-        spinlock_unlock(&phys_lock);
+        spinlock_unlock_irqrestore(&phys_lock, irq_state);
         return;
     }
     if (g_writable_mappings[idx] || g_executable_mappings[idx]) {
-        spinlock_unlock(&phys_lock);
+        spinlock_unlock_irqrestore(&phys_lock, irq_state);
         return;
     }
     g_refcount[idx] = 0;
     bm_clear(idx);
-    spinlock_unlock(&phys_lock);
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
 }
 
 // ------------------------------------------------------------------
@@ -214,15 +217,23 @@ int phys_mapping_add(void *kva, int writable, int executable) {
     uint64_t pa = (uint64_t)kva - KERNEL_VA_OFFSET;
     if (pa & (PAGE_SIZE - 1)) return 0;
     uint64_t idx = page_index_of(pa);
-    if (idx == (uint64_t)-1 || g_refcount[idx] == 0) return 0;
+    if (idx == (uint64_t)-1) return 0;
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
+    if (g_refcount[idx] == 0) {
+        spinlock_unlock_irqrestore(&phys_lock, irq_state);
+        return 0;
+    }
     if ((writable && g_executable_mappings[idx] != 0) ||
         (executable && g_writable_mappings[idx] != 0) ||
         (writable && g_writable_mappings[idx] == UINT16_MAX) ||
         (executable && g_executable_mappings[idx] == UINT16_MAX)) {
+        spinlock_unlock_irqrestore(&phys_lock, irq_state);
         return 0;
     }
     if (writable) g_writable_mappings[idx]++;
     if (executable) g_executable_mappings[idx]++;
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
     return 1;
 }
 
@@ -232,10 +243,13 @@ void phys_mapping_remove(void *kva, int writable, int executable) {
     if (pa & (PAGE_SIZE - 1)) return;
     uint64_t idx = page_index_of(pa);
     if (idx == (uint64_t)-1) return;
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
     if (writable && g_writable_mappings[idx] != 0)
         g_writable_mappings[idx]--;
     if (executable && g_executable_mappings[idx] != 0)
         g_executable_mappings[idx]--;
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
 }
 
 void phys_inc_ref(void *kva) {
@@ -244,7 +258,10 @@ void phys_inc_ref(void *kva) {
     if (pa & (PAGE_SIZE - 1)) return;
     uint64_t idx = page_index_of(pa);
     if (idx == (uint64_t)-1) return;
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
     if (g_refcount[idx] < 0xFFFF) g_refcount[idx]++;
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
 }
 
 uint16_t phys_get_ref(void *kva) {
@@ -253,15 +270,21 @@ uint16_t phys_get_ref(void *kva) {
     if (pa & (PAGE_SIZE - 1)) return 0;
     uint64_t idx = page_index_of(pa);
     if (idx == (uint64_t)-1) return 0;
-    return g_refcount[idx];
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
+    uint16_t refcount = g_refcount[idx];
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
+    return refcount;
 }
 
 uint64_t physmem_total_pages(void) { return g_total_pages; }
 
 uint64_t physmem_free_pages(void) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&phys_lock);
     uint64_t free = 0;
     for (uint64_t i = 0; i < g_total_pages; i++) {
         if (!bm_test(i)) free++;
     }
+    spinlock_unlock_irqrestore(&phys_lock, irq_state);
     return free;
 }

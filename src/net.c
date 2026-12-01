@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "net.h"
 #include "virtio_net.h"
+#include "spinlock.h"
 
 extern void uart_puts(const char *s);
 extern void uart_putu(uint64_t v);
@@ -13,19 +14,89 @@ static mac_t   g_my_mac;
 static ipv4_t  g_my_ip    = {{10, 0, 2, 15}};
 static ipv4_t  g_gateway  = {{10, 0, 2, 2}};
 static ipv4_t  g_netmask  = {{255, 255, 255, 0}};
+static spinlock_t g_net_config_lock = SPINLOCK_INIT;
+static volatile int g_net_poll_enabled;
 
 void net_init(void) {
-    vnet_get_mac(g_my_mac.b);
+    mac_t mac;
+    vnet_get_mac(mac.b);
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    g_my_mac = mac;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
 }
 
-mac_t  net_get_mac(void)     { return g_my_mac; }
-ipv4_t net_get_ip(void)      { return g_my_ip; }
-ipv4_t net_get_gateway(void) { return g_gateway; }
-ipv4_t net_get_netmask(void) { return g_netmask; }
+mac_t net_get_mac(void) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    mac_t mac = g_my_mac;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+    return mac;
+}
 
-void net_set_ip(ipv4_t ip)        { g_my_ip   = ip; }
-void net_set_gateway(ipv4_t gw)   { g_gateway = gw; }
-void net_set_netmask(ipv4_t mask) { g_netmask = mask; }
+ipv4_t net_get_ip(void) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    ipv4_t ip = g_my_ip;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+    return ip;
+}
+
+ipv4_t net_get_gateway(void) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    ipv4_t gateway = g_gateway;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+    return gateway;
+}
+
+ipv4_t net_get_netmask(void) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    ipv4_t netmask = g_netmask;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+    return netmask;
+}
+
+void net_set_config(ipv4_t ip, ipv4_t gateway, ipv4_t netmask) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    g_my_ip = ip;
+    g_gateway = gateway;
+    g_netmask = netmask;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+}
+
+void net_set_ip(ipv4_t ip) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    g_my_ip = ip;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+}
+
+void net_set_gateway(ipv4_t gateway) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    g_gateway = gateway;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+}
+
+void net_set_netmask(ipv4_t netmask) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    g_netmask = netmask;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+}
+
+static void net_get_route_config(ipv4_t *ip, ipv4_t *gateway,
+                                 ipv4_t *netmask) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_net_config_lock);
+    *ip = g_my_ip;
+    *gateway = g_gateway;
+    *netmask = g_netmask;
+    spinlock_unlock_irqrestore(&g_net_config_lock, irq_state);
+}
 
 static const char g_hex[] = "0123456789abcdef";
 
@@ -144,39 +215,46 @@ extern int  icmp_handle_frame(const uint8_t *frame, uint32_t len);
 extern int  udp_handle_ipv4(const uint8_t *iph, uint32_t ip_total_len);
 extern int  tcp_handle_ipv4(const uint8_t *iph, uint32_t ip_total_len);
 
+void net_enable_polling(void) {
+    __atomic_store_n(&g_net_poll_enabled, 1, __ATOMIC_RELEASE);
+}
+
+void net_process_frame(const uint8_t *frame, uint32_t flen) {
+    if (!frame || flen < 14) return;
+
+    const eth_hdr_t *eth = (const eth_hdr_t *)frame;
+    uint16_t etype = ntohs16(eth->ethertype);
+
+    if (etype == ETH_TYPE_ARP) {
+        arp_handle_frame(frame, flen);
+        return;
+    }
+
+    if (etype != ETH_TYPE_IPV4) return;
+
+    const uint8_t *iph;
+    uint32_t ip_len;
+    if (!net_ipv4_packet_view(frame, flen, &iph, &ip_len)) return;
+    uint8_t proto = iph[9];
+
+    if (proto == 1) {
+        icmp_handle_frame(frame, flen);
+    } else if (proto == 17) {
+        udp_handle_ipv4(iph, ip_len);
+    } else if (proto == 6) {
+        tcp_handle_ipv4(iph, ip_len);
+    }
+}
+
 void net_poll(void) {
-    if (!vnet_ready()) return;
+    if (!__atomic_load_n(&g_net_poll_enabled, __ATOMIC_ACQUIRE) ||
+        !vnet_ready()) return;
 
     uint8_t frame[1600];
-
     for (int n = 0; n < 8; n++) {
         uint32_t flen = 0;
         if (!vnet_recv(frame, sizeof(frame), &flen)) break;
-        if (flen < 14) continue;
-
-        const eth_hdr_t *eth = (const eth_hdr_t *)frame;
-        uint16_t etype = ntohs16(eth->ethertype);
-
-        if (etype == ETH_TYPE_ARP) {
-            arp_handle_frame(frame, flen);
-            continue;
-        }
-
-        if (etype == ETH_TYPE_IPV4) {
-            const uint8_t *iph;
-            uint32_t ip_len;
-            if (!net_ipv4_packet_view(frame, flen, &iph, &ip_len)) continue;
-            uint8_t proto = iph[9];
-
-            if (proto == 1) {
-                icmp_handle_frame(frame, flen);
-            } else if (proto == 17) {
-                udp_handle_ipv4(iph, ip_len);
-            } else if (proto == 6) {
-                tcp_handle_ipv4(iph, ip_len);
-            }
-            continue;
-        }
+        net_process_frame(frame, flen);
     }
 }
 
@@ -285,8 +363,11 @@ int net_send_tcp(const uint8_t src_ip[4], uint16_t src_port,
 // ============================================================
 
 int net_route_mac(ipv4_t dst_ip, mac_t *out_mac) {
-    ipv4_t my_ip = net_get_ip();
-    ipv4_t mask  = net_get_netmask();
+    if (!out_mac) return 0;
+    ipv4_t my_ip;
+    ipv4_t gateway;
+    ipv4_t mask;
+    net_get_route_config(&my_ip, &gateway, &mask);
 
     int same_subnet = 1;
     for (int i = 0; i < 4; i++) {
@@ -299,6 +380,6 @@ int net_route_mac(ipv4_t dst_ip, mac_t *out_mac) {
     if (same_subnet) {
         return arp_resolve(dst_ip, out_mac);
     } else {
-        return arp_resolve(net_get_gateway(), out_mac);
+        return arp_resolve(gateway, out_mac);
     }
 }

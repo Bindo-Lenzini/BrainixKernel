@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define DTB_MAX_RAM_BANKS 4
+#define DTB_MAX_CPUS 8
 
 typedef struct {
     uint64_t base;
@@ -25,10 +26,18 @@ typedef struct {
     uint64_t ecam_size;
 } pci_ecam_t;
 
+typedef enum {
+    DTB_PSCI_NONE = 0,
+    DTB_PSCI_HVC,
+    DTB_PSCI_SMC,
+} dtb_psci_method_t;
+
 void dtb_set(void *ptr);
 const void *dtb_get_ptr(void);
 int dtb_get_ram_banks(ram_bank_t *out, int max);
 int dtb_get_framebuffer(fb_info_t *out);
 int dtb_get_pci_ecam(pci_ecam_t *out);
+int dtb_get_psci_method(dtb_psci_method_t *out);
+int dtb_get_cpu_ids(uint64_t *out, int max);
 
 #endif

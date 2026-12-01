@@ -7,6 +7,7 @@
 #include "bkfs.h"
 #include "blk.h"
 #include "cred.h"
+#include "spinlock.h"
 
 extern void uart_puts(const char *s);
 extern void uart_putu(uint64_t v);
@@ -73,6 +74,17 @@ static uint32_t g_inode_cache_sector = 0xFFFFFFFFu;
 static uint8_t  g_block_bitmap[MAX_DISK_SECTORS / 8];
 static uint32_t g_total_blocks = 0;
 static uint32_t g_inode_refs[BKFS_INODE_COUNT];
+static spinlock_t g_bkfs_lock = SPINLOCK_INIT;
+
+static int bkfs_create_for_impl(const char *name, const struct cred *cred,
+                                uint32_t mode);
+static int bkfs_write_for_impl(const char *name, const void *data,
+                               uint32_t len, const struct cred *cred);
+static int bkfs_read_for_impl(const char *name, void *buf, uint32_t max,
+                              const struct cred *cred);
+static int bkfs_delete_for_impl(const char *name, const struct cred *cred);
+static int bkfs_list_for_impl(int idx, char *name_out, uint32_t name_max,
+                              uint32_t *size_out, const struct cred *cred);
 
 _Static_assert(sizeof(bkfs_inode_t) == 128, "BKFS v3 inode size");
 _Static_assert(sizeof(bkfs_inode_v2_t) == 128, "BKFS v2 inode size");
@@ -386,7 +398,7 @@ static int inode_refs_active(void) {
 // Public API
 // ============================================================
 
-int bkfs_init(void) {
+static int bkfs_init_impl(void) {
     if (inode_refs_active()) return -1;
     g_ready = 0;
     g_inode_cache_sector = 0xFFFFFFFFu;
@@ -438,9 +450,9 @@ int bkfs_init(void) {
     return 1;
 }
 
-int bkfs_is_ready(void) { return g_ready; }
+static int bkfs_is_ready_impl(void) { return g_ready; }
 
-int bkfs_format(void) {
+static int bkfs_format_impl(void) {
     if (inode_refs_active()) return BKFS_EBUSY;
     uint64_t total = blk_capacity();
     if (total < BKFS_DATA_START) return BKFS_EIO;
@@ -476,13 +488,13 @@ int bkfs_format(void) {
     return BKFS_OK;
 }
 
-int bkfs_format_for(const struct cred *cred) {
+static int bkfs_format_for_impl(const struct cred *cred) {
     if (!cred || !cred_has_cap(cred, CAP_SYS_ADMIN)) return BKFS_EINVAL;
-    return bkfs_format();
+    return bkfs_format_impl();
 }
 
-int bkfs_create(const char *name) {
-    return bkfs_create_for(name, cred_ui(), BKFS_DEFAULT_MODE);
+static int bkfs_create_impl(const char *name) {
+    return bkfs_create_for_impl(name, cred_ui(), BKFS_DEFAULT_MODE);
 }
 
 static int inode_create_as(const char *name, uint32_t uid, uint32_t gid,
@@ -512,7 +524,8 @@ static int inode_create_as(const char *name, uint32_t uid, uint32_t gid,
     return BKFS_OK;
 }
 
-int bkfs_create_for(const char *name, const struct cred *cred, uint32_t mode) {
+static int bkfs_create_for_impl(const char *name, const struct cred *cred,
+                                uint32_t mode) {
     if (!cred) return BKFS_EINVAL;
     if (mode > 07777u || cred->euid > BKFS_MAX_ID ||
         cred->egid > BKFS_MAX_ID) {
@@ -521,7 +534,7 @@ int bkfs_create_for(const char *name, const struct cred *cred, uint32_t mode) {
     return inode_create_as(name, cred->euid, cred->egid, mode);
 }
 
-int bkfs_open(const char *name) {
+static int bkfs_open_impl(const char *name) {
     if (!g_ready) return BKFS_EIO;
     if (!name || !name[0]) return BKFS_ENOENT;
 
@@ -530,8 +543,8 @@ int bkfs_open(const char *name) {
     return (int)idx;
 }
 
-int bkfs_get_metadata(int inode, uint32_t *uid, uint32_t *gid,
-                      uint32_t *mode) {
+static int bkfs_get_metadata_impl(int inode, uint32_t *uid, uint32_t *gid,
+                                  uint32_t *mode) {
     if (!g_ready) return BKFS_EIO;
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
 
@@ -547,11 +560,12 @@ int bkfs_get_metadata(int inode, uint32_t *uid, uint32_t *gid,
     return BKFS_OK;
 }
 
-static int inode_access_for(const struct cred *cred, int inode, int want,
-                            uint32_t *uid_out, uint32_t *gid_out,
-                            uint32_t *mode_out) {
+static int inode_access_for_impl(const struct cred *cred, int inode, int want,
+                                 uint32_t *uid_out, uint32_t *gid_out,
+                                 uint32_t *mode_out) {
     uint32_t uid, gid, mode;
-    if (!cred || bkfs_get_metadata(inode, &uid, &gid, &mode) != BKFS_OK)
+    if (!cred ||
+        bkfs_get_metadata_impl(inode, &uid, &gid, &mode) != BKFS_OK)
         return 0;
     if (uid_out) *uid_out = uid;
     if (gid_out) *gid_out = gid;
@@ -559,12 +573,13 @@ static int inode_access_for(const struct cred *cred, int inode, int want,
     return cred_may_access(cred, mode, uid, gid, want);
 }
 
-int bkfs_chmod_for(const char *name, uint32_t mode, const struct cred *cred) {
+static int bkfs_chmod_for_impl(const char *name, uint32_t mode,
+                               const struct cred *cred) {
     if (!cred || mode > 07777u) return BKFS_EINVAL;
-    int inode = bkfs_open(name);
+    int inode = bkfs_open_impl(name);
     if (inode < 0) return inode;
     uint32_t uid, gid, old_mode;
-    if (bkfs_get_metadata(inode, &uid, &gid, &old_mode) != BKFS_OK)
+    if (bkfs_get_metadata_impl(inode, &uid, &gid, &old_mode) != BKFS_OK)
         return BKFS_EIO;
     if (cred->euid != uid && !cred_has_cap(cred, CAP_FOWNER))
         return BKFS_EINVAL;
@@ -577,16 +592,16 @@ int bkfs_chmod_for(const char *name, uint32_t mode, const struct cred *cred) {
     return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
 }
 
-int bkfs_chown_for(const char *name, uint32_t uid, uint32_t gid,
-                   const struct cred *cred) {
+static int bkfs_chown_for_impl(const char *name, uint32_t uid, uint32_t gid,
+                               const struct cred *cred) {
     if (!cred || (uid != UINT32_MAX && uid > BKFS_MAX_ID) ||
         (gid != UINT32_MAX && gid > BKFS_MAX_ID)) {
         return BKFS_EINVAL;
     }
-    int inode = bkfs_open(name);
+    int inode = bkfs_open_impl(name);
     if (inode < 0) return inode;
     uint32_t old_uid, old_gid, mode;
-    if (bkfs_get_metadata(inode, &old_uid, &old_gid, &mode) != BKFS_OK)
+    if (bkfs_get_metadata_impl(inode, &old_uid, &old_gid, &mode) != BKFS_OK)
         return BKFS_EIO;
 
     int privileged = cred_has_cap(cred, CAP_CHOWN);
@@ -608,7 +623,7 @@ int bkfs_chown_for(const char *name, uint32_t uid, uint32_t gid,
     return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
 }
 
-int bkfs_size(int inode) {
+static int bkfs_size_impl(int inode) {
     if (!g_ready) return BKFS_EIO;
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
 
@@ -618,7 +633,7 @@ int bkfs_size(int inode) {
     return (int)in.size;
 }
 
-int bkfs_inode_retain(int inode) {
+static int bkfs_inode_retain_impl(int inode) {
     if (!g_ready) return BKFS_EIO;
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
 
@@ -630,13 +645,13 @@ int bkfs_inode_retain(int inode) {
     return BKFS_OK;
 }
 
-void bkfs_inode_release(int inode) {
+static void bkfs_inode_release_impl(int inode) {
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT ||
         g_inode_refs[inode] == 0) return;
     g_inode_refs[inode]--;
 }
 
-int bkfs_truncate(int inode) {
+static int bkfs_truncate_impl(int inode) {
     if (!g_ready) return BKFS_EIO;
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
 
@@ -649,8 +664,9 @@ int bkfs_truncate(int inode) {
     return BKFS_OK;
 }
 
-int bkfs_truncate_for(int inode, const struct cred *cred) {
-    if (!inode_access_for(cred, inode, CRED_W, 0, 0, 0)) return BKFS_EINVAL;
+static int bkfs_truncate_for_impl(int inode, const struct cred *cred) {
+    if (!inode_access_for_impl(cred, inode, CRED_W, 0, 0, 0))
+        return BKFS_EINVAL;
     bkfs_inode_t in;
     if (!inode_load((uint32_t)inode, &in)) return BKFS_EIO;
     if (in.type == 0) return BKFS_ENOENT;
@@ -659,7 +675,8 @@ int bkfs_truncate_for(int inode, const struct cred *cred) {
     return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
 }
 
-int bkfs_read_at(int inode, uint32_t offset, void *buf, uint32_t len) {
+static int bkfs_read_at_impl(int inode, uint32_t offset, void *buf,
+                             uint32_t len) {
     if (!g_ready) return BKFS_EIO;
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
     if (!buf || len == 0) return 0;
@@ -693,7 +710,8 @@ int bkfs_read_at(int inode, uint32_t offset, void *buf, uint32_t len) {
     return (int)got;
 }
 
-int bkfs_write_at(int inode, uint32_t offset, const void *buf, uint32_t len) {
+static int bkfs_write_at_impl(int inode, uint32_t offset, const void *buf,
+                              uint32_t len) {
     if (!g_ready) return BKFS_EIO;
     if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
     if (!buf) return 0;
@@ -754,9 +772,10 @@ int bkfs_write_at(int inode, uint32_t offset, const void *buf, uint32_t len) {
     return (int)written;
 }
 
-int bkfs_write_at_for(int inode, uint32_t offset, const void *buf,
-                      uint32_t len, const struct cred *cred) {
-    if (!inode_access_for(cred, inode, CRED_W, 0, 0, 0)) return BKFS_EINVAL;
+static int bkfs_write_at_for_impl(int inode, uint32_t offset, const void *buf,
+                                  uint32_t len, const struct cred *cred) {
+    if (!inode_access_for_impl(cred, inode, CRED_W, 0, 0, 0))
+        return BKFS_EINVAL;
     if (len == 0) return 0;
     if (!buf) return BKFS_EINVAL;
     if (!cred_has_cap(cred, CAP_FSETID)) {
@@ -768,7 +787,7 @@ int bkfs_write_at_for(int inode, uint32_t offset, const void *buf,
             if (!inode_store((uint32_t)inode, &in)) return BKFS_EIO;
         }
     }
-    return bkfs_write_at(inode, offset, buf, len);
+    return bkfs_write_at_impl(inode, offset, buf, len);
 }
 
 // ---------- High-level API ----------
@@ -790,52 +809,56 @@ static int inode_delete(const char *name) {
     return BKFS_OK;
 }
 
-int bkfs_write(const char *name, const void *data, uint32_t len) {
-    return bkfs_write_for(name, data, len, cred_ui());
+static int bkfs_write_impl(const char *name, const void *data, uint32_t len) {
+    return bkfs_write_for_impl(name, data, len, cred_ui());
 }
 
-int bkfs_read(const char *name, void *buf, uint32_t max) {
-    return bkfs_read_for(name, buf, max, cred_ui());
+static int bkfs_read_impl(const char *name, void *buf, uint32_t max) {
+    return bkfs_read_for_impl(name, buf, max, cred_ui());
 }
 
-int bkfs_delete(const char *name) {
-    return bkfs_delete_for(name, cred_ui());
+static int bkfs_delete_impl(const char *name) {
+    return bkfs_delete_for_impl(name, cred_ui());
 }
 
-int bkfs_read_for(const char *name, void *buf, uint32_t max,
-                  const struct cred *cred) {
-    int inode = bkfs_open(name);
+static int bkfs_read_for_impl(const char *name, void *buf, uint32_t max,
+                              const struct cred *cred) {
+    int inode = bkfs_open_impl(name);
     if (inode < 0) return inode;
-    if (!inode_access_for(cred, inode, CRED_R, 0, 0, 0)) return BKFS_EINVAL;
-    return bkfs_read_at(inode, 0, buf, max);
+    if (!inode_access_for_impl(cred, inode, CRED_R, 0, 0, 0))
+        return BKFS_EINVAL;
+    return bkfs_read_at_impl(inode, 0, buf, max);
 }
 
-int bkfs_write_for(const char *name, const void *data, uint32_t len,
-                   const struct cred *cred) {
-    int inode = bkfs_open(name);
+static int bkfs_write_for_impl(const char *name, const void *data,
+                               uint32_t len, const struct cred *cred) {
+    int inode = bkfs_open_impl(name);
     if (inode < 0) return inode;
-    if (!inode_access_for(cred, inode, CRED_W, 0, 0, 0)) return BKFS_EINVAL;
-    if (bkfs_truncate_for(inode, cred) != BKFS_OK) return BKFS_EIO;
-    return bkfs_write_at_for(inode, 0, data, len, cred);
+    if (!inode_access_for_impl(cred, inode, CRED_W, 0, 0, 0))
+        return BKFS_EINVAL;
+    if (bkfs_truncate_for_impl(inode, cred) != BKFS_OK) return BKFS_EIO;
+    return bkfs_write_at_for_impl(inode, 0, data, len, cred);
 }
 
-int bkfs_delete_for(const char *name, const struct cred *cred) {
+static int bkfs_delete_for_impl(const char *name, const struct cred *cred) {
     if (!cred) return BKFS_EINVAL;
-    int inode = bkfs_open(name);
+    int inode = bkfs_open_impl(name);
     if (inode < 0) return inode;
     uint32_t uid;
-    if (bkfs_get_metadata(inode, &uid, 0, 0) != BKFS_OK) return BKFS_EIO;
+    if (bkfs_get_metadata_impl(inode, &uid, 0, 0) != BKFS_OK)
+        return BKFS_EIO;
     if (cred->euid != uid && !cred_has_cap(cred, CAP_FOWNER))
         return BKFS_EINVAL;
     return inode_delete(name);
 }
 
-int bkfs_list(int idx, char *name_out, uint32_t name_max, uint32_t *size_out) {
-    return bkfs_list_for(idx, name_out, name_max, size_out, cred_ui());
+static int bkfs_list_impl(int idx, char *name_out, uint32_t name_max,
+                          uint32_t *size_out) {
+    return bkfs_list_for_impl(idx, name_out, name_max, size_out, cred_ui());
 }
 
-int bkfs_list_for(int idx, char *name_out, uint32_t name_max,
-                  uint32_t *size_out, const struct cred *cred) {
+static int bkfs_list_for_impl(int idx, char *name_out, uint32_t name_max,
+                              uint32_t *size_out, const struct cred *cred) {
     if (!g_ready || idx < 0 || !name_out || name_max == 0 || !cred) return 0;
     int visible = 0;
     for (uint32_t i = 0; i < BKFS_INODE_COUNT; i++) {
@@ -849,4 +872,223 @@ int bkfs_list_for(int idx, char *name_out, uint32_t name_max,
         return 1;
     }
     return 0;
+}
+
+int bkfs_init(void) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_init_impl();
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_is_ready(void) {
+    spinlock_lock(&g_bkfs_lock);
+    int ready = bkfs_is_ready_impl();
+    spinlock_unlock(&g_bkfs_lock);
+    return ready;
+}
+
+int bkfs_format(void) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_format_impl();
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_format_for(const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_format_for_impl(cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_create(const char *name) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_create_impl(name);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_create_for(const char *name, const struct cred *cred, uint32_t mode) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_create_for_impl(name, cred, mode);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_open(const char *name) {
+    spinlock_lock(&g_bkfs_lock);
+    int inode = bkfs_open_impl(name);
+    spinlock_unlock(&g_bkfs_lock);
+    return inode;
+}
+
+int bkfs_open_or_create_retain(const char *name, int create,
+                               const struct cred *cred, uint32_t mode) {
+    spinlock_lock(&g_bkfs_lock);
+    int inode = bkfs_open_impl(name);
+    if (inode == BKFS_ENOENT && create) {
+        int created = bkfs_create_for_impl(name, cred, mode);
+        if (created != BKFS_OK && created != BKFS_EEXIST) {
+            spinlock_unlock(&g_bkfs_lock);
+            return created;
+        }
+        inode = bkfs_open_impl(name);
+    }
+    if (inode >= 0) {
+        int retained = bkfs_inode_retain_impl(inode);
+        if (retained != BKFS_OK) inode = retained;
+    }
+    spinlock_unlock(&g_bkfs_lock);
+    return inode;
+}
+
+int bkfs_open_retain(const char *name) {
+    spinlock_lock(&g_bkfs_lock);
+    int inode = bkfs_open_impl(name);
+    if (inode >= 0) {
+        int retained = bkfs_inode_retain_impl(inode);
+        if (retained != BKFS_OK) inode = retained;
+    }
+    spinlock_unlock(&g_bkfs_lock);
+    return inode;
+}
+
+int bkfs_get_metadata(int inode, uint32_t *uid, uint32_t *gid,
+                      uint32_t *mode) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_get_metadata_impl(inode, uid, gid, mode);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_chmod_for(const char *name, uint32_t mode, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_chmod_for_impl(name, mode, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_chown_for(const char *name, uint32_t uid, uint32_t gid,
+                   const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_chown_for_impl(name, uid, gid, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_size(int inode) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_size_impl(inode);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_inode_retain(int inode) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_inode_retain_impl(inode);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+void bkfs_inode_release(int inode) {
+    spinlock_lock(&g_bkfs_lock);
+    bkfs_inode_release_impl(inode);
+    spinlock_unlock(&g_bkfs_lock);
+}
+
+int bkfs_truncate(int inode) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_truncate_impl(inode);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_truncate_for(int inode, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_truncate_for_impl(inode, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_read_at(int inode, uint32_t offset, void *buf, uint32_t len) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_read_at_impl(inode, offset, buf, len);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_write_at(int inode, uint32_t offset, const void *buf, uint32_t len) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_write_at_impl(inode, offset, buf, len);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_write_at_for(int inode, uint32_t offset, const void *buf,
+                      uint32_t len, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_write_at_for_impl(inode, offset, buf, len, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_write(const char *name, const void *data, uint32_t len) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_write_impl(name, data, len);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_read(const char *name, void *buf, uint32_t max) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_read_impl(name, buf, max);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_delete(const char *name) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_delete_impl(name);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_read_for(const char *name, void *buf, uint32_t max,
+                  const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_read_for_impl(name, buf, max, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_write_for(const char *name, const void *data, uint32_t len,
+                   const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_write_for_impl(name, data, len, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_delete_for(const char *name, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_delete_for_impl(name, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_list(int idx, char *name_out, uint32_t name_max,
+              uint32_t *size_out) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_list_impl(idx, name_out, name_max, size_out);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_list_for(int idx, char *name_out, uint32_t name_max,
+                  uint32_t *size_out, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_list_for_impl(idx, name_out, name_max, size_out, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
 }

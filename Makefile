@@ -17,6 +17,7 @@ HOSTCC ?= cc
 OBJCOPY ?= /opt/homebrew/opt/llvm/bin/llvm-objcopy
 QEMU    := qemu-system-aarch64
 PYTHON  := python3
+SMP_CPUS ?= 4
 ifeq ($(shell uname -s),Darwin)
 HOST_GC_SECTIONS := -Wl,-dead_strip
 else
@@ -41,7 +42,7 @@ USER_CFLAGS := --target=$(TARGET) \
                -I$(USER_DIR) -Iinclude
 
 QEMU_FLAGS := -M virt,gic-version=2 -cpu cortex-a72 -m 2048M \
-              -smp 1 \
+              -smp $(SMP_CPUS) \
               -device virtio-gpu-pci \
               -device virtio-keyboard-pci \
               -device virtio-tablet-pci \
@@ -66,6 +67,7 @@ C_SOURCES := \
     $(SRC_DIR)/task.c \
     $(SRC_DIR)/cred.c \
     $(SRC_DIR)/sched.c \
+    $(SRC_DIR)/smp.c \
     $(SRC_DIR)/syscall.c \
     $(SRC_DIR)/pipe.c \
     $(SRC_DIR)/ipc.c \
@@ -224,24 +226,28 @@ $(BUILD_DIR)/elf_test: tests/elf_test.c $(SRC_DIR)/elf.c $(SRC_DIR)/elf.h | $(BU
 	    tests/elf_test.c $(SRC_DIR)/elf.c -o $@
 
 $(BUILD_DIR)/bkfs_test: tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c \
-                        $(SRC_DIR)/bkfs.h $(SRC_DIR)/blk.h $(SRC_DIR)/cred.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+                        $(SRC_DIR)/bkfs.h $(SRC_DIR)/blk.h $(SRC_DIR)/cred.h \
+                        $(SRC_DIR)/spinlock.h include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -I$(SRC_DIR) -Iinclude \
 	    tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c -o $@
 
 $(BUILD_DIR)/sched_test: tests/sched_test.c $(SRC_DIR)/sched.c \
-                         $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DSCHED_HOST_TEST -I$(SRC_DIR) -Iinclude \
+                         $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
+                         $(SRC_DIR)/smp.h $(SRC_DIR)/spinlock.h \
+                         include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DSCHED_HOST_TEST -I$(SRC_DIR) -Iinclude \
 	    tests/sched_test.c $(SRC_DIR)/sched.c -o $@
 
 $(BUILD_DIR)/mmu_cow_test: tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
                            $(SRC_DIR)/mmu.h $(SRC_DIR)/physmem.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DMMU_HOST_TEST \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DMMU_HOST_TEST \
 	    -ffunction-sections -fdata-sections -I$(SRC_DIR) \
 	    tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
 	    $(HOST_GC_SECTIONS) -o $@
 
-$(BUILD_DIR)/ipc_test: tests/ipc_test.c $(SRC_DIR)/ipc.c $(SRC_DIR)/ipc.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+$(BUILD_DIR)/ipc_test: tests/ipc_test.c $(SRC_DIR)/ipc.c $(SRC_DIR)/ipc.h \
+                       $(SRC_DIR)/spinlock.h include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -I$(SRC_DIR) -Iinclude \
 	    tests/ipc_test.c $(SRC_DIR)/ipc.c -o $@
 
 $(BUILD_DIR)/tcp_recv_test: tests/tcp_recv_test.c $(SRC_DIR)/tcp.c \
@@ -264,6 +270,12 @@ $(BUILD_DIR)/physmem_test: tests/physmem_test.c $(SRC_DIR)/physmem.c \
                            $(SRC_DIR)/mmu.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
 	    tests/physmem_test.c $(SRC_DIR)/physmem.c -o $@
+
+$(BUILD_DIR)/heap_test: tests/heap_test.c $(SRC_DIR)/heap.c \
+                        $(SRC_DIR)/heap.h $(SRC_DIR)/physmem.h \
+                        include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I$(SRC_DIR) -Iinclude \
+	    tests/heap_test.c $(SRC_DIR)/heap.c -o $@
 
 $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
                              $(SRC_DIR)/icmp.c $(SRC_DIR)/udp.c \
@@ -293,6 +305,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/mmu_cow_test $(BUILD_DIR)/ipc_test \
            $(BUILD_DIR)/tcp_recv_test $(BUILD_DIR)/pipe_recv_test \
            $(BUILD_DIR)/socket_rx_test $(BUILD_DIR)/physmem_test \
+           $(BUILD_DIR)/heap_test \
            $(BUILD_DIR)/net_input_test $(BUILD_DIR)/virtio_blk_test \
            $(BUILD_DIR)/virtio_gpu_test
 	$(BUILD_DIR)/elf_test
@@ -304,6 +317,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/pipe_recv_test
 	$(BUILD_DIR)/socket_rx_test
 	$(BUILD_DIR)/physmem_test
+	$(BUILD_DIR)/heap_test
 	$(BUILD_DIR)/net_input_test
 	$(BUILD_DIR)/virtio_blk_test
 	$(BUILD_DIR)/virtio_gpu_test

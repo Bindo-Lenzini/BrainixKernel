@@ -19,13 +19,11 @@ int udp_handle_ipv4(const uint8_t *iph, uint32_t ip_total_len) {
     uint16_t udp_len     = ((uint16_t)udph[4] << 8) | udph[5];
     if (udp_len < 8 || ihl + udp_len > ip_total_len) return 0;
 
-    socket_t *s = sock_find_by_port(dst_port_be);
-    if (!s) return 1;
-
     const uint8_t *payload = udph + 8;
     uint16_t payload_len = udp_len - 8;
 
     const uint8_t *src_ip = iph + 12;
-    sock_push_rx(s, src_ip, src_port_be, payload, payload_len);
+    sock_push_rx_port(dst_port_be, src_ip, src_port_be, payload,
+                      payload_len);
     return 1;
 }

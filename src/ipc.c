@@ -3,8 +3,10 @@
 #include "ipc.h"
 #include "bkfs.h"
 #include "physmem.h"
+#include "spinlock.h"
 
 typedef struct {
+    uint64_t sequence;
     uint16_t len;
     int transfer_idx;
     uint8_t transfer_endpoint;
@@ -31,6 +33,14 @@ typedef struct {
 } ipc_channel_t;
 
 static ipc_channel_t g_channels[IPC_MAX];
+static spinlock_t g_ipc_lock = SPINLOCK_INIT;
+static uint64_t g_next_message_sequence = 1;
+
+static void ipc_ref_unlocked(int idx, uint8_t endpoint);
+static void ipc_close_unlocked(int idx, uint8_t endpoint);
+static int ipc_consume_endpoint_unlocked(
+    int idx, uint8_t endpoint, int *transfer_idx,
+    uint8_t *transfer_endpoint, uint8_t *transfer_rights);
 
 static void release_channel(ipc_channel_t *channel) {
     int released_idx = (int)(channel - g_channels);
@@ -57,6 +67,7 @@ static void release_channel(ipc_channel_t *channel) {
             message->transfer_file = 0;
             message->transfer_inode = -1;
             message->transfer_offset = 0;
+            message->sequence = 0;
         }
     }
     if (channel->shared_page) phys_free_page(channel->shared_page);
@@ -68,7 +79,7 @@ static void release_channel(ipc_channel_t *channel) {
     channel->vfs_proxy_rights[1] = 0;
     for (int i = 0; i < transfer_count; i++) {
         if (transfers[i] != released_idx)
-            ipc_close(transfers[i], endpoints[i]);
+            ipc_close_unlocked(transfers[i], endpoints[i]);
     }
     for (int i = 0; i < inode_count; i++)
         bkfs_inode_release(inodes[i]);
@@ -104,7 +115,7 @@ static int has_transfer_path(int from, int target) {
     return 0;
 }
 
-int ipc_alloc(void) {
+static int ipc_alloc_unlocked(void) {
     for (int i = 0; i < IPC_MAX; i++) {
         ipc_channel_t *channel = &g_channels[i];
         if (channel->used) continue;
@@ -135,21 +146,40 @@ int ipc_alloc(void) {
     return -1;
 }
 
-void ipc_abort(int idx) {
+int ipc_alloc(void) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_alloc_unlocked();
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static void ipc_abort_unlocked(int idx) {
     if (idx < 0 || idx >= IPC_MAX) return;
     ipc_channel_t *channel = &g_channels[idx];
     if (channel->refs[0] == 0 && channel->refs[1] == 0)
         release_channel(channel);
 }
 
-void ipc_ref(int idx, uint8_t endpoint) {
+void ipc_abort(int idx) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    ipc_abort_unlocked(idx);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+}
+
+static void ipc_ref_unlocked(int idx, uint8_t endpoint) {
     if (idx < 0 || idx >= IPC_MAX || endpoint >= 2 ||
         !g_channels[idx].used) return;
     if (g_channels[idx].refs[endpoint] != UINT16_MAX)
         g_channels[idx].refs[endpoint]++;
 }
 
-void ipc_close(int idx, uint8_t endpoint) {
+void ipc_ref(int idx, uint8_t endpoint) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    ipc_ref_unlocked(idx, endpoint);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+}
+
+static void ipc_close_unlocked(int idx, uint8_t endpoint) {
     if (idx < 0 || idx >= IPC_MAX || endpoint >= 2) return;
     ipc_channel_t *channel = &g_channels[idx];
     if (!channel->used || channel->refs[endpoint] == 0) return;
@@ -159,7 +189,14 @@ void ipc_close(int idx, uint8_t endpoint) {
         release_channel(channel);
 }
 
-int ipc_register_vfs_proxy(int idx, uint8_t endpoint, uint8_t rights) {
+void ipc_close(int idx, uint8_t endpoint) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    ipc_close_unlocked(idx, endpoint);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+}
+
+static int ipc_register_vfs_proxy_unlocked(int idx, uint8_t endpoint,
+                                           uint8_t rights) {
     if (!valid_endpoint(idx, endpoint) || rights == 0 ||
         (rights & ~(IPC_FILE_RIGHT_READ | IPC_FILE_RIGHT_WRITE |
                     IPC_FILE_RIGHT_DELEGATE)) != 0) {
@@ -176,9 +213,23 @@ int ipc_register_vfs_proxy(int idx, uint8_t endpoint, uint8_t rights) {
     return 0;
 }
 
-int ipc_vfs_proxy_rights(int idx, uint8_t endpoint) {
+int ipc_register_vfs_proxy(int idx, uint8_t endpoint, uint8_t rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_register_vfs_proxy_unlocked(idx, endpoint, rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_vfs_proxy_rights_unlocked(int idx, uint8_t endpoint) {
     if (!valid_endpoint(idx, endpoint)) return -1;
     return g_channels[idx].vfs_proxy_rights[endpoint];
+}
+
+int ipc_vfs_proxy_rights(int idx, uint8_t endpoint) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_vfs_proxy_rights_unlocked(idx, endpoint);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
 }
 
 static int send_message(int idx, uint8_t endpoint, const void *message,
@@ -239,53 +290,72 @@ static int send_message(int idx, uint8_t endpoint, const void *message,
     entry->transfer_file = transfer_file;
     entry->transfer_inode = transfer_inode;
     entry->transfer_offset = transfer_offset;
+    entry->sequence = g_next_message_sequence++;
+    if (g_next_message_sequence == 0) g_next_message_sequence = 1;
     if (transfer_type == IPC_TRANSFER_ENDPOINT ||
         transfer_type == IPC_TRANSFER_VFS)
-        ipc_ref(transfer_idx, transfer_endpoint);
+        ipc_ref_unlocked(transfer_idx, transfer_endpoint);
     queue->count++;
     return (int)len;
 }
 
 int ipc_send(int idx, uint8_t endpoint, const void *message, uint32_t len) {
-    return send_message(idx, endpoint, message, len, -1, 0, 0,
-                        IPC_TRANSFER_NONE, 0, -1, 0);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = send_message(idx, endpoint, message, len, -1, 0, 0,
+                              IPC_TRANSFER_NONE, 0, -1, 0);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
 }
 
 int ipc_send_endpoint(int idx, uint8_t endpoint, const void *message,
                       uint32_t len, int transfer_idx,
                       uint8_t transfer_endpoint, uint8_t transfer_rights) {
     if (transfer_idx < 0) return -1;
-    return send_message(idx, endpoint, message, len, transfer_idx,
-                        transfer_endpoint, transfer_rights,
-                        IPC_TRANSFER_ENDPOINT, 0, -1, 0);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = send_message(idx, endpoint, message, len, transfer_idx,
+                              transfer_endpoint, transfer_rights,
+                              IPC_TRANSFER_ENDPOINT, 0, -1, 0);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
 }
 
 int ipc_send_vfs(int idx, uint8_t endpoint, const void *message,
                  uint32_t len, int transfer_idx,
                  uint8_t transfer_endpoint, uint8_t transfer_rights) {
     if (transfer_idx < 0) return -1;
-    return send_message(idx, endpoint, message, len, transfer_idx,
-                        transfer_endpoint, transfer_rights,
-                        IPC_TRANSFER_VFS, 0, -1, 0);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = send_message(idx, endpoint, message, len, transfer_idx,
+                              transfer_endpoint, transfer_rights,
+                              IPC_TRANSFER_VFS, 0, -1, 0);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
 }
 
 int ipc_send_initrd(int idx, uint8_t endpoint, const void *message,
                     uint32_t len, uintptr_t file, uint32_t offset,
                     uint8_t transfer_rights) {
-    return send_message(idx, endpoint, message, len, -1, 0, transfer_rights,
-                        IPC_TRANSFER_INITRD, file, -1, offset);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = send_message(idx, endpoint, message, len, -1, 0,
+                              transfer_rights, IPC_TRANSFER_INITRD, file,
+                              -1, offset);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
 }
 
 int ipc_send_bkfs(int idx, uint8_t endpoint, const void *message,
                   uint32_t len, int inode, uint32_t offset,
                   uint8_t transfer_rights) {
-    return send_message(idx, endpoint, message, len, -1, 0, transfer_rights,
-                        IPC_TRANSFER_BKFS, 0, inode, offset);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = send_message(idx, endpoint, message, len, -1, 0,
+                              transfer_rights, IPC_TRANSFER_BKFS, 0, inode,
+                              offset);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
 }
 
-int ipc_peek_endpoint(int idx, uint8_t endpoint, void *message,
-                      uint32_t capacity, int *transfer_idx,
-                      uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
+static int ipc_peek_endpoint_unlocked(
+    int idx, uint8_t endpoint, void *message, uint32_t capacity,
+    int *transfer_idx, uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint) || !message) return -1;
 
     ipc_channel_t *channel = &g_channels[idx];
@@ -312,9 +382,21 @@ int ipc_peek_endpoint(int idx, uint8_t endpoint, void *message,
     return entry->len;
 }
 
-int ipc_peek_vfs(int idx, uint8_t endpoint, void *message, uint32_t capacity,
-                 int *transfer_idx, uint8_t *transfer_endpoint,
-                 uint8_t *transfer_rights) {
+int ipc_peek_endpoint(int idx, uint8_t endpoint, void *message,
+                      uint32_t capacity, int *transfer_idx,
+                      uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_peek_endpoint_unlocked(
+        idx, endpoint, message, capacity, transfer_idx, transfer_endpoint,
+        transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_peek_vfs_unlocked(int idx, uint8_t endpoint, void *message,
+                                 uint32_t capacity, int *transfer_idx,
+                                 uint8_t *transfer_endpoint,
+                                 uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint) || !message || !transfer_idx ||
         !transfer_endpoint || !transfer_rights) return -1;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
@@ -333,9 +415,20 @@ int ipc_peek_vfs(int idx, uint8_t endpoint, void *message, uint32_t capacity,
     return entry->len;
 }
 
-int ipc_peek_initrd(int idx, uint8_t endpoint, void *message,
-                    uint32_t capacity, uintptr_t *file, uint32_t *offset,
-                    uint8_t *transfer_rights) {
+int ipc_peek_vfs(int idx, uint8_t endpoint, void *message, uint32_t capacity,
+                 int *transfer_idx, uint8_t *transfer_endpoint,
+                 uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_peek_vfs_unlocked(
+        idx, endpoint, message, capacity, transfer_idx, transfer_endpoint,
+        transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_peek_initrd_unlocked(
+    int idx, uint8_t endpoint, void *message, uint32_t capacity,
+    uintptr_t *file, uint32_t *offset, uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint) || !message) return -1;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
     if (queue->count == 0) {
@@ -358,9 +451,19 @@ int ipc_peek_initrd(int idx, uint8_t endpoint, void *message,
     return entry->len;
 }
 
-int ipc_peek_bkfs(int idx, uint8_t endpoint, void *message,
-                  uint32_t capacity, int *inode, uint32_t *offset,
-                  uint8_t *transfer_rights) {
+int ipc_peek_initrd(int idx, uint8_t endpoint, void *message,
+                    uint32_t capacity, uintptr_t *file, uint32_t *offset,
+                    uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_peek_initrd_unlocked(
+        idx, endpoint, message, capacity, file, offset, transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_peek_bkfs_unlocked(
+    int idx, uint8_t endpoint, void *message, uint32_t capacity, int *inode,
+    uint32_t *offset, uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint) || !message) return -1;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
     if (queue->count == 0) {
@@ -383,25 +486,40 @@ int ipc_peek_bkfs(int idx, uint8_t endpoint, void *message,
     return entry->len;
 }
 
+int ipc_peek_bkfs(int idx, uint8_t endpoint, void *message,
+                  uint32_t capacity, int *inode, uint32_t *offset,
+                  uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_peek_bkfs_unlocked(
+        idx, endpoint, message, capacity, inode, offset, transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
 int ipc_peek(int idx, uint8_t endpoint, void *message, uint32_t capacity) {
     int transfer_idx = -1;
-    int result = ipc_peek_endpoint(idx, endpoint, message, capacity,
-                                   &transfer_idx, 0, 0);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_peek_endpoint_unlocked(
+        idx, endpoint, message, capacity, &transfer_idx, 0, 0);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
     return result > 0 && transfer_idx >= 0 ? -1 : result;
 }
 
 int ipc_consume(int idx, uint8_t endpoint) {
     int transfer_idx = -1;
     uint8_t transfer_endpoint = 0;
-    int result = ipc_consume_endpoint(idx, endpoint, &transfer_idx,
-                                      &transfer_endpoint, 0);
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_consume_endpoint_unlocked(
+        idx, endpoint, &transfer_idx, &transfer_endpoint, 0);
     if (result && transfer_idx >= 0)
-        ipc_close(transfer_idx, transfer_endpoint);
+        ipc_close_unlocked(transfer_idx, transfer_endpoint);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
     return result;
 }
 
-int ipc_consume_initrd(int idx, uint8_t endpoint, uintptr_t *file,
-                       uint32_t *offset, uint8_t *transfer_rights) {
+static int ipc_consume_initrd_unlocked(
+    int idx, uint8_t endpoint, uintptr_t *file, uint32_t *offset,
+    uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint)) return 0;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
     if (queue->count == 0) return 0;
@@ -427,8 +545,18 @@ int ipc_consume_initrd(int idx, uint8_t endpoint, uintptr_t *file,
     return 1;
 }
 
-int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,
-                     uint32_t *offset, uint8_t *transfer_rights) {
+int ipc_consume_initrd(int idx, uint8_t endpoint, uintptr_t *file,
+                       uint32_t *offset, uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_consume_initrd_unlocked(
+        idx, endpoint, file, offset, transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_consume_bkfs_unlocked(
+    int idx, uint8_t endpoint, int *inode, uint32_t *offset,
+    uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint)) return 0;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
     if (queue->count == 0) return 0;
@@ -456,9 +584,18 @@ int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,
     return 1;
 }
 
-int ipc_consume_endpoint(int idx, uint8_t endpoint, int *transfer_idx,
-                         uint8_t *transfer_endpoint,
-                         uint8_t *transfer_rights) {
+int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,
+                     uint32_t *offset, uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_consume_bkfs_unlocked(
+        idx, endpoint, inode, offset, transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_consume_endpoint_unlocked(
+    int idx, uint8_t endpoint, int *transfer_idx,
+    uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint)) return 0;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
     if (queue->count == 0) return 0;
@@ -489,8 +626,20 @@ int ipc_consume_endpoint(int idx, uint8_t endpoint, int *transfer_idx,
     return 1;
 }
 
-int ipc_consume_vfs(int idx, uint8_t endpoint, int *transfer_idx,
-                    uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
+int ipc_consume_endpoint(int idx, uint8_t endpoint, int *transfer_idx,
+                         uint8_t *transfer_endpoint,
+                         uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_consume_endpoint_unlocked(
+        idx, endpoint, transfer_idx, transfer_endpoint, transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
+static int ipc_consume_vfs_unlocked(int idx, uint8_t endpoint,
+                                    int *transfer_idx,
+                                    uint8_t *transfer_endpoint,
+                                    uint8_t *transfer_rights) {
     if (!valid_endpoint(idx, endpoint) || !transfer_idx ||
         !transfer_endpoint || !transfer_rights) return 0;
     ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
@@ -513,7 +662,97 @@ int ipc_consume_vfs(int idx, uint8_t endpoint, int *transfer_idx,
     return 1;
 }
 
+int ipc_consume_vfs(int idx, uint8_t endpoint, int *transfer_idx,
+                    uint8_t *transfer_endpoint, uint8_t *transfer_rights) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    int result = ipc_consume_vfs_unlocked(
+        idx, endpoint, transfer_idx, transfer_endpoint, transfer_rights);
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return result;
+}
+
 void *ipc_shared_page(int idx) {
-    if (idx < 0 || idx >= IPC_MAX || !g_channels[idx].used) return 0;
-    return g_channels[idx].shared_page;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    void *page = idx >= 0 && idx < IPC_MAX && g_channels[idx].used
+        ? g_channels[idx].shared_page : 0;
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return page;
+}
+
+int ipc_peek_message(int idx, uint8_t endpoint, void *message,
+                     uint32_t capacity, ipc_message_info_t *out_info) {
+    if (!message || !out_info) return -1;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    if (!valid_endpoint(idx, endpoint)) {
+        spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+        return -1;
+    }
+
+    ipc_channel_t *channel = &g_channels[idx];
+    ipc_queue_t *queue = &channel->inbox[endpoint];
+    if (queue->count == 0) {
+        int result = channel->refs[endpoint ^ 1u] == 0 ? 0 : IPC_EAGAIN;
+        spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+        return result;
+    }
+
+    ipc_message_t *entry = &queue->messages[queue->head];
+    if (capacity < entry->len) {
+        spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+        return -1;
+    }
+    for (uint16_t i = 0; i < entry->len; i++)
+        ((uint8_t *)message)[i] = entry->data[i];
+    out_info->sequence = entry->sequence;
+    out_info->length = entry->len;
+    out_info->transfer_type = entry->transfer_type;
+    out_info->transfer_idx = entry->transfer_idx;
+    out_info->transfer_endpoint = entry->transfer_endpoint;
+    out_info->transfer_rights = entry->transfer_rights;
+    out_info->transfer_file = entry->transfer_file;
+    out_info->transfer_inode = entry->transfer_inode;
+    out_info->transfer_offset = entry->transfer_offset;
+    int len = entry->len;
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return len;
+}
+
+int ipc_consume_message(int idx, uint8_t endpoint, uint64_t sequence,
+                        ipc_message_info_t *out_info) {
+    if (!out_info) return 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_ipc_lock);
+    if (!valid_endpoint(idx, endpoint)) {
+        spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+        return 0;
+    }
+
+    ipc_queue_t *queue = &g_channels[idx].inbox[endpoint];
+    if (queue->count == 0 ||
+        queue->messages[queue->head].sequence != sequence) {
+        spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+        return 0;
+    }
+
+    ipc_message_t *entry = &queue->messages[queue->head];
+    out_info->sequence = entry->sequence;
+    out_info->length = entry->len;
+    out_info->transfer_type = entry->transfer_type;
+    out_info->transfer_idx = entry->transfer_idx;
+    out_info->transfer_endpoint = entry->transfer_endpoint;
+    out_info->transfer_rights = entry->transfer_rights;
+    out_info->transfer_file = entry->transfer_file;
+    out_info->transfer_inode = entry->transfer_inode;
+    out_info->transfer_offset = entry->transfer_offset;
+    entry->transfer_idx = -1;
+    entry->transfer_endpoint = 0;
+    entry->transfer_rights = 0;
+    entry->transfer_type = IPC_TRANSFER_NONE;
+    entry->transfer_file = 0;
+    entry->transfer_inode = -1;
+    entry->transfer_offset = 0;
+    entry->sequence = 0;
+    queue->head = (uint8_t)((queue->head + 1) % IPC_QUEUE_DEPTH);
+    queue->count--;
+    spinlock_unlock_irqrestore(&g_ipc_lock, irq_state);
+    return 1;
 }

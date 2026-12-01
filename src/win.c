@@ -646,7 +646,7 @@ static void exec_cmd(win_t *w, const char *cmd) {
     if (str_eq_prefix(cmd, "cat ")) {
         const char *name = cmd + 4;
         if (bkfs_is_ready()) {
-            int inode = bkfs_open(name);
+            int inode = bkfs_open_retain(name);
             if (inode >= 0) {
                 uint32_t uid, gid, mode;
                 if (bkfs_get_metadata(inode, &uid, &gid, &mode) != BKFS_OK ||
@@ -655,6 +655,7 @@ static void exec_cmd(win_t *w, const char *cmd) {
                 } else {
                     print_bkfs_file(w, name);
                 }
+                bkfs_inode_release(inode);
                 return;
             }
         }

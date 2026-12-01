@@ -150,43 +150,26 @@ void vnc_connect(const uint8_t *ip, uint16_t port) {
     uart_puts("[vnc] vnc_connect() started\n");
     int idx = tcp_alloc();
     if (idx < 0) { uart_puts("[vnc] ERROR: tcp_alloc FAILED\n"); return; }
-    
-    tcp_conn_t *c = tcp_get(idx);
-    if (!c) { uart_puts("[vnc] ERROR: tcp_get FAILED\n"); return; }
 
     ipv4_t my_ip = net_get_ip();
-    c->local_ip[0] = my_ip.b[0]; c->local_ip[1] = my_ip.b[1];
-    c->local_ip[2] = my_ip.b[2]; c->local_ip[3] = my_ip.b[3];
-    c->local_port = 40010 + idx;
-
-    c->remote_ip[0] = ip[0]; c->remote_ip[1] = ip[1];
-    c->remote_ip[2] = ip[2]; c->remote_ip[3] = ip[3];
-    c->remote_port = port;
 
     g_vnc.fd = idx;
     g_vnc.state = VNC_STATE_WAIT_VERSION;
 
     uart_puts("[vnc] Calling tcp_send_syn()...\n");
-    int res = tcp_send_syn(c);
+    int res = tcp_connect_start(idx, my_ip.b, (uint16_t)(40010 + idx),
+                                ip, port);
     uart_puts("[vnc] tcp_send_syn returned: ");
     uart_puthex(res);
     uart_puts("\n");
 }
 
 static void vnc_send(int fd, const void *data, int len) {
-    tcp_conn_t *c = tcp_get(fd);
-    if (c) tcp_send_data(c, data, len);
+    tcp_send_data(fd, data, (uint32_t)len);
 }
 
 static int vnc_recv(int fd, void *buf, int max_len) {
-    tcp_conn_t *c = tcp_get(fd);
-    if (!c || c->rx_len == 0) return 0;
-    int len = c->rx_len > (uint32_t)max_len ? max_len : (int)c->rx_len;
-    uint8_t *dst = (uint8_t *)buf;
-    for (int i = 0; i < len; i++) dst[i] = c->rx_buf[i];
-    for (uint32_t i = len; i < c->rx_len; i++) c->rx_buf[i - len] = c->rx_buf[i];
-    c->rx_len -= len;
-    return len;
+    return (int)tcp_recv_data(fd, buf, (uint32_t)max_len);
 }
 
 void vnc_poll(void) {
@@ -198,15 +181,15 @@ void vnc_poll(void) {
         uart_puts("\n");
     }
 
-    tcp_conn_t *c = tcp_get(g_vnc.fd);
-    if (!c || c->state == TCP_CLOSED) {
+    int connection_state = tcp_connection_state(g_vnc.fd);
+    if (connection_state < 0 || connection_state == TCP_CLOSED) {
         g_vnc.state = VNC_STATE_DISCONNECTED;
         uart_puts("[vnc] Disconnected\n");
         return;
     }
 
     if (g_vnc.state == VNC_STATE_WAIT_VERSION) {
-        if (c->rx_len >= 12) {
+        if (tcp_rx_available(g_vnc.fd) >= 12) {
             char ver[13];
             vnc_recv(g_vnc.fd, ver, 12);
             vnc_send(g_vnc.fd, "RFB 003.008\n", 12);
@@ -214,7 +197,7 @@ void vnc_poll(void) {
         }
     }
     else if (g_vnc.state == VNC_STATE_WAIT_SEC_TYPES) {
-        if (c->rx_len >= 2) {
+        if (tcp_rx_available(g_vnc.fd) >= 2) {
             uint8_t num_types;
             vnc_recv(g_vnc.fd, &num_types, 1);
             uint8_t types[16];
@@ -244,12 +227,13 @@ void vnc_poll(void) {
         }
     }
     else if (g_vnc.state == VNC_STATE_WAIT_CHALLENGE) {
-        if (c->rx_len > 0) {
+        uint32_t available = tcp_rx_available(g_vnc.fd);
+        if (available > 0) {
             uart_puts("[vnc] Receiving challenge... rx_len=");
-            uart_puthex(c->rx_len);
+            uart_puthex(available);
             uart_puts("\n");
         }
-        if (c->rx_len >= 16) {
+        if (available >= 16) {
             uint8_t challenge[16];
             uint8_t response[16];
             vnc_recv(g_vnc.fd, challenge, 16);
@@ -263,7 +247,7 @@ void vnc_poll(void) {
         }
     }
     else if (g_vnc.state == VNC_STATE_WAIT_SEC_RESULT) {
-        if (c->rx_len >= 4) {
+        if (tcp_rx_available(g_vnc.fd) >= 4) {
             uint32_t result;
             vnc_recv(g_vnc.fd, &result, 4);
             if (result == 0) {
@@ -281,7 +265,7 @@ void vnc_poll(void) {
         g_vnc.state = VNC_STATE_WAIT_SERVER_INIT;
     }
     else if (g_vnc.state == VNC_STATE_WAIT_SERVER_INIT) {
-        if (c->rx_len >= 24) {
+        if (tcp_rx_available(g_vnc.fd) >= 24) {
             uint8_t init[24];
             vnc_recv(g_vnc.fd, init, 24);
             g_vnc.width  = (init[0] << 8) | init[1];
@@ -303,7 +287,7 @@ void vnc_poll(void) {
         }
     }
     else if (g_vnc.state == VNC_STATE_RUNNING) {
-        if (c->rx_len >= 4) {
+        if (tcp_rx_available(g_vnc.fd) >= 4) {
             uint8_t msg_type;
             vnc_recv(g_vnc.fd, &msg_type, 1);
             if (msg_type == 0) {
@@ -313,12 +297,12 @@ void vnc_poll(void) {
                 if (num_rects > 0) g_vnc.state = VNC_STATE_WAIT_RECT_HEADER;
                 else g_vnc.state = VNC_STATE_RUNNING;
             } else {
-                c->rx_len = 0;
+                tcp_discard_rx(g_vnc.fd);
             }
         }
     }
     else if (g_vnc.state == VNC_STATE_WAIT_RECT_HEADER) {
-        if (c->rx_len >= 12) {
+        if (tcp_rx_available(g_vnc.fd) >= 12) {
             uint8_t hdr[12];
             vnc_recv(g_vnc.fd, hdr, 12);
             g_vnc.rect_x = (hdr[0] << 8) | hdr[1];
@@ -340,8 +324,10 @@ void vnc_poll(void) {
         int total_bytes = g_vnc.rect_w * g_vnc.rect_h * 4;
         int remaining = total_bytes - g_vnc.rect_bytes_read;
         
-        if (c->rx_len > 0 && remaining > 0) {
-            int to_read = c->rx_len > (uint32_t)remaining ? remaining : (int)c->rx_len;
+        uint32_t available = tcp_rx_available(g_vnc.fd);
+        if (available > 0 && remaining > 0) {
+            int to_read = available > (uint32_t)remaining
+                ? remaining : (int)available;
             uint8_t *dst = (uint8_t *)g_vnc.rect_buf + g_vnc.rect_bytes_read;
             vnc_recv(g_vnc.fd, dst, to_read);
             g_vnc.rect_bytes_read += to_read;

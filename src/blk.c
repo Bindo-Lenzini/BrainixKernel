@@ -8,6 +8,7 @@
 #include "pci.h"
 #include "physmem.h"
 #include "mmu.h"
+#include "spinlock.h"
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
@@ -46,6 +47,7 @@ typedef struct {
     uint8_t      *sts_buf;
     uint8_t      *dat_buf;
     uint16_t      last_used;
+    spinlock_t    io_lock;
 } blk_dev_t;
 
 static blk_dev_t g_devs[BLK_MAX_DEV];
@@ -58,6 +60,7 @@ int blk_init_nth(uint64_t ecam_base, int skip) {
     if (!pci_find_device_nth(ecam_base, 0x1AF4, 0x1042, skip, &b, &d, &f)) return 0;
 
     blk_dev_t *dev = &g_devs[g_dev_count];
+    spinlock_init(&dev->io_lock);
 
     uint32_t bar4 = pci_cfg_read32(ecam_base, b, d, f, 0x10 + 4 * 4);
     if ((bar4 & ~0xFull) == 0) {
@@ -102,8 +105,8 @@ uint64_t blk_capacity_n(int dev) {
 
 uint64_t blk_capacity(void) { return blk_capacity_n(0); }
 
-static int blk_do(int dev_idx, uint32_t type, uint64_t sector,
-                  void *buf, int is_write)
+static int blk_do_locked(int dev_idx, uint32_t type, uint64_t sector,
+                         void *buf, int is_write)
 {
     if (dev_idx < 0 || dev_idx >= g_dev_count) return 0;
     blk_dev_t *dev = &g_devs[dev_idx];
@@ -191,6 +194,17 @@ static int blk_do(int dev_idx, uint32_t type, uint64_t sector,
     }
 
     return 1;
+}
+
+static int blk_do(int dev_idx, uint32_t type, uint64_t sector,
+                  void *buf, int is_write)
+{
+    if (dev_idx < 0 || dev_idx >= g_dev_count) return 0;
+    blk_dev_t *dev = &g_devs[dev_idx];
+    spinlock_lock(&dev->io_lock);
+    int result = blk_do_locked(dev_idx, type, sector, buf, is_write);
+    spinlock_unlock(&dev->io_lock);
+    return result;
 }
 
 int blk_read_sector_n(int dev, uint64_t sector, void *buf) {

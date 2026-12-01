@@ -139,6 +139,44 @@ el1_boot:
     ldr x0, =high_entry
     br  x0
 
+// PSCI starts secondaries here with the CPU affinity value in x0. Each CPU
+// uses a private boot stack, installs the kernel mapping, and initializes
+// its local interrupt interface before parking with interrupts masked.
+.section .boot.text, "ax"
+.align 4
+.global smp_secondary_entry
+smp_secondary_entry:
+    msr daifset, #0xF
+    msr spsel, #1
+    cmp x0, #4
+    b.hs smp_secondary_park
+
+    mov  x19, x0
+    adrp x1, smp_secondary_stacks
+    add  x1, x1, :lo12:smp_secondary_stacks
+    add  x1, x1, x19, lsl #12
+    add  x1, x1, #1, lsl #12
+    mov  sp, x1
+
+    // Enable the same temporary identity/high mapping as the boot CPU.
+    bl   boot_mmu_setup
+
+    // Continue on the high mapping with this CPU's private boot stack.
+    adrp x1, smp_secondary_stacks
+    add  x1, x1, :lo12:smp_secondary_stacks
+    add  x1, x1, x19, lsl #12
+    add  x1, x1, #1, lsl #12
+    ldr  x2, =0xFFFF000000000000
+    add  sp, x1, x2
+
+    mov  x0, x19
+    ldr  x1, =smp_secondary_main
+    br   x1
+
+smp_secondary_park:
+    wfe
+    b smp_secondary_park
+
 // ============================================================
 // boot_mmu_setup — минимальная MMU: 1GB блоки, TTBR0 = TTBR1.
 // ============================================================
@@ -174,6 +212,10 @@ boot_mmu_setup:
 boot_stack_bottom:
     .skip 4096
 boot_stack_top:
+.align 12
+.global smp_secondary_stacks
+smp_secondary_stacks:
+    .skip 4096 * 4
 
 // ============================================================
 // Boot data: page tables.
@@ -201,6 +243,11 @@ boot_l1:
     .rept 508
     .quad 0
     .endr
+
+.align 2
+.global smp_boot_status
+smp_boot_status:
+    .word 0, 0, 0, 0
 
 // ============================================================
 // Main kernel: .text (VMA = high).

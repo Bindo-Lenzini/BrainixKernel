@@ -45,6 +45,21 @@ int main(void) {
                        pipe_peek(idx, output, sizeof(output)) == -1,
                        "legacy read remains peek plus consume");
 
+    uint64_t old_ticket = 0;
+    uint64_t new_ticket = 0;
+    failures += !check(pipe_write(idx, "old", 3) == 3 &&
+                       pipe_peek_ticket(idx, output, sizeof(output),
+                                        &old_ticket) == 3 &&
+                       pipe_consume_ticket(idx, old_ticket, 3) &&
+                       pipe_write(idx, "new", 3) == 3 &&
+                       !pipe_consume_ticket(idx, old_ticket, 3) &&
+                       pipe_peek_ticket(idx, output, sizeof(output),
+                                        &new_ticket) == 3 &&
+                       new_ticket != old_ticket &&
+                       memcmp(output, "new", 3) == 0 &&
+                       pipe_consume_ticket(idx, new_ticket, 3),
+                       "stale reader ticket cannot consume bytes written after another reader");
+
     pipe_close_read(idx);
     pipe_close_write(idx);
     return failures != 0;

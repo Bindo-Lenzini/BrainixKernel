@@ -11,8 +11,8 @@ void  heap_init(void);
 // либо NULL, если size == 0 или size > HEAP_MAX_ALLOC.
 //
 // Диапазоны:
-//   size ≤ 4096       → slab-бакет (быстро, страница режется на слоты)
-//   4096 < size ≤ 64K → page-based (аллокация целых страниц)
+//   size ≤ 2048       → slab-бакет (быстро, страница режется на слоты)
+//   2048 < size ≤ 64K → page-based (аллокация целых страниц)
 void *kmalloc(size_t size);
 
 // Освобождает блок, полученный из kmalloc().

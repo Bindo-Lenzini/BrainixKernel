@@ -2,10 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include "ipc.h"
 #include "physmem.h"
 
 #define TEST_PAGE_LIMIT 32
+#define IPC_STRESS_MESSAGES 128
 
 typedef struct {
     void *address;
@@ -14,6 +16,14 @@ typedef struct {
 
 static test_page_t pages[TEST_PAGE_LIMIT];
 static uint32_t bkfs_refs[256];
+static volatile uint32_t ipc_stress_start;
+static volatile int ipc_stress_failed;
+static int ipc_stress_channel = -1;
+
+typedef struct {
+    uint32_t sequence;
+    uint32_t inverse;
+} ipc_stress_message_t;
 
 int bkfs_inode_retain(int inode) {
     if (inode < 0 || inode >= 256 || bkfs_refs[inode] == UINT32_MAX)
@@ -81,6 +91,62 @@ static int check(int condition, const char *description) {
     return 1;
 }
 
+static void ipc_stress_fail(void) {
+    __atomic_store_n(&ipc_stress_failed, 1, __ATOMIC_RELAXED);
+}
+
+static void ipc_stress_wait_for_start(void) {
+    while (!__atomic_load_n(&ipc_stress_start, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void *ipc_stress_producer(void *unused) {
+    (void)unused;
+    ipc_stress_wait_for_start();
+    for (uint32_t i = 0; i < IPC_STRESS_MESSAGES; i++) {
+        ipc_stress_message_t message = {i, ~i};
+        int result;
+        do {
+            if (__atomic_load_n(&ipc_stress_failed, __ATOMIC_RELAXED))
+                return 0;
+            result = ipc_send(ipc_stress_channel, 0, &message,
+                              sizeof(message));
+        } while (result == IPC_EAGAIN);
+        if (result != (int)sizeof(message)) {
+            ipc_stress_fail();
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void *ipc_stress_consumer(void *unused) {
+    (void)unused;
+    ipc_stress_wait_for_start();
+    for (uint32_t expected = 0; expected < IPC_STRESS_MESSAGES; expected++) {
+        ipc_stress_message_t message;
+        ipc_message_info_t info;
+        ipc_message_info_t consumed;
+        int result;
+        do {
+            if (__atomic_load_n(&ipc_stress_failed, __ATOMIC_RELAXED))
+                return 0;
+            result = ipc_peek_message(ipc_stress_channel, 1, &message,
+                                      sizeof(message), &info);
+        } while (result == IPC_EAGAIN);
+        if (result != (int)sizeof(message) ||
+            info.transfer_type != IPC_TRANSFER_NONE ||
+            message.sequence != expected ||
+            message.inverse != ~expected ||
+            !ipc_consume_message(ipc_stress_channel, 1, info.sequence,
+                                 &consumed)) {
+            ipc_stress_fail();
+            return 0;
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     int passed = 1;
     int channel = ipc_alloc();
@@ -137,6 +203,37 @@ int main(void) {
         fifo &= ipc_consume(channel, 1);
     }
     passed &= check(fifo, "queued messages drain in FIFO order");
+
+    const char first_ticket_message[] = "first";
+    const char second_ticket_message[] = "second";
+    ipc_message_info_t first_ticket;
+    ipc_message_info_t second_ticket;
+    ipc_message_info_t consumed_ticket;
+    char ticket_buffer[IPC_MESSAGE_MAX];
+    int ticket_sequence_safe =
+        ipc_send(channel, 0, first_ticket_message,
+                 sizeof(first_ticket_message)) ==
+            (int)sizeof(first_ticket_message) &&
+        ipc_peek_message(channel, 1, ticket_buffer, sizeof(ticket_buffer),
+                         &first_ticket) ==
+            (int)sizeof(first_ticket_message) &&
+        ipc_consume_message(channel, 1, first_ticket.sequence,
+                            &consumed_ticket) &&
+        ipc_send(channel, 0, second_ticket_message,
+                 sizeof(second_ticket_message)) ==
+            (int)sizeof(second_ticket_message) &&
+        !ipc_consume_message(channel, 1, first_ticket.sequence,
+                             &consumed_ticket) &&
+        ipc_peek_message(channel, 1, ticket_buffer, sizeof(ticket_buffer),
+                         &second_ticket) ==
+            (int)sizeof(second_ticket_message) &&
+        second_ticket.sequence != first_ticket.sequence &&
+        memcmp(ticket_buffer, second_ticket_message,
+               sizeof(second_ticket_message)) == 0 &&
+        ipc_consume_message(channel, 1, second_ticket.sequence,
+                            &consumed_ticket);
+    passed &= check(ticket_sequence_safe,
+                    "stale receive ticket cannot consume the next IPC message");
 
     passed &= check(ipc_send(channel, 0, request, sizeof(request)) ==
                         (int)sizeof(request),
@@ -517,5 +614,31 @@ int main(void) {
     ipc_close(bkfs_cleanup_carrier, 1);
     passed &= check(bkfs_refs[inode_token] == 0 && active_pages() == 0,
                     "discarding BKFS message releases inode and channel references");
+
+    ipc_stress_channel = ipc_alloc();
+    if (ipc_stress_channel < 0) {
+        passed &= check(0, "concurrent IPC fixture allocation");
+        return passed ? 0 : 1;
+    }
+    ipc_ref(ipc_stress_channel, 0);
+    ipc_ref(ipc_stress_channel, 1);
+    __atomic_store_n(&ipc_stress_start, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&ipc_stress_failed, 0, __ATOMIC_RELAXED);
+    pthread_t producer, consumer;
+    int consumer_created =
+        pthread_create(&consumer, 0, ipc_stress_consumer, 0) == 0;
+    int producer_created = consumer_created &&
+        pthread_create(&producer, 0, ipc_stress_producer, 0) == 0;
+    if (!consumer_created || !producer_created) ipc_stress_fail();
+    __atomic_store_n(&ipc_stress_start, 1, __ATOMIC_RELEASE);
+    if (producer_created) pthread_join(producer, 0);
+    if (consumer_created) pthread_join(consumer, 0);
+    passed &= check(consumer_created && producer_created &&
+                    !__atomic_load_n(&ipc_stress_failed, __ATOMIC_RELAXED),
+                    "concurrent IPC producer and consumer preserve FIFO messages");
+    ipc_close(ipc_stress_channel, 0);
+    ipc_close(ipc_stress_channel, 1);
+    passed &= check(active_pages() == 0,
+                    "concurrent IPC teardown releases the channel page");
     return passed ? 0 : 1;
 }

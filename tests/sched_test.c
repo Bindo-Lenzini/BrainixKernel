@@ -1,16 +1,56 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <setjmp.h>
+#include <pthread.h>
 #include "sched.h"
 #include "mmu.h"
 
-volatile int g_in_syscall;
+volatile int g_in_syscall[4];
+extern void sched_test_set_cpu_id(uint32_t cpu_id);
 
 static jmp_buf scheduler_start;
 static task_t *destroyed_tasks[8];
 static unsigned int destroyed_task_count;
+static int destroy_reenters_scheduler;
+static volatile int exit_race_start;
+static task_t *terminated_task;
+
+static void *schedule_concurrently(void *argument) {
+    uint32_t cpu_id = (uint32_t)(uintptr_t)argument;
+    sched_test_set_cpu_id(cpu_id);
+    for (uint32_t i = 0; i < 10000; i++) {
+        (void)sched_yield_from_frame(0x6000 + ((uint64_t)cpu_id << 12));
+    }
+    return 0;
+}
+
+static void wait_for_exit_race_start(void) {
+    while (!__atomic_load_n(&exit_race_start, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void *schedule_during_exit(void *argument) {
+    (void)argument;
+    sched_test_set_cpu_id(1);
+    wait_for_exit_race_start();
+    for (uint32_t i = 0; i < 10000; i++) {
+        (void)sched_yield_from_frame(0x8000);
+    }
+    return 0;
+}
+
+static void *terminate_current_concurrently(void *argument) {
+    (void)argument;
+    sched_test_set_cpu_id(0);
+    wait_for_exit_race_start();
+    terminated_task = sched_current();
+    sched_mark_current_dead(0xDEAD1234);
+    (void)sched_yield_from_frame(0x9000);
+    return 0;
+}
 
 void task_destroy(task_t *task) {
+    if (destroy_reenters_scheduler) sched_wake_blocked();
     if (destroyed_task_count < sizeof(destroyed_tasks) / sizeof(destroyed_tasks[0]))
         destroyed_tasks[destroyed_task_count++] = task;
 }
@@ -107,9 +147,11 @@ int main(void) {
     passed &= check(task_is_scheduled(&orphan) && destroyed_task_count == 0,
                     "dead orphan is retained outside syscall scheduling");
 
-    g_in_syscall = 1;
+    destroy_reenters_scheduler = 1;
+    g_in_syscall[0] = 1;
     (void)sched_yield_from_frame(0x2000);
-    g_in_syscall = 0;
+    g_in_syscall[0] = 0;
+    destroy_reenters_scheduler = 0;
     passed &= check(!task_is_scheduled(&orphan) &&
                     destroyed_task_count == 1 &&
                     destroyed_tasks[0] == &orphan,
@@ -149,6 +191,109 @@ int main(void) {
                     idle_frame[0x100 / sizeof(uint64_t)] == 0x2004 &&
                     current->state == TASK_RUNNING,
                     "blocking falls back without corrupting frame when no peer is runnable");
+    sched_wake_blocked();
+    passed &= check(current->state == TASK_RUNNING,
+                    "scheduler lock is released after a no-peer yield");
+
+    parent.sp_saved = 0x3030;
+    sched_test_set_cpu_id(1);
+    uint64_t cpu1_sp = sched_yield_from_frame(0x3000);
+    task_t *cpu1_current = sched_current();
+    passed &= check(cpu1_current && cpu1_current != current &&
+                    cpu1_current->state == TASK_RUNNING,
+                    "global scheduler assigns a distinct task to another CPU");
+
+    sched_test_set_cpu_id(0);
+    uint64_t cpu0_sp = sched_yield_from_frame(0x4000);
+    task_t *cpu0_current = sched_current();
+    passed &= check(cpu0_current && cpu0_current != cpu1_current &&
+                    cpu0_current->state == TASK_RUNNING &&
+                    cpu1_current->state == TASK_RUNNING &&
+                    cpu0_sp != 0 && cpu1_sp != 0,
+                    "concurrent CPU scheduling never selects an already-running task");
+
+    task_t *first_task = sched_first();
+    task_t *task = first_task;
+    do {
+        task->state = task == cpu0_current ? TASK_READY :
+                      task == cpu1_current ? TASK_RUNNING : TASK_BLOCKED;
+        task = task->next;
+    } while (task != first_task);
+    sched_test_set_cpu_id(1);
+    uint64_t wake_race_sp = sched_yield_from_frame(0x5000);
+    passed &= check(sched_current() == cpu1_current &&
+                    cpu0_current->state == TASK_READY &&
+                    wake_race_sp == 0x5000,
+                    "scheduler excludes another CPU's task during blocked-wake interleaving");
+    cpu0_current->state = TASK_RUNNING;
+
+    task_t waiting_child = {
+        .id = 20,
+        .state = TASK_READY,
+        .parent_id = init.id,
+    };
+    sched_add(&waiting_child);
+    uint64_t child_exit_code = 0;
+    passed &= check(sched_wait_child(init.id, 20, &child_exit_code) == 0,
+                    "wait reports a live child as pending");
+    waiting_child.state = TASK_DEAD;
+    waiting_child.exit_code = 77;
+    destroy_reenters_scheduler = 1;
+    int wait_result = sched_wait_child(init.id, 20, &child_exit_code);
+    destroy_reenters_scheduler = 0;
+    passed &= check(wait_result == 1 && child_exit_code == 77 &&
+                    !task_is_scheduled(&waiting_child),
+                    "wait removes a dead child and destroys it outside the scheduler lock");
+
+    pthread_t cpu_threads[2];
+    if (pthread_create(&cpu_threads[0], 0, schedule_concurrently,
+                       (void *)(uintptr_t)0) != 0) {
+        fprintf(stderr, "FAIL: create concurrent scheduler test threads\n");
+        return 1;
+    }
+    if (pthread_create(&cpu_threads[1], 0, schedule_concurrently,
+                       (void *)(uintptr_t)1) != 0) {
+        pthread_join(cpu_threads[0], 0);
+        fprintf(stderr, "FAIL: create concurrent scheduler test threads\n");
+        return 1;
+    }
+    pthread_join(cpu_threads[0], 0);
+    pthread_join(cpu_threads[1], 0);
+
+    sched_test_set_cpu_id(0);
+    task_t *concurrent_cpu0 = sched_current();
+    sched_test_set_cpu_id(1);
+    task_t *concurrent_cpu1 = sched_current();
+    passed &= check(concurrent_cpu0 && concurrent_cpu1 &&
+                    concurrent_cpu0 != concurrent_cpu1 &&
+                    concurrent_cpu0->state == TASK_RUNNING &&
+                    concurrent_cpu1->state == TASK_RUNNING,
+                    "simultaneous scheduler execution preserves per-CPU task ownership");
+
+    __atomic_store_n(&exit_race_start, 0, __ATOMIC_RELAXED);
+    pthread_t scheduling_cpu;
+    pthread_t exiting_cpu;
+    if (pthread_create(&scheduling_cpu, 0, schedule_during_exit, 0) != 0) {
+        fprintf(stderr, "FAIL: create scheduler/exit race threads\n");
+        return 1;
+    }
+    if (pthread_create(&exiting_cpu, 0, terminate_current_concurrently, 0) != 0) {
+        __atomic_store_n(&exit_race_start, 1, __ATOMIC_RELEASE);
+        pthread_join(scheduling_cpu, 0);
+        fprintf(stderr, "FAIL: create scheduler/exit race threads\n");
+        return 1;
+    }
+    __atomic_store_n(&exit_race_start, 1, __ATOMIC_RELEASE);
+    pthread_join(scheduling_cpu, 0);
+    pthread_join(exiting_cpu, 0);
+
+    sched_test_set_cpu_id(1);
+    task_t *after_exit_cpu1 = sched_current();
+    passed &= check(terminated_task && terminated_task->state == TASK_DEAD &&
+                    terminated_task->exit_code == 0xDEAD1234 &&
+                    after_exit_cpu1 && after_exit_cpu1 != terminated_task &&
+                    after_exit_cpu1->state == TASK_RUNNING,
+                    "concurrent task exit cannot expose the dying task to another CPU");
 
     return passed ? 0 : 1;
 }

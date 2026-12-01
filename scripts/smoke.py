@@ -20,6 +20,7 @@ CONSOLE_SERVER_READY = b"BRAINIX_CONSOLE_SERVER_READY"
 USER_SHELL_READY = b"Brainix user-shell v0.4"
 GUEST_SECURITY_OK = b"BRAINIX_GUEST_SECURITY_OK"
 GUEST_SECURITY_FAIL = b"BRAINIX_GUEST_SECURITY_FAIL"
+SMP_BOOT_OK = b"BRAINIX_SMP_BOOT_OK: online=4 parked=3"
 
 
 def main():
@@ -63,7 +64,7 @@ def main():
         args.qemu,
         "-M", "virt,gic-version=2",
         "-cpu", "cortex-a72",
-        "-smp", "1",
+        "-smp", "4",
         # Keep the headless CI guest lightweight; the graphical VM uses 2 GiB.
         "-m", "512M",
         "-device", "virtio-gpu-pci",
@@ -74,7 +75,7 @@ def main():
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
         "-netdev", "user,id=net0",
         "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
-        "-serial", "unix:{},server=on,wait=off".format(serial_socket_path),
+        "-serial", "unix:{},server=on,wait=on".format(serial_socket_path),
         "-monitor", "none",
         "-display", "none",
         "-no-reboot",
@@ -149,7 +150,8 @@ def main():
 
             if all(marker in log_data for marker in
                    (BOOT_MARKER, SELFTEST_START, SELFTEST_OK, UACCESS_OK,
-                    CREDENTIALS_OK, CONSOLE_SERVER_READY, USER_SHELL_READY)):
+                    CREDENTIALS_OK, CONSOLE_SERVER_READY, USER_SHELL_READY,
+                    SMP_BOOT_OK)):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_MARKERS (exit={})".format(
                         process.returncode
@@ -201,6 +203,8 @@ def main():
             result = "UACCESS_SELFTEST_INCOMPLETE"
         elif CREDENTIALS_OK not in log_data:
             result = "CREDENTIAL_SELFTEST_INCOMPLETE"
+        elif SMP_BOOT_OK not in log_data:
+            result = "SMP_SECONDARY_CPUS_NOT_PARKED"
         elif CONSOLE_SERVER_READY not in log_data:
             result = "CONSOLE_SERVER_NOT_READY"
         elif USER_SHELL_READY not in log_data:

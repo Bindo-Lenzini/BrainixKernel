@@ -71,6 +71,8 @@ void net_print_ip (const char *prefix, ipv4_t ip);
 // Забрать один входящий пакет из virtio-net и раздать его по слоям
 // (ARP / IPv4 → ICMP / UDP). Вызывать из таймера 60 Hz.
 void net_poll(void);
+void net_enable_polling(void);
+void net_process_frame(const uint8_t *frame, uint32_t len);
 
 // Отправить TCP-сегмент.
 //   seq, ack — host order
@@ -98,6 +100,7 @@ uint8_t *net_build_eth(uint8_t *frame,
 void net_set_ip(ipv4_t ip);
 void net_set_gateway(ipv4_t gw);
 void net_set_netmask(ipv4_t mask);
+void net_set_config(ipv4_t ip, ipv4_t gateway, ipv4_t netmask);
 
 int net_ipv4_packet_view(const uint8_t *frame, uint32_t frame_len,
                          const uint8_t **out_iph, uint32_t *out_ip_len);

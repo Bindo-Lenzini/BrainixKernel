@@ -13,6 +13,7 @@
 #include "pci.h"
 #include "physmem.h"
 #include "mmu.h"
+#include "spinlock.h"
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
@@ -59,6 +60,7 @@ static uint16_t  g_rx_last_used = 0;
 static uint16_t  g_tx_last_used = 0;
 
 static uint8_t   g_mac[VNET_MAC_LEN];
+static spinlock_t g_vnet_lock = SPINLOCK_INIT;
 
 static void cache_invalidate(void *addr, uint64_t len) {
     uint64_t a = (uint64_t)addr & ~63ull;
@@ -300,15 +302,26 @@ int vnet_init(uint64_t ecam_base) {
     return 1;
 }
 
-int vnet_ready(void) { return g_ready; }
+int vnet_ready(void) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_vnet_lock);
+    int ready = g_ready;
+    spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
+    return ready;
+}
 
 void vnet_get_mac(uint8_t *out) {
+    if (!out) return;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_vnet_lock);
     for (int i = 0; i < VNET_MAC_LEN; i++) out[i] = g_mac[i];
+    spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
 }
 
 int vnet_send(const void *frame, uint32_t len) {
-    if (!g_ready || !frame) return 0;
-    if (len == 0 || len > VNET_MAX_FRAME) return 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_vnet_lock);
+    if (!g_ready || !frame || len == 0 || len > VNET_MAX_FRAME) {
+        spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
+        return 0;
+    }
 
     vnet_hdr_t *hdr = (vnet_hdr_t *)g_tx_buf;
     mem_zero(hdr, VNET_HDR_SIZE);
@@ -343,23 +356,33 @@ int vnet_send(const void *frame, uint32_t len) {
     }
     if (t == 0) {
         uart_puts("  [net] TX timeout\n");
+        spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
         return 0;
     }
     g_tx_last_used = g_txq.used->idx;
+    spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
     return 1;
 }
 
 int vnet_recv(void *frame, uint32_t max, uint32_t *out_len) {
     if (out_len) *out_len = 0;
-    if (!g_ready || !frame || max == 0) return 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_vnet_lock);
+    if (!g_ready || !frame || max == 0) {
+        spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
+        return 0;
+    }
 
     cache_invalidate(g_rxq.used, sizeof(virtq_used_t));
     uint16_t cur = g_rxq.used->idx;
     uint16_t pending = vnet_used_pending(g_rx_last_used, cur);
-    if (pending == 0) return 0;
+    if (pending == 0) {
+        spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
+        return 0;
+    }
     if (pending > g_rxq.queue_size) {
         uart_puts("  [net] invalid RX used index; queue disabled\n");
         g_ready = 0;
+        spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
         return 0;
     }
 
@@ -377,6 +400,7 @@ int vnet_recv(void *frame, uint32_t max, uint32_t *out_len) {
                                       seen)) {
             uart_puts("  [net] invalid RX completion; queue disabled\n");
             g_ready = 0;
+            spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
             return 0;
         }
         seen_ids |= 1ull << id;
@@ -384,7 +408,10 @@ int vnet_recv(void *frame, uint32_t max, uint32_t *out_len) {
 
         if (!vnet_rx_frame_length_valid(len, VNET_MAX_FRAME) ||
             len - VNET_HDR_SIZE > max) {
-            if (!rx_recycle((uint16_t)id)) return 0;
+            if (!rx_recycle((uint16_t)id)) {
+                spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
+                return 0;
+            }
             continue;
         }
 
@@ -399,7 +426,9 @@ int vnet_recv(void *frame, uint32_t max, uint32_t *out_len) {
 
         if (out_len) *out_len = data_len;
         (void)rx_recycle((uint16_t)id);
+        spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
         return 1;
     }
+    spinlock_unlock_irqrestore(&g_vnet_lock, irq_state);
     return 0;
 }

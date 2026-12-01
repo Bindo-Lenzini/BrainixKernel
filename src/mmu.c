@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "mmu.h"
 #include "physmem.h"
+#include "spinlock.h"
 
 #ifdef MMU_HOST_TEST
 #define MMU_HOST_UNUSED __attribute__((unused))
@@ -124,6 +125,7 @@ static uint64_t l0_empty[512] __attribute__((aligned(4096)));
 
 // ---------- ASID allocation ----------
 static uint64_t g_asid_bitmap[4];
+static spinlock_t g_asid_lock = SPINLOCK_INIT;
 
 extern char __text_start,   __text_end;
 extern char __rodata_start, __rodata_end;
@@ -249,6 +251,38 @@ void mmu_init(void) {
 #endif
 }
 
+void mmu_init_secondary(void) {
+#ifndef MMU_HOST_TEST
+    dsb_sy();
+    isb();
+
+    __asm__ volatile("msr mair_el1, %0" :: "r"(MAIR_VALUE));
+    isb();
+    __asm__ volatile("msr tcr_el1, %0" :: "r"(TCR_VALUE));
+    isb();
+
+    __asm__ volatile("msr ttbr0_el1, %0" :: "r"(tbl_pa(l0_empty)));
+    __asm__ volatile("msr ttbr1_el1, %0" :: "r"(tbl_pa(l0_hi)));
+    dsb_sy();
+    isb();
+
+    __asm__ volatile("tlbi vmalle1" ::: "memory");
+    dsb_sy();
+    isb();
+    __asm__ volatile("ic iallu" ::: "memory");
+    dsb_sy();
+    isb();
+
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    sctlr |= (1ull << 19);
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"(sctlr));
+    isb();
+
+    mmu_pan_enable();
+#endif
+}
+
 int mmu_pan_supported(void) { return g_pan_supported; }
 
 void mmu_pan_enable(void) {
@@ -288,22 +322,33 @@ uint64_t mmu_get_empty_l0_pa(void) {
 // ============================================================
 
 uint16_t mmu_alloc_asid(void) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_asid_lock);
     for (uint16_t asid = ASID_USER_FIRST; asid <= ASID_MAX; asid++) {
         uint64_t mask = 1ull << (asid % 64);
         uint64_t *word = &g_asid_bitmap[asid / 64];
         if (!(*word & mask)) {
             *word |= mask;
+            spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
             return asid;
         }
     }
+    spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
     return 0;
 }
 
 void mmu_release_asid(uint16_t asid) {
     if (asid < ASID_USER_FIRST || asid > ASID_MAX) return;
 
-    mmu_flush_asid(asid);
-    g_asid_bitmap[asid / 64] &= ~(1ull << (asid % 64));
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_asid_lock);
+    uint64_t mask = 1ull << (asid % 64);
+    uint64_t *word = &g_asid_bitmap[asid / 64];
+    if (*word & mask) {
+        mmu_flush_asid(asid);
+        *word &= ~mask;
+    }
+    spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
 }
 
 void mmu_switch_ttbr0(uint64_t l0_pa, uint16_t asid) {
@@ -322,10 +367,10 @@ void mmu_switch_ttbr0(uint64_t l0_pa, uint16_t asid) {
 
 void mmu_flush_asid(uint16_t asid) {
 #ifndef MMU_HOST_TEST
-    // tlbi aside1, Xt — invalidate TLB entries for one ASID.
+    // ASIDs can have translations cached by any CPU after task migration.
     uint64_t a = (uint64_t)asid << 48;
     dsb_sy();
-    __asm__ volatile("tlbi aside1, %0" :: "r"(a) : "memory");
+    __asm__ volatile("tlbi aside1is, %0" :: "r"(a) : "memory");
     dsb_sy();
     isb();
 #else

@@ -221,12 +221,18 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
             !cur->to_window) {
             uint32_t capacity = (uint32_t)len;
             if (capacity > IPC_MESSAGE_MAX) capacity = IPC_MESSAGE_MAX;
-            int result = ipc_peek(g_console_ipc_idx,
-                                 CONSOLE_IPC_ENDPOINT, kbuf, capacity);
+            ipc_message_info_t peeked;
+            int result = ipc_peek_message(
+                g_console_ipc_idx, CONSOLE_IPC_ENDPOINT, kbuf, capacity,
+                &peeked);
             if (result <= 0) return (uint64_t)(int64_t)result;
+            if (peeked.transfer_type != IPC_TRANSFER_NONE)
+                return (uint64_t)-1;
             if (copy_to_user(user_buf, kbuf, (size_t)result) < 0)
                 return (uint64_t)-1;
-            if (!ipc_consume(g_console_ipc_idx, CONSOLE_IPC_ENDPOINT))
+            ipc_message_info_t consumed;
+            if (!ipc_consume_message(g_console_ipc_idx, CONSOLE_IPC_ENDPOINT,
+                                     peeked.sequence, &consumed))
                 return (uint64_t)-1;
             sched_wake_blocked();
             return (uint64_t)result;
@@ -296,11 +302,13 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
     if (f->src == TFD_PIPE_READ) {
         if (len > KIO_BUF) len = KIO_BUF;
         uint8_t kbuf[KIO_BUF];
-        int r = pipe_peek(f->pipe_idx, kbuf, (uint32_t)len);
+        uint64_t read_ticket;
+        int r = pipe_peek_ticket(f->pipe_idx, kbuf, (uint32_t)len,
+                                 &read_ticket);
         if (r == 0) return 0;                   // EOF
         if (r < 0) return (uint64_t)-2;         // EAGAIN
         if (copy_to_user(user_buf, kbuf, (size_t)r) < 0) return (uint64_t)-1;
-        if (!pipe_consume(f->pipe_idx, (uint32_t)r))
+        if (!pipe_consume_ticket(f->pipe_idx, read_ticket, (uint32_t)r))
             return (uint64_t)-1;
         return (uint64_t)r;
     }
@@ -346,22 +354,20 @@ static uint64_t sys_open(const char *user_name, int flags) {
     if (fd < 0) return (uint64_t)-1;
 
     if (bkfs_is_ready()) {
-        int inode = bkfs_open(kname);
-        if (inode < 0 && create) {
-            int r = bkfs_create_for(kname, cur->cred, BKFS_DEFAULT_MODE);
-            if (r == BKFS_OK || r == BKFS_EEXIST) {
-                inode = bkfs_open(kname);
-            }
-        }
+        int inode = bkfs_open_or_create_retain(
+            kname, create, cur->cred, BKFS_DEFAULT_MODE);
         if (inode >= 0) {
             int want = 0;
             if (access_mode != BKFS_O_WRONLY) want |= CRED_R;
             if (writable) want |= CRED_W;
-            if (!bkfs_access_allowed(cur, inode, want)) return (uint64_t)-1;
-            if (trunc && bkfs_truncate_for(inode, cur->cred) != BKFS_OK)
+            if (!bkfs_access_allowed(cur, inode, want)) {
+                bkfs_inode_release(inode);
                 return (uint64_t)-1;
-            if (bkfs_inode_retain(inode) != BKFS_OK)
+            }
+            if (trunc && bkfs_truncate_for(inode, cur->cred) != BKFS_OK) {
+                bkfs_inode_release(inode);
                 return (uint64_t)-1;
+            }
             task_fd_t *f = fd_slot(fd);
             f->used       = 1;
             f->src        = TFD_BKFS;
@@ -654,12 +660,17 @@ static uint64_t sys_ipc_recv(int fd, void *user_message, uint64_t capacity) {
     }
 
     uint8_t message[IPC_MESSAGE_MAX];
-    int result = ipc_peek(descriptor->ipc_idx, descriptor->ipc_endpoint,
-                          message, (uint32_t)capacity);
+    ipc_message_info_t peeked;
+    int result = ipc_peek_message(descriptor->ipc_idx,
+                                  descriptor->ipc_endpoint, message,
+                                  (uint32_t)capacity, &peeked);
     if (result <= 0) return (uint64_t)(int64_t)result;
+    if (peeked.transfer_type != IPC_TRANSFER_NONE) return (uint64_t)-1;
     if (copy_to_user(user_message, message, (uint32_t)result) < 0)
         return (uint64_t)-1;
-    if (!ipc_consume(descriptor->ipc_idx, descriptor->ipc_endpoint))
+    ipc_message_info_t consumed;
+    if (!ipc_consume_message(descriptor->ipc_idx, descriptor->ipc_endpoint,
+                             peeked.sequence, &consumed))
         return (uint64_t)-1;
     sched_wake_blocked();
     return (uint64_t)result;
@@ -684,11 +695,18 @@ static uint64_t sys_ipc_recv_endpoint(int fd, void *user_message,
     uint8_t transfer_endpoint = 0;
     uint8_t transfer_rights = 0;
     uint32_t user_rights = 0;
-    int result = ipc_peek_endpoint(descriptor->ipc_idx,
-                                   descriptor->ipc_endpoint, message,
-                                   (uint32_t)capacity, &transfer_idx,
-                                   &transfer_endpoint, &transfer_rights);
+    ipc_message_info_t peeked;
+    int result = ipc_peek_message(descriptor->ipc_idx,
+                                  descriptor->ipc_endpoint, message,
+                                  (uint32_t)capacity, &peeked);
     if (result <= 0) return (uint64_t)(int64_t)result;
+    if (peeked.transfer_type != IPC_TRANSFER_NONE &&
+        peeked.transfer_type != IPC_TRANSFER_ENDPOINT) return (uint64_t)-1;
+    if (peeked.transfer_type == IPC_TRANSFER_ENDPOINT) {
+        transfer_idx = peeked.transfer_idx;
+        transfer_endpoint = peeked.transfer_endpoint;
+        transfer_rights = peeked.transfer_rights;
+    }
     user_rights = transfer_rights;
 
     int new_fd = -1;
@@ -709,19 +727,17 @@ static uint64_t sys_ipc_recv_endpoint(int fd, void *user_message,
         return (uint64_t)-1;
     }
 
-    int consumed_idx = -1;
-    uint8_t consumed_endpoint = 0;
-    uint8_t consumed_rights = 0;
-    if (!ipc_consume_endpoint(descriptor->ipc_idx, descriptor->ipc_endpoint,
-                              &consumed_idx, &consumed_endpoint,
-                              &consumed_rights)) {
+    ipc_message_info_t consumed;
+    if (!ipc_consume_message(descriptor->ipc_idx, descriptor->ipc_endpoint,
+                             peeked.sequence, &consumed)) {
         return (uint64_t)-1;
     }
-    if (consumed_idx != transfer_idx ||
+    if (consumed.transfer_idx != transfer_idx ||
         (transfer_idx >= 0 &&
-         (consumed_endpoint != transfer_endpoint ||
-          consumed_rights != transfer_rights))) {
-        if (consumed_idx >= 0) ipc_close(consumed_idx, consumed_endpoint);
+         (consumed.transfer_endpoint != transfer_endpoint ||
+          consumed.transfer_rights != transfer_rights))) {
+        if (consumed.transfer_idx >= 0)
+            ipc_close(consumed.transfer_idx, consumed.transfer_endpoint);
         return (uint64_t)-1;
     }
     if (transfer_idx >= 0 &&
@@ -796,17 +812,20 @@ static uint64_t sys_ipc_recv_file(int fd, void *user_message,
     int transfer_inode = -1;
     uint32_t transfer_offset = 0;
     uint8_t transfer_rights = 0;
-    int result = ipc_peek_initrd(descriptor->ipc_idx,
-                                 descriptor->ipc_endpoint, message,
-                                 (uint32_t)capacity, &transfer_file,
-                                 &transfer_offset, &transfer_rights);
-    if (result < 0) {
-        result = ipc_peek_bkfs(descriptor->ipc_idx,
-                               descriptor->ipc_endpoint, message,
-                               (uint32_t)capacity, &transfer_inode,
-                               &transfer_offset, &transfer_rights);
-    }
+    ipc_message_info_t peeked;
+    int result = ipc_peek_message(descriptor->ipc_idx,
+                                  descriptor->ipc_endpoint, message,
+                                  (uint32_t)capacity, &peeked);
     if (result <= 0) return (uint64_t)(int64_t)result;
+    if (peeked.transfer_type != IPC_TRANSFER_NONE &&
+        peeked.transfer_type != IPC_TRANSFER_INITRD &&
+        peeked.transfer_type != IPC_TRANSFER_BKFS) return (uint64_t)-1;
+    if (peeked.transfer_type == IPC_TRANSFER_INITRD)
+        transfer_file = peeked.transfer_file;
+    else if (peeked.transfer_type == IPC_TRANSFER_BKFS)
+        transfer_inode = peeked.transfer_inode;
+    transfer_offset = peeked.transfer_offset;
+    transfer_rights = peeked.transfer_rights;
 
     const initrd_file_t *file = (const initrd_file_t *)transfer_file;
     if (file && (transfer_offset > file->size ||
@@ -841,33 +860,22 @@ static uint64_t sys_ipc_recv_file(int fd, void *user_message,
         return (uint64_t)-1;
     }
 
-    if (transfer_inode >= 0) {
-        if (bkfs_inode_retain(transfer_inode) != BKFS_OK)
-            return (uint64_t)-1;
-        int consumed_inode = -1;
-        uint32_t consumed_offset = 0;
-        uint8_t consumed_rights = 0;
-        if (!ipc_consume_bkfs(descriptor->ipc_idx,
-                              descriptor->ipc_endpoint, &consumed_inode,
-                              &consumed_offset, &consumed_rights) ||
-            consumed_inode != transfer_inode ||
-            consumed_offset != transfer_offset ||
-            consumed_rights != transfer_rights) {
-            bkfs_inode_release(transfer_inode);
-            return (uint64_t)-1;
-        }
-    } else {
-        uintptr_t consumed_file = 0;
-        uint32_t consumed_offset = 0;
-        uint8_t consumed_rights = 0;
-        if (!ipc_consume_initrd(descriptor->ipc_idx,
-                                descriptor->ipc_endpoint, &consumed_file,
-                                &consumed_offset, &consumed_rights) ||
-            consumed_file != transfer_file ||
-            consumed_offset != transfer_offset ||
-            consumed_rights != transfer_rights) {
-            return (uint64_t)-1;
-        }
+    ipc_message_info_t consumed;
+    if (!ipc_consume_message(descriptor->ipc_idx, descriptor->ipc_endpoint,
+                             peeked.sequence, &consumed)) {
+        return (uint64_t)-1;
+    }
+    if (consumed.transfer_type != peeked.transfer_type ||
+        consumed.transfer_file != peeked.transfer_file ||
+        consumed.transfer_inode != peeked.transfer_inode ||
+        consumed.transfer_offset != peeked.transfer_offset ||
+        consumed.transfer_rights != peeked.transfer_rights) {
+        if (consumed.transfer_type == IPC_TRANSFER_BKFS)
+            bkfs_inode_release(consumed.transfer_inode);
+        else if (consumed.transfer_type == IPC_TRANSFER_ENDPOINT ||
+                 consumed.transfer_type == IPC_TRANSFER_VFS)
+            ipc_close(consumed.transfer_idx, consumed.transfer_endpoint);
+        return (uint64_t)-1;
     }
 
     if (file || transfer_inode >= 0) {
@@ -944,11 +952,15 @@ static uint64_t sys_ipc_recv_vfs(int fd, void *user_message,
     int transfer_idx = -1;
     uint8_t transfer_endpoint = 0;
     uint8_t transfer_rights = 0;
-    int result = ipc_peek_vfs(descriptor->ipc_idx,
-                              descriptor->ipc_endpoint, message,
-                              (uint32_t)capacity, &transfer_idx,
-                              &transfer_endpoint, &transfer_rights);
+    ipc_message_info_t peeked;
+    int result = ipc_peek_message(descriptor->ipc_idx,
+                                  descriptor->ipc_endpoint, message,
+                                  (uint32_t)capacity, &peeked);
     if (result <= 0) return (uint64_t)(int64_t)result;
+    if (peeked.transfer_type != IPC_TRANSFER_VFS) return (uint64_t)-1;
+    transfer_idx = peeked.transfer_idx;
+    transfer_endpoint = peeked.transfer_endpoint;
+    transfer_rights = peeked.transfer_rights;
 
     int registered_rights = ipc_vfs_proxy_rights(transfer_idx,
                                                   transfer_endpoint);
@@ -974,16 +986,17 @@ static uint64_t sys_ipc_recv_vfs(int fd, void *user_message,
         return (uint64_t)-1;
     }
 
-    int consumed_idx = -1;
-    uint8_t consumed_endpoint = 0;
-    uint8_t consumed_rights = 0;
-    if (!ipc_consume_vfs(descriptor->ipc_idx, descriptor->ipc_endpoint,
-                         &consumed_idx, &consumed_endpoint,
-                         &consumed_rights) ||
-        consumed_idx != transfer_idx ||
-        consumed_endpoint != transfer_endpoint ||
-        consumed_rights != transfer_rights) {
-        if (consumed_idx >= 0) ipc_close(consumed_idx, consumed_endpoint);
+    ipc_message_info_t consumed;
+    if (!ipc_consume_message(descriptor->ipc_idx, descriptor->ipc_endpoint,
+                             peeked.sequence, &consumed)) {
+        return (uint64_t)-1;
+    }
+    if (consumed.transfer_type != IPC_TRANSFER_VFS ||
+        consumed.transfer_idx != transfer_idx ||
+        consumed.transfer_endpoint != transfer_endpoint ||
+        consumed.transfer_rights != transfer_rights) {
+        if (consumed.transfer_idx >= 0)
+            ipc_close(consumed.transfer_idx, consumed.transfer_endpoint);
         return (uint64_t)-1;
     }
 
@@ -1140,17 +1153,24 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
         image_data = file->data;
         image_size = file->size;
     } else {
-        int inode = bkfs_open(kpath);
+        int inode = bkfs_open_retain(kpath);
         if (inode < 0 || !bkfs_access_allowed(cur, inode, CRED_X)) {
+            if (inode >= 0) bkfs_inode_release(inode);
             return (uint64_t)-1;
         }
         int file_size = bkfs_size(inode);
-        if (file_size <= 0 || (uint32_t)file_size > BKFS_MAX_FILE_SIZE)
+        if (file_size <= 0 || (uint32_t)file_size > BKFS_MAX_FILE_SIZE) {
+            bkfs_inode_release(inode);
             return (uint64_t)-1;
+        }
         uint32_t size = (uint32_t)file_size;
         allocated_image = (uint8_t *)kmalloc(size);
-        if (!allocated_image) return (uint64_t)-1;
+        if (!allocated_image) {
+            bkfs_inode_release(inode);
+            return (uint64_t)-1;
+        }
         int loaded = bkfs_read_at(inode, 0, allocated_image, size);
+        bkfs_inode_release(inode);
         if (loaded < 0 || (uint32_t)loaded != size) {
             kfree(allocated_image);
             return (uint64_t)-1;
@@ -1309,32 +1329,10 @@ static uint64_t sys_wait(uint64_t sp, int pid) {
     uint64_t result = (uint64_t)-1;
 
     if (cur) {
-        extern task_t *sched_first(void);
-        task_t *head = sched_first();
-        if (head) {
-            task_t *p = head;
-            int iter = 0;
-            do {
-                if (++iter > 64) break;
-                if (p->parent_id == cur->id) {
-                    if (pid == -1 || (uint64_t)pid == p->id) {
-                        if (p->state == TASK_DEAD) {
-                            if (sched_remove(p)) {
-                                result = p->exit_code;
-                                sched_reparent_children(p->id);
-                                task_destroy(p);
-                            }
-                            break;
-                        }
-                        if (p->state != TASK_REAPED) {
-                            result = (uint64_t)-2;
-                            break;
-                        }
-                    }
-                }
-                p = p->next;
-            } while (p != head);
-        }
+        uint64_t exit_code;
+        int wait_result = sched_wait_child(cur->id, pid, &exit_code);
+        if (wait_result > 0) result = exit_code;
+        else if (wait_result == 0) result = (uint64_t)-2;
     }
 
     ((uint64_t *)sp)[0x000 / 8] = result;
@@ -1397,11 +1395,7 @@ static uint64_t do_exit(uint64_t code, uint64_t sp) {
         for (int i = 0; i < mlen; i++) uart_putc(msg[i]);
     }
 
-    if (cur) {
-        cur->exit_code = code;
-        cur->state     = TASK_DEAD;
-        sched_reparent_children(cur->id);
-    }
+    if (cur) sched_mark_current_dead(code);
     return sched_yield_from_frame(sp);
 }
 
@@ -1542,10 +1536,13 @@ static uint64_t sys_recvfrom(int fd, void *user_buf, uint64_t max_len,
 
     uint8_t kbuf[SOCK_MAX_PACKET];
     struct sockaddr_in sa;
-    int ret = pr->pr_recv(f, kbuf, max_len, (struct sockaddr *)&sa);
-    if (ret <= 0) return (uint64_t)ret;
+    uint64_t ticket = 0;
+    int ret = pr->pr_recv(f, kbuf, max_len, (struct sockaddr *)&sa,
+                          &ticket);
+    if (ret < 0 || (ret == 0 && ticket == 0)) return (uint64_t)ret;
 
-    if (copy_to_user(user_buf, kbuf, ret) < 0) return (uint64_t)-1;
+    if (ret > 0 && copy_to_user(user_buf, kbuf, ret) < 0)
+        return (uint64_t)-1;
 
     if (user_src_port) {
         if (copy_to_user(user_src_port, &sa.sin_port, 2) < 0) return (uint64_t)-1;
@@ -1554,7 +1551,7 @@ static uint64_t sys_recvfrom(int fd, void *user_buf, uint64_t max_len,
         uint8_t *a = (uint8_t *)&sa.sin_addr;
         if (copy_to_user(user_src_ip, a, 4) < 0) return (uint64_t)-1;
     }
-    if (pr->pr_consume && !pr->pr_consume(f, (uint32_t)ret))
+    if (pr->pr_consume && !pr->pr_consume(f, (uint32_t)ret, ticket))
         return (uint64_t)-1;
     return (uint64_t)ret;
 }
@@ -1584,15 +1581,13 @@ static uint64_t sys_connect(int fd, const uint8_t *user_ip, uint16_t port_host) 
 static uint64_t sys_send(int fd, const void *user_buf, size_t len) {
     task_fd_t *f = fd_used(fd);
     if (!f || f->src != TFD_TCP) return (uint64_t)-1;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    if (!c) return (uint64_t)-1;
     if (!user_buf || len == 0) return 0;
 
     if (len > 1400) len = 1400;
     uint8_t kbuf[1400];
     if (copy_from_user(kbuf, user_buf, len) < 0) return (uint64_t)-1;
 
-    int r = tcp_send_data(c, kbuf, (uint32_t)len);
+    int r = tcp_send_data(f->tcp_idx, kbuf, (uint32_t)len);
     if (r <= 0) return (uint64_t)-1;
     return (uint64_t)r;
 }
@@ -1600,21 +1595,21 @@ static uint64_t sys_send(int fd, const void *user_buf, size_t len) {
 static uint64_t sys_recv(int fd, void *user_buf, size_t max_len) {
     task_fd_t *f = fd_used(fd);
     if (!f || f->src != TFD_TCP) return (uint64_t)-1;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    if (!c) return (uint64_t)-1;
     if (!user_buf || max_len == 0) return (uint64_t)-1;
 
-    if (c->rx_len == 0) {
-        if (c->peer_closed) return 0;
+    if (tcp_rx_available(f->tcp_idx) == 0) {
+        if (tcp_peer_closed(f->tcp_idx)) return 0;
         return (uint64_t)-2;
     }
 
     if (max_len > 4096) max_len = 4096;
     uint8_t kbuf[4096];
-    uint32_t got = tcp_peek_data(c, kbuf, (uint32_t)max_len);
+    uint64_t ticket = 0;
+    uint32_t got = tcp_peek_data(f->tcp_idx, kbuf, (uint32_t)max_len,
+                                 &ticket);
     if (got == 0) return (uint64_t)-2;
     if (copy_to_user(user_buf, kbuf, got) < 0) return (uint64_t)-1;
-    if (!tcp_consume_data(c, got)) return (uint64_t)-1;
+    if (!tcp_consume_data(f->tcp_idx, ticket, got)) return (uint64_t)-1;
     return (uint64_t)got;
 }
 

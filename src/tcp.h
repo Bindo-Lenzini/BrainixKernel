@@ -19,41 +19,24 @@
 #define TCP_PSH         0x08
 #define TCP_ACK         0x10
 
-typedef struct {
-    int      used;
-    uint16_t refs;
-    int      state;
-
-    uint8_t  local_ip[4];
-    uint16_t local_port;
-    uint8_t  remote_ip[4];
-    uint16_t remote_port;
-
-    uint32_t seq;
-    uint32_t ack;
-    uint32_t syn_seq;
-
-    uint32_t retransmit_at;
-    int      retransmit_cnt;
-
-    // Приёмный буфер (линейный).
-    uint8_t  rx_buf[TCP_RX_BUF_SIZE];
-    uint32_t rx_len;
-
-    int      peer_closed;    // получили FIN от удалённой стороны
-} tcp_conn_t;
-
 int  tcp_alloc(void);
 void tcp_ref(int idx);
 void tcp_free(int idx);
-tcp_conn_t *tcp_get(int idx);
-
-int  tcp_send_syn(tcp_conn_t *c);
-int  tcp_send_data(tcp_conn_t *c, const void *buf, uint32_t len);
-uint32_t tcp_peek_data(tcp_conn_t *c, void *buf, uint32_t max);
-int  tcp_consume_data(tcp_conn_t *c, uint32_t len);
-uint32_t tcp_recv_data(tcp_conn_t *c, void *buf, uint32_t max);
-void tcp_close(tcp_conn_t *c);
+int  tcp_set_local_port(int idx, uint16_t port);
+int  tcp_connect_start(int idx, const uint8_t local_ip[4],
+                       uint16_t local_port, const uint8_t remote_ip[4],
+                       uint16_t remote_port);
+int  tcp_connection_state(int idx);
+int  tcp_peer_closed(int idx);
+uint32_t tcp_rx_available(int idx);
+void tcp_discard_rx(int idx);
+int  tcp_send_data(int idx, const void *buf, uint32_t len);
+uint32_t tcp_peek_data(int idx, void *buf, uint32_t max,
+                       uint64_t *ticket);
+int  tcp_consume_data(int idx, uint64_t ticket, uint32_t len);
+uint32_t tcp_recv_data(int idx, void *buf, uint32_t max);
+int  tcp_remote_endpoint(int idx, uint8_t ip[4], uint16_t *port);
+void tcp_close(int idx);
 
 int  tcp_handle_ipv4(const uint8_t *iph, uint32_t ip_total_len);
 void tcp_tick(uint32_t now_ticks);

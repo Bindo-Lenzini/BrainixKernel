@@ -4,7 +4,7 @@ An experimental AArch64 kernel written in C and ARM64 assembly, developed on
 Apple Silicon and tested in QEMU.
 
 [![Build](https://github.com/Bindo-Lenzini/BrainixKernel/actions/workflows/build.yml/badge.svg)](https://github.com/Bindo-Lenzini/BrainixKernel/actions/workflows/build.yml)
-[![License: GPL-2.0](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 > [!WARNING]
 > **BrainixKernel is an unfinished experimental kernel. It is not production
@@ -17,6 +17,19 @@ The project is an ongoing effort to build a small, understandable kernel from
 scratch and explore modern operating-system design. This page describes the
 current state of development; implemented code does not necessarily mean a
 feature is complete or fully validated.
+
+## Release status
+
+| Workstream | Status |
+| --- | --- |
+| Planned update | **January 2027** — target month only; exact date is pending validation |
+| SMP | In progress. Secondary CPUs boot and park; running tasks on APs is still disabled |
+| Capability security | Partial foundations exist; a complete per-task CSpace and revocation model remain unfinished |
+
+The update previously planned for December 4–5, 2026 has been moved to January
+2027. The date is provisional and depends on completing the SMP and capability
+work safely; the project will not describe either stage as complete before its
+validation gates pass.
 
 ## Project identity
 
@@ -35,6 +48,7 @@ kernel-security focus.
 
 ## Contents
 
+- [Release status](#release-status)
 - [Project overview](#project-overview)
 - [Current features](#current-features)
 - [Update log](#update-log)
@@ -55,9 +69,9 @@ devices, storage, networking, and a graphical desktop.
 
 | Area | Current scope |
 | --- | --- |
-| Architecture | AArch64 / ARM64, `aarch64-elf`, QEMU `virt`, Cortex-A72, GICv2 |
+| Architecture | AArch64 / ARM64, `aarch64-elf`, QEMU `virt`, Cortex-A72, GICv2, PSCI |
 | Kernel | C and ARM64 assembly, exception handling, memory management, system calls |
-| Processes | User tasks, round-robin scheduling, `fork`, `exec`, `wait`, and signals |
+| Processes | User tasks, round-robin scheduling, `fork`, `exec`, and `wait`; signal support is incomplete |
 | Devices and graphics | Virtio devices, framebuffer, keyboard, tablet, and window manager |
 | Storage | Initrd, block-device support, and the custom BKFS filesystem |
 | Networking | Experimental virtio networking and ARP, DHCP, IP, ICMP, UDP, TCP, and socket code |
@@ -86,6 +100,13 @@ compliance, complete functionality, or comprehensive testing.
   user-space console-routing service and experimental VFS open broker connected
   to clients over IPC.
 - Experimental virtual-device, storage, network, and graphical desktop support.
+- PSCI bring-up of secondary QEMU CPUs into private boot stacks, with local
+  exception vectors, GIC, and timer setup before they park.
+- IRQ-safe locks have been added across shared scheduler, memory, IPC,
+  filesystem, networking, and device paths. Host tests cover selected races,
+  including scheduler ownership and ASID allocation; they do not prove complete
+  SMP safety. AP task scheduling remains disabled pending lock-order review and
+  real multi-core stress tests.
 
 The console service routes terminal input to the shell and shell output to the
 UART through IPC. PL011 register access, interrupt handling, and the UART
@@ -196,6 +217,19 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-01 — SMP synchronization preview and release schedule
+
+- Replace lazy UI-credential initialization with static initialization to
+  remove a shared-state race.
+- Add concurrent host regressions for scheduler ownership and task exit, BKFS
+  transactions, IPC FIFO traffic, and UI credentials.
+- Keep secondary CPUs parked: host concurrency tests and QEMU multi-CPU boot
+  do not yet validate task execution on APs, so SMP remains unfinished.
+- Move the update previously planned for December 4–5, 2026 to January 2027;
+  the target month is provisional pending SMP and capability validation.
+- License the root repository under MIT. The nested `BrainixKernel/` directory
+  retains its separate license.
 
 ### 2026-11-01 — IPC, shared pages, and user-space console services
 
@@ -327,6 +361,18 @@ files. The service runs with the default unprivileged user credentials.
 - Add a QEMU user-space regression that closes the inherited console endpoint
   in a child and verifies both stdin and stdout are denied.
 
+### 2026-12-01 — staged SMP secondary-CPU bring-up
+
+- Parse the QEMU device tree's PSCI conduit and CPU affinity IDs, then start
+  secondary CPUs with PSCI `CPU_ON`.
+- Each secondary CPU uses its own early stack, publishes an atomic parked
+  state, and waits without touching scheduler or device state.
+- The UART SPI is explicitly routed to the boot CPU while interrupt handling
+  remains single-core.
+- QEMU graphical and smoke configurations boot with four CPUs; the smoke test
+  requires all four CPUs to reach the parked state. Parallel task scheduling
+  is intentionally not enabled in this first SMP milestone.
+
 ## Build and run
 
 ### Requirements
@@ -389,11 +435,21 @@ snapshot; guest disk writes are not persisted to `disk.img`.
 
 ## Testing and CI
 
-| Check | What it covers |
-| --- | --- |
-| `make host-test` | ELF parser cases, BKFS permissions and malformed block-pointer rejection, scheduler reaper adoption/fallback and dead-orphan teardown, IPC capability/queue behavior, transactional TCP/pipe/UDP receives, bounded physical-page allocation, user mapping W^X alias tracking, COW and eager-clone rollback/permission preservation, ASID exhaustion/reuse, VirtIO RX, block, and GPU completion validation, and an ASan/UBSan malformed IPv4/ICMP/UDP/TCP input corpus |
-| `make smoke` | QEMU boot, console-server startup and shell input/output routed over IPC, kernel self-tests, credentials, BKFS user-file creation, `chmod`/`chown`, execute-bit denial, supplementary-group pointer/range/privilege checks, initrd write denial, invalid open flags, file descriptor rights attenuation across `dup2`/`fork`, read-only initrd capability transfer over IPC, user-pointer handling, pipe and IPC rollback, endpoint creation-policy validation, restricted endpoint operations and delegation, shared-page aliases across `fork`, IPC message exchange, COW isolation, 260 repeated `exec` and fork/wait cycles, and a faulted-child teardown check |
-| GitHub Actions | Host tests, kernel build, and the headless QEMU smoke target |
+- **`make host-test`**
+  - Concurrency: scheduler CPU ownership and exit races, concurrent BKFS
+    transactions, UI-credential initialization, concurrent IPC FIFO traffic,
+    and ASID allocation.
+  - Memory and storage: COW and eager-clone rollback, W^X aliases, physical
+    page allocation, BKFS permissions, and malformed block-pointer rejection.
+  - IPC and networking: capability transfer, transactional TCP/pipe/UDP
+    receives, VirtIO queue validation, and an ASan/UBSan malformed-packet
+    corpus.
+- **`make smoke`** boots QEMU and checks console IPC, kernel self-tests,
+  credentials and filesystem permissions, capability transfer and endpoint
+  delegation, shared mappings and COW, repeated `exec`/fork/wait cycles, and
+  faulted-child teardown.
+- **GitHub Actions** runs host tests, builds the kernel, and runs the headless
+  QEMU smoke target.
 
 Tests cover selected regression scenarios. They do not prove the absence of
 bugs or vulnerabilities and do not replace broader testing or independent
@@ -418,8 +474,10 @@ the break. Important limitations remain:
 The current working threat-model baseline treats user processes and data
 crossing syscall, IPC, filesystem, and network boundaries as untrusted, and
 includes allocation failures in the robustness scope. Physical attacks,
-compromised firmware, hardware side channels, and SMP races are out of scope
-for this baseline; this is a bounded development scope, not a security
+compromised firmware, and hardware side channels are out of scope for this
+baseline. SMP races remain an active correctness workstream:
+the APs are parked, and host-side concurrency tests do not establish safety on
+the target kernel. This is a bounded development scope, not a security
 certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
@@ -446,7 +504,10 @@ certification.
 - Trusted kernel aliases and non-user mapping paths need broader W^X review.
 - Syscall, filesystem, network, and device input paths need more systematic
   negative testing and fuzzing.
-- The kernel is single-core; synchronization for SMP is not implemented.
+- Secondary CPUs can be started and locally initialized, but remain parked.
+  Shared-state locks and host regressions are in place across several
+  subsystems; task-lifecycle and lock-order audits, blocking-I/O behavior, and
+  multi-core QEMU stress testing still gate AP task execution.
 - User mappings reject writable/executable aliases across all address spaces.
   The EL1 direct map remains writable and is protected from EL1 execution by
   WXN; strict protection against privileged kernel writes through that alias
@@ -456,8 +517,9 @@ Do not treat passing tests or this feature list as a security guarantee.
 
 ### SMP synchronization plan
 
-The kernel remains single-core; the following shared state must be protected
-before enabling secondary CPUs:
+Secondary CPUs currently remain parked. IRQ-safe locks, atomics, and focused
+regressions have been added to several shared paths, but the following areas
+still need end-to-end SMP validation before APs may run tasks:
 
 - Scheduler/task registry, task state, parent/reaper links, task IDs, and
   descriptor lifetime.
@@ -470,9 +532,9 @@ before enabling secondary CPUs:
 
 Implementation prerequisites:
 
-1. Add per-CPU state plus IRQ-safe spinlocks/atomics with documented memory
-   ordering; keep the scheduler lock out of blocking operations and resource
-   teardown.
+1. Complete per-CPU state and IRQ-safe spinlock/atomic coverage with documented
+   memory ordering; keep the scheduler lock out of blocking operations and
+   resource teardown.
 2. Establish and audit a lock-order graph. The initial required nested order
    is address-space state before physical-page allocator state. IPC, filesystem,
    and device resources must not be released or called into while holding an
@@ -498,9 +560,11 @@ Near-term development priorities:
    fuzzing, not exhaustive fuzzing.
 3. Review future VM and kernel mapping APIs against the physical W^X alias
    tracker and define a policy for privileged writable aliases.
-4. Implement and validate IRQ-safe synchronization before adding SMP support.
+4. Complete the lock-order and task-lifecycle audit, then validate AP task
+   execution under multi-core QEMU stress before calling SMP support complete.
 
-Longer-term goals include `mmap`, demand paging, a page cache, SMP support,
+Longer-term goals include `mmap`, demand paging, a page cache, broader SMP
+validation and scheduling,
 stronger filesystem permissions, and additional kernel-hardening measures.
 BrainixKernel is an experimental kernel, not a production-ready or compatible
 replacement for XNU, Linux, or another production kernel.
@@ -521,5 +585,4 @@ Makefile            Build, run, test, and clean targets
 
 ## License
 
-BrainixKernel is distributed under the GNU General Public License, version 2.
-See [LICENSE](./LICENSE).
+BrainixKernel is distributed under the MIT License. See [LICENSE](./LICENSE).

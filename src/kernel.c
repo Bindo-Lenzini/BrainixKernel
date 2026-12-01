@@ -43,8 +43,10 @@
 #include "elf.h"
 #include "uaccess.h"
 #include "ipc.h"
+#include "smp.h"
+#include "spinlock.h"
 
-extern volatile int g_in_syscall;
+extern volatile int g_in_syscall[SMP_MAX_CPUS];
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
@@ -63,33 +65,80 @@ static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
 #define UART_RTIC    (1u << 6)
 #define UART_IRQ     33
 
-void uart_putc(char c) { while (*UART0_FR & UART_FR_TXFF) {} *UART0_DR = (uint32_t)c; }
-void uart_puts(const char *s) { while (*s) uart_putc(*s++); }
+static spinlock_t uart_tx_lock = SPINLOCK_INIT;
+
+static void uart_putc_unlocked(char c) {
+    while (*UART0_FR & UART_FR_TXFF) {}
+    *UART0_DR = (uint32_t)c;
+}
+
+static void uart_puts_unlocked(const char *s) {
+    while (*s) uart_putc_unlocked(*s++);
+}
+
+void uart_putc(char c) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_tx_lock);
+    uart_putc_unlocked(c);
+    spinlock_unlock_irqrestore(&uart_tx_lock, irq_state);
+}
+
+void uart_puts(const char *s) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_tx_lock);
+    uart_puts_unlocked(s);
+    spinlock_unlock_irqrestore(&uart_tx_lock, irq_state);
+}
+
 void uart_puthex(uint64_t v) {
     static const char hex[] = "0123456789ABCDEF";
-    uart_puts("0x");
-    for (int i = 60; i >= 0; i -= 4) uart_putc(hex[(v >> (uint64_t)i) & 0xF]);
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_tx_lock);
+    uart_puts_unlocked("0x");
+    for (int i = 60; i >= 0; i -= 4)
+        uart_putc_unlocked(hex[(v >> (uint64_t)i) & 0xF]);
+    spinlock_unlock_irqrestore(&uart_tx_lock, irq_state);
 }
+
 void uart_putu(uint64_t v) {
     char buf[24]; int i = 23; buf[i--] = '\0';
     if (v == 0) buf[i--] = '0';
     while (v) { buf[i--] = (char)('0' + (v % 10)); v /= 10; }
-    uart_puts(&buf[i + 1]);
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_tx_lock);
+    uart_puts_unlocked(&buf[i + 1]);
+    spinlock_unlock_irqrestore(&uart_tx_lock, irq_state);
 }
 
 #define RX_BUF_SIZE 256
-static volatile uint8_t  rx_buf[RX_BUF_SIZE];
-static volatile uint32_t rx_head = 0;
-static volatile uint32_t rx_tail = 0;
+static uint8_t rx_buf[RX_BUF_SIZE];
+static uint32_t rx_head = 0;
+static uint32_t rx_tail = 0;
+static spinlock_t uart_rx_lock = SPINLOCK_INIT;
+
+// The UART interrupt produces bytes; the console task may consume on any CPU.
 static void rx_push(uint8_t b) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_rx_lock);
     uint32_t next = (rx_head + 1) % RX_BUF_SIZE;
-    if (next == rx_tail) return;
-    rx_buf[rx_head] = b; rx_head = next;
+    if (next != rx_tail) {
+        rx_buf[rx_head] = b;
+        rx_head = next;
+    }
+    spinlock_unlock_irqrestore(&uart_rx_lock, irq_state);
 }
+
 int uart_rx_pop(uint8_t *out) {
-    if (rx_head == rx_tail) return 0;
+    if (!out) return 0;
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_rx_lock);
+    if (rx_head == rx_tail) {
+        spinlock_unlock_irqrestore(&uart_rx_lock, irq_state);
+        return 0;
+    }
     *out = rx_buf[rx_tail];
     rx_tail = (rx_tail + 1) % RX_BUF_SIZE;
+    spinlock_unlock_irqrestore(&uart_rx_lock, irq_state);
     return 1;
 }
 static void uart_drain_rx(void) {
@@ -121,6 +170,7 @@ static int uaccess_range_selftest(void) {
 #define GICC_BASE   (0x08010000ULL + KERNEL_VA_OFFSET)
 #define GICD_CTLR          ((volatile uint32_t *)(GICD_BASE + 0x000))
 #define GICD_ISENABLER(n)  ((volatile uint32_t *)(GICD_BASE + 0x100 + 4*(n)))
+#define GICD_ITARGETSR(irq) ((volatile uint8_t *)(GICD_BASE + 0x800 + (irq)))
 #define GICC_CTLR          ((volatile uint32_t *)(GICC_BASE + 0x000))
 #define GICC_PMR           ((volatile uint32_t *)(GICC_BASE + 0x004))
 #define GICC_IAR           ((volatile uint32_t *)(GICC_BASE + 0x00C))
@@ -128,9 +178,11 @@ static int uaccess_range_selftest(void) {
 #define GIC_ENABLE   1u
 #define GIC_PMR_ALL  0xFFu
 #define GIC_IAR_SPURIOUS_MIN 1020u
+#define TIMER_IRQ          30
 
 static void gic_init(void) {
     *GICD_CTLR = 0; dsb_sy();
+    *GICD_ITARGETSR(UART_IRQ) = 1u;
     *GICD_ISENABLER(0) = (1u << 30);
     *GICD_ISENABLER(1) = (1u << (UART_IRQ - 32));
     dsb_sy();
@@ -139,7 +191,13 @@ static void gic_init(void) {
     *GICC_CTLR = GIC_ENABLE; dsb_sy();
 }
 
-#define TIMER_IRQ          30
+static void gic_secondary_init(void) {
+    *GICD_ISENABLER(0) = (1u << TIMER_IRQ);
+    dsb_sy();
+    *GICC_PMR = GIC_PMR_ALL; dsb_sy();
+    *GICC_CTLR = GIC_ENABLE; dsb_sy();
+}
+
 #define TIMER_HZ_DEFAULT   24000000ull
 static uint64_t timer_hz = TIMER_HZ_DEFAULT;
 static void timer_set(uint64_t ticks_from_now) {
@@ -155,6 +213,15 @@ static void timer_init(void) {
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     if (freq != 0) timer_hz = freq;
     timer_set(timer_hz / 60);
+}
+
+void kernel_secondary_cpu_init(void) {
+    gic_secondary_init();
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    if (frequency == 0) frequency = TIMER_HZ_DEFAULT;
+    uint64_t interval = frequency / 60;
+    timer_set(interval ? interval : 1);
 }
 
 
@@ -522,10 +589,18 @@ static void desktop_double_click(int idx) {
 
 static uint32_t tick_count = 0;
 
+static inline uint32_t current_cpu_index(void) {
+    uint64_t mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return (uint32_t)(mpidr & 0xFFu);
+}
+
 uint64_t irq_handler(uint64_t sp) {
     uint32_t iar = *GICC_IAR;
     uint32_t irq = iar & 0x3FF;
     if (irq >= GIC_IAR_SPURIOUS_MIN) return sp;
+    uint32_t cpu_id = current_cpu_index();
+    int in_syscall = cpu_id < SMP_MAX_CPUS && g_in_syscall[cpu_id];
     int do_switch = 0;
 
     if (irq == UART_IRQ) {
@@ -536,16 +611,21 @@ uint64_t irq_handler(uint64_t sp) {
     }
 
     if (irq == TIMER_IRQ) {
-        uart_drain_rx();
         timer_set(timer_hz / 60);
-        tick_count++;
-        kbd_poll();
-        mouse_poll();
-        net_poll();
+        if (cpu_id == 0) {
+            uart_drain_rx();
+            tick_count++;
+        }
+        // UI callbacks can perform disk I/O, so defer them during syscalls.
+        if (cpu_id == 0 && !in_syscall) {
+            kbd_poll();
+            mouse_poll();
+        }
+        if (cpu_id == 0) net_poll();
         // vnc_poll();
 
 
-        if (g_ui_ready) {
+        if (cpu_id == 0 && g_ui_ready && !in_syscall) {
             if (mouse_left_pressed()) {
                 int cx = g_mouse_x, cy = g_mouse_y;
                 int sm_item = startmenu_hit(cx, cy);
@@ -682,7 +762,7 @@ uint64_t irq_handler(uint64_t sp) {
         }
         // Переключаем задачу только если мы НЕ в syscall.
         // Иначе frame-вложенность сломается (см. exception.c).
-        if (!g_in_syscall) {
+        if (cpu_id < SMP_MAX_CPUS && !in_syscall) {
             do_switch = 1;
         }
     }
@@ -807,6 +887,14 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 7] DTB at "); uart_puthex(dtb); uart_puts("\n");
     dtb_set(PA_TO_KVA(dtb));
+    uart_puts("[step 2] init GICv2 distributor\n");
+    gic_init();
+    int online_cpus = smp_start_secondary_cpus();
+    uart_puts("BRAINIX_SMP_BOOT_OK: online=");
+    uart_putu((uint64_t)online_cpus);
+    uart_puts(" parked=");
+    uart_putu((uint64_t)(online_cpus > 0 ? online_cpus - 1 : 0));
+    uart_puts("\n");
     ram_bank_t banks[DTB_MAX_RAM_BANKS];
     int nb = dtb_get_ram_banks(banks, DTB_MAX_RAM_BANKS);
     uart_puts("  RAM banks: "); uart_putu((uint64_t)nb); uart_puts("\n");
@@ -824,8 +912,8 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 21] init ksh\n"); ksh_init();
 
-    uart_puts("[step 2] init GICv2 + timer\n");
-    gic_init(); timer_init();
+    uart_puts("[step 2] init timer\n");
+    timer_init();
 
     uart_puts("[step 11] UART RX interrupt enabled\n"); uart_init_rx();
 
@@ -884,6 +972,7 @@ void kernel_main(uint64_t dtb) {
         uart_putu((uint64_t)(i + 1));
         uart_puts(r ? " OK\n" : " TIMEOUT\n");
     }
+    net_enable_polling();
 
     uart_puts("[step 23] bkfs_init\n");
     int bkfs_status = bkfs_init();

@@ -25,6 +25,8 @@ void pipe_close_write(int idx);
 //   < 0 — EAGAIN (нет данных, писатели ещё живы)
 int  pipe_peek(int idx, void *buf, uint32_t max);
 int  pipe_consume(int idx, uint32_t len);
+int  pipe_peek_ticket(int idx, void *buf, uint32_t max, uint64_t *ticket);
+int  pipe_consume_ticket(int idx, uint64_t ticket, uint32_t len);
 int  pipe_read(int idx, void *buf, uint32_t max);
 
 // Пишет до len байт.

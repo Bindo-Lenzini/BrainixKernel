@@ -14,7 +14,6 @@ int proto_udp_close(void *ctx);
 /* Внешние функции, которые мы используем */
 extern ipv4_t net_get_ip(void);
 extern int net_send_udp(ipv4_t dst_ip, uint16_t src_port, uint16_t dst_port, const void *data, uint32_t len);
-extern void net_poll(void);
 extern void tcp_tick(uint32_t);
 
 /* ================= TCP ОБЕРТКИ ================= */
@@ -25,35 +24,25 @@ void proto_tcp_detach(void *ctx) { proto_tcp_close(ctx); }
 int proto_tcp_bind(void *ctx, struct sockaddr *sa) {
     struct sockaddr_in *sin = (struct sockaddr_in *)sa;
     task_fd_t *f = (task_fd_t *)ctx;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    if (!c) return -1;
-    c->local_port = sin->sin_port;
-    return 0;
+    return tcp_set_local_port(f->tcp_idx, sin->sin_port) ? 0 : -1;
 }
 
 int proto_tcp_connect(void *ctx, struct sockaddr *sa) {
     struct sockaddr_in *sin = (struct sockaddr_in *)sa;
     task_fd_t *f = (task_fd_t *)ctx;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    if (!c) return -1;
-    
     ipv4_t my_ip = net_get_ip();
-    c->local_ip[0] = my_ip.b[0]; c->local_ip[1] = my_ip.b[1];
-    c->local_ip[2] = my_ip.b[2]; c->local_ip[3] = my_ip.b[3];
-    c->local_port = 40002 + f->tcp_idx;
-    
     uint8_t *a = (uint8_t *)&sin->sin_addr;
-    c->remote_ip[0] = a[0]; c->remote_ip[1] = a[1];
-    c->remote_ip[2] = a[2]; c->remote_ip[3] = a[3];
-    c->remote_port = sin->sin_port;
-    
-    if (!tcp_send_syn(c)) return -1;
+    uint8_t local_ip[4] = {my_ip.b[0], my_ip.b[1], my_ip.b[2], my_ip.b[3]};
+    uint8_t remote_ip[4] = {a[0], a[1], a[2], a[3]};
+    if (!tcp_connect_start(f->tcp_idx, local_ip,
+                           (uint16_t)(40002 + f->tcp_idx),
+                           remote_ip, sin->sin_port)) return -1;
     static uint32_t fake_tick = 0;
     for (int i = 0; i < 5000; i++) {
-        net_poll();
         tcp_tick(++fake_tick);
-        if (c->state == TCP_ESTABLISHED) return 0;
-        if (c->state == TCP_CLOSED) return -1;
+        int state = tcp_connection_state(f->tcp_idx);
+        if (state == TCP_ESTABLISHED) return 0;
+        if (state == TCP_CLOSED) return -1;
         for (volatile int k = 0; k < 100000; k++) {}
     }
     return -1;
@@ -63,31 +52,31 @@ int proto_tcp_listen(void *ctx, int backlog) { return 0; }
 
 int proto_tcp_send(void *ctx, const void *data, int len, struct sockaddr *to) {
     task_fd_t *f = (task_fd_t *)ctx;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    if (!c) return -1;
-    return tcp_send_data(c, data, len);
+    return tcp_send_data(f->tcp_idx, data, (uint32_t)len);
 }
 
-int proto_tcp_recv(void *ctx, void *buf, int max_len, struct sockaddr *from) {
+int proto_tcp_recv(void *ctx, void *buf, int max_len, struct sockaddr *from,
+                   uint64_t *ticket) {
     task_fd_t *f = (task_fd_t *)ctx;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    if (!c || c->rx_len == 0) return 0;
-    uint32_t copy_len = tcp_peek_data(c, buf, (uint32_t)max_len);
+    uint32_t copy_len = tcp_peek_data(f->tcp_idx, buf, (uint32_t)max_len,
+                                      ticket);
     if (copy_len == 0) return 0;
 
     struct sockaddr_in *sin = (struct sockaddr_in *)from;
-    if (sin) {
-        sin->sin_port = c->remote_port;
+    uint8_t remote_ip[4];
+    uint16_t remote_port;
+    if (sin && tcp_remote_endpoint(f->tcp_idx, remote_ip, &remote_port)) {
+        sin->sin_port = remote_port;
         uint8_t *a = (uint8_t *)&sin->sin_addr;
-        a[0] = c->remote_ip[0]; a[1] = c->remote_ip[1]; a[2] = c->remote_ip[2]; a[3] = c->remote_ip[3];
+        a[0] = remote_ip[0]; a[1] = remote_ip[1];
+        a[2] = remote_ip[2]; a[3] = remote_ip[3];
     }
     return (int)copy_len;
 }
 
-int proto_tcp_consume(void *ctx, uint32_t len) {
+int proto_tcp_consume(void *ctx, uint32_t len, uint64_t ticket) {
     task_fd_t *f = (task_fd_t *)ctx;
-    tcp_conn_t *c = tcp_get(f->tcp_idx);
-    return tcp_consume_data(c, len);
+    return tcp_consume_data(f->tcp_idx, ticket, len);
 }
 
 int proto_tcp_close(void *ctx) {
@@ -106,10 +95,7 @@ void proto_udp_detach(void *ctx) { proto_udp_close(ctx); }
 int proto_udp_bind(void *ctx, struct sockaddr *sa) {
     struct sockaddr_in *sin = (struct sockaddr_in *)sa;
     task_fd_t *f = (task_fd_t *)ctx;
-    socket_t *s = sock_get(f->sock_idx);
-    if (!s) return -1;
-    s->local_port = sin->sin_port;
-    return 0;
+    return sock_bind(f->sock_idx, sin->sin_port);
 }
 
 int proto_udp_connect(void *ctx, struct sockaddr *sa) { return 0; }
@@ -118,44 +104,41 @@ int proto_udp_listen(void *ctx, int backlog) { return 0; }
 int proto_udp_send(void *ctx, const void *data, int len, struct sockaddr *to) {
     struct sockaddr_in *sin = (struct sockaddr_in *)to;
     task_fd_t *f = (task_fd_t *)ctx;
-    socket_t *s = sock_get(f->sock_idx);
-    if (!s || s->local_port == 0) return -1;
+    uint16_t local_port;
+    if (!sock_local_port(f->sock_idx, &local_port) || local_port == 0)
+        return -1;
     
     ipv4_t dst_ip;
     uint8_t *a = (uint8_t *)&sin->sin_addr;
     dst_ip.b[0] = a[0]; dst_ip.b[1] = a[1]; dst_ip.b[2] = a[2]; dst_ip.b[3] = a[3];
     
-    if (!net_send_udp(dst_ip, s->local_port, sin->sin_port, data, (uint32_t)len)) return -1;
+    if (!net_send_udp(dst_ip, local_port, sin->sin_port, data,
+                      (uint32_t)len)) return -1;
     return len;
 }
 
-int proto_udp_recv(void *ctx, void *buf, int max_len, struct sockaddr *from) {
+int proto_udp_recv(void *ctx, void *buf, int max_len, struct sockaddr *from,
+                   uint64_t *ticket) {
     task_fd_t *f = (task_fd_t *)ctx;
-    socket_t *s = sock_get(f->sock_idx);
-    if (!s) return -1;
-    if (s->rx_head == s->rx_tail) return 0;
-    sock_pkt_t *p = &s->rx[s->rx_head];
-    
-    int copy_len = p->len > max_len ? max_len : p->len;
-    if (sock_peek_rx(s, buf, (uint32_t)max_len) < 0) return -1;
+    uint8_t src_ip[4];
+    uint16_t src_port;
+    int copy_len = sock_peek_rx(f->sock_idx, buf, (uint32_t)max_len,
+                                src_ip, &src_port, ticket);
+    if (copy_len < 0) return -1;
     
     struct sockaddr_in *sin = (struct sockaddr_in *)from;
-    if (sin) {
-        sin->sin_port = p->src_port;
+    if (sin && ticket && *ticket != 0) {
+        sin->sin_port = src_port;
         uint8_t *a = (uint8_t *)&sin->sin_addr;
-        a[0] = p->src_ip[0]; a[1] = p->src_ip[1]; a[2] = p->src_ip[2]; a[3] = p->src_ip[3];
+        a[0] = src_ip[0]; a[1] = src_ip[1];
+        a[2] = src_ip[2]; a[3] = src_ip[3];
     }
     return copy_len;
 }
 
-int proto_udp_consume(void *ctx, uint32_t len) {
+int proto_udp_consume(void *ctx, uint32_t len, uint64_t ticket) {
     task_fd_t *f = (task_fd_t *)ctx;
-    socket_t *s = sock_get(f->sock_idx);
-    if (!s || s->rx_head == s->rx_tail) return 0;
-
-    sock_pkt_t *packet = &s->rx[s->rx_head];
-    if (len > packet->len) return 0;
-    return sock_consume_rx(s);
+    return sock_consume_rx(f->sock_idx, ticket, len);
 }
 
 int proto_udp_close(void *ctx) {
