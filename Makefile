@@ -18,6 +18,12 @@ OBJCOPY ?= /opt/homebrew/opt/llvm/bin/llvm-objcopy
 QEMU    := qemu-system-aarch64
 PYTHON  := python3
 SMP_CPUS ?= 4
+QEMU_RAM ?= 2048M
+ifeq ($(shell uname -s),Darwin)
+QEMU_DISPLAY ?= cocoa,zoom-to-fit=on
+else
+QEMU_DISPLAY ?= gtk,zoom-to-fit=on
+endif
 ifeq ($(shell uname -s),Darwin)
 HOST_GC_SECTIONS := -Wl,-dead_strip
 else
@@ -41,7 +47,7 @@ USER_CFLAGS := --target=$(TARGET) \
                -fno-pic -fno-pie -fno-builtin -mno-outline-atomics \
                -I$(USER_DIR) -Iinclude
 
-QEMU_FLAGS := -M virt,gic-version=2 -cpu cortex-a72 -m 2048M \
+QEMU_FLAGS := -M virt,gic-version=2 -cpu cortex-a72 -m $(QEMU_RAM) \
               -smp $(SMP_CPUS) \
               -device virtio-gpu-pci \
               -device virtio-keyboard-pci \
@@ -54,7 +60,7 @@ QEMU_FLAGS := -M virt,gic-version=2 -cpu cortex-a72 -m 2048M \
               -object filter-dump,id=dump0,netdev=net0,file=$(NET_PCAP) \
               -device virtio-net-pci,netdev=net0,disable-legacy=on \
               -serial stdio \
-              -display cocoa,zoom-to-fit=on
+              -display $(QEMU_DISPLAY)
 
 C_SOURCES := \
     $(SRC_DIR)/kernel.c \

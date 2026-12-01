@@ -420,8 +420,87 @@ make OBJCOPY=llvm-objcopy
 make run
 ```
 
-The graphical QEMU configuration uses the macOS Cocoa display backend and
-2 GiB of guest RAM. Its default display settings may need adjustment on Linux.
+The default guest memory is 2 GiB. The display backend defaults to Cocoa on
+macOS and GTK on Linux; override `QEMU_DISPLAY` if your QEMU build uses another
+backend. `QEMU_RAM` can lower the guest memory requirement on smaller devices.
+
+### Windows (WSL2)
+
+Use Ubuntu in WSL2 rather than native Windows shells. In an elevated
+PowerShell, install WSL and Ubuntu, then restart if Windows requests it:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+In the Ubuntu terminal, install the compiler, Python image dependency, and
+QEMU system emulator:
+
+```sh
+sudo apt update
+sudo apt install build-essential clang lld llvm make git python3 python3-pil \
+    qemu-system-arm qemu-system-gui
+git clone https://github.com/Bindo-Lenzini/BrainixKernel.git
+cd BrainixKernel
+make OBJCOPY=llvm-objcopy
+```
+
+On Windows 11 with WSLg, run the graphical VM with:
+
+```sh
+make run OBJCOPY=llvm-objcopy QEMU_DISPLAY=gtk,zoom-to-fit=on
+```
+
+Without WSLg, run the host tests and headless QEMU smoke test instead:
+
+```sh
+make host-test HOSTCC=cc
+make smoke OBJCOPY=llvm-objcopy QEMU=qemu-system-aarch64
+```
+
+See Microsoft's
+[official WSL installation guide](https://learn.microsoft.com/windows/wsl/install).
+
+### Android (Termux + Termux:X11)
+
+This route targets ARM64 Android devices running Android 7 or newer. Install
+Termux from the [official F-Droid listing](https://f-droid.org/packages/com.termux/)
+using the F-Droid client. Install the Termux:X11 app only from its
+[official nightly releases](https://github.com/termux/termux-x11/releases/tag/nightly);
+do not download APKs from mirrors or social-media links. Use the standard
+`termux-x11-universal-release.apk`. The `sharedUid` variant is only compatible
+with the GitHub-signed Termux build. Termux:X11 also requires its companion
+package inside Termux.
+
+In Termux, install the build tools and the QEMU X11 package:
+
+```sh
+pkg update
+pkg upgrade
+pkg install git clang lld llvm make python python-pillow x11-repo
+pkg install qemu-system-aarch64
+pkg install termux-x11-nightly
+```
+
+Clone the project into Termux's private home directory (not shared storage),
+start the X server, and launch QEMU using SDL and a smaller guest memory size:
+
+```sh
+cd
+git clone https://github.com/Bindo-Lenzini/BrainixKernel.git
+cd BrainixKernel
+termux-x11 :1 &
+export DISPLAY=:1
+make OBJCOPY=llvm-objcopy
+make run OBJCOPY=llvm-objcopy \
+    QEMU_DISPLAY=sdl,zoom-to-fit=on QEMU_RAM=1024M
+```
+
+The official download and setup sources are the [Termux project](https://github.com/termux/termux-app),
+[Termux:X11 project](https://github.com/termux/termux-x11), and [Termux:X11
+setup instructions](https://github.com/termux/termux-x11#setup-instructions).
+The Windows and Android instructions are provided as starting points and have
+not yet been validated on physical Windows or Android devices.
 
 ### Run headless tests
 
