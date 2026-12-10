@@ -614,8 +614,11 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             while (pos < seg_end) {
                 int tc_th = data[pos++]; int tc = tc_th >> 4; int th = tc_th & 0x0F;
                 if (th > 3 || tc > 1) { jerr("DHT bad id"); goto fail; }
+                if (pos + 16 > seg_end) { jerr("DHT short counts"); goto fail; }
                 uint8_t counts[16]; int total = 0;
                 for (int i = 0; i < 16; i++) { counts[i] = data[pos++]; total += counts[i]; }
+                if (total > 256) { jerr("DHT count sum > 256"); goto fail; }
+                if (pos + total > seg_end) { jerr("DHT short values"); goto fail; }
                 uint8_t vals[256];
                 for (int i = 0; i < total; i++) vals[i] = data[pos++];
                 if (tc == 0) { jh_build(&hdc[th], counts, vals); hdc_valid[th] = 1; }
@@ -694,6 +697,7 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
 
             int ns = data[pos++];
             if (ns < 1 || ns > num_comp) { jerr("bad NS"); goto fail; }
+            if (pos + 2 * ns + 3 > seg_end) { jerr("SOS short"); goto fail; }
             jcomp_t *scan_comps[MAX_COMPS];
             int ns_valid = 0;
             for (int i = 0; i < ns; i++) {
@@ -701,12 +705,14 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
                 int found = -1;
                 for (int j = 0; j < num_comp; j++) if (comps[j].id == cs) { found = j; break; }
                 if (found < 0) { jerr("SOS comp id unknown"); goto fail; }
+                if ((tdta >> 4) > 3 || (tdta & 0x0F) > 3) { jerr("bad SOS table id"); goto fail; }
                 comps[found].dc_table = tdta >> 4;
                 comps[found].ac_table = tdta & 0x0F;
                 scan_comps[ns_valid++] = &comps[found];
             }
             int ss = data[pos++], se = data[pos++], ahal = data[pos++];
             int ah = ahal >> 4, al = ahal & 0x0F;
+            if (ss > 63 || se < ss || se > 63 || ah > 3 || al > 3) { jerr("bad SOS range"); goto fail; }
             scan_count++;
 
             uart_puts("[jpeg] scan #"); uart_putu((uint64_t)scan_count);

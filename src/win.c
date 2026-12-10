@@ -158,6 +158,7 @@ static void tab_complete(win_t *w) {
             while (c[k] && w->input[k] && c[k] == w->input[k]) k++;
             if (k == w->input_len) {
                 int L = str_len(c);
+                if (L + 2 > WIN_INPUT_MAX) continue;
                 for (int j = w->input_len; j < L; j++) w->input[j] = c[j];
                 w->input[L] = ' '; w->input[L + 1] = 0;
                 w->input_len = L + 1; w->cursor_pos = w->input_len;
@@ -176,6 +177,7 @@ static void tab_complete(win_t *w) {
             while (name[k] && prefix[k] && name[k] == prefix[k]) k++;
             if (k == plen) {
                 int L = str_len(name);
+                if (10 + L > WIN_INPUT_MAX) continue;
                 for (int j = plen; j < L; j++) w->input[10 + j] = name[j];
                 w->input[10 + L] = 0;
                 w->input_len = 10 + L; w->cursor_pos = w->input_len;
@@ -190,6 +192,7 @@ static void tab_complete(win_t *w) {
             while (f->name[k] && prefix[k] && f->name[k] == prefix[k]) k++;
             if (k == plen) {
                 int L = str_len(f->name);
+                if (10 + L > WIN_INPUT_MAX) continue;
                 for (int j = plen; j < L; j++) w->input[10 + j] = f->name[j];
                 w->input[10 + L] = 0;
                 w->input_len = 10 + L; w->cursor_pos = w->input_len;
@@ -206,6 +209,7 @@ static void tab_complete(win_t *w) {
                 while (mname[k] && prefix[k] && mname[k] == prefix[k]) k++;
                 if (k == plen) {
                     int L = str_len(mname);
+                    if (10 + L > WIN_INPUT_MAX) continue;
                     for (int j = plen; j < L; j++) w->input[10 + j] = mname[j];
                     w->input[10 + L] = 0;
                     w->input_len = 10 + L; w->cursor_pos = w->input_len;
@@ -222,6 +226,7 @@ static void tab_complete(win_t *w) {
         while (fname[k] && prefix[k] && fname[k] == prefix[k]) k++;
         if (k == plen) {
             int L = str_len(fname);
+            if (sp + 1 + L > WIN_INPUT_MAX) continue;
             for (int j = plen; j < L; j++) w->input[sp + 1 + j] = fname[j];
             w->input[sp + 1 + L] = 0;
             w->input_len = sp + 1 + L; w->cursor_pos = w->input_len;

@@ -137,23 +137,11 @@ void backdrop_capture(void) {
     }
 
     // 2. Размытие (2 прохода)
-    uint32_t *in  = g_src;
-    uint32_t *mid = g_tmp;
-    uint32_t *out = g_blur;
-
+    uint32_t *in = g_src;
     for (int pass = 0; pass < BLUR_PASSES; pass++) {
-        box_blur_h(in,  mid, SCR_W, SCR_H, BLUR_RADIUS);
-        box_blur_v(mid, out, SCR_W, SCR_H, BLUR_RADIUS);
-        // Цикл: следующий проход размывает уже размытое
-        in  = out;
-        // swap: out становится mid для следующей итерации
-        uint32_t *t = mid; mid = out; out = t;
-        // После swap: in снова указывает на результат предыдущего шага.
-        // Проще: результат предыдущего — либо g_blur, либо g_tmp.
-        // Чтобы не путаться, всегда используем буферы явно.
-        if (pass + 1 < BLUR_PASSES) {
-            in = (pass % 2 == 0) ? g_blur : g_tmp;
-        }
+        box_blur_h(in, g_tmp, SCR_W, SCR_H, BLUR_RADIUS);
+        box_blur_v(g_tmp, g_blur, SCR_W, SCR_H, BLUR_RADIUS);
+        in = g_blur;
     }
 
     g_dirty = 0;

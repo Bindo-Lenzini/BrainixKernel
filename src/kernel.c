@@ -347,9 +347,11 @@ static void draw_content(wnd_type_t type, int cx, int cy, int cw, int ch) {
 
 static void draw_desktop(void);
 static void full_redraw(void) {
+    cursor_hide();
     draw_desktop();
     wm_draw_all(draw_content);
     startmenu_draw(g_mouse_x, g_mouse_y);
+    cursor_show();
 }
 
 static void ui_handle_mouse(void) {
