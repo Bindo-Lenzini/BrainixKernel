@@ -26,6 +26,7 @@ typedef struct __attribute__((packed)) {
 static int      g_ready     = 0;
 static int      g_tried     = 0;
 static uint32_t g_num_files = 0;
+static uint64_t g_capacity  = 0;
 
 static uint8_t  g_sec[512];
 
@@ -39,7 +40,8 @@ static void media_try_init(void) {
     if (g_tried) return;
     g_tried = 1;
 
-    if (blk_capacity_n(MEDIA_DEV) == 0) return;
+    uint64_t capacity = blk_capacity_n(MEDIA_DEV);
+    if (capacity == 0) return;
     if (!blk_read_sector_n(MEDIA_DEV, 0, g_sec)) return;
 
     const media_super_t *s = (const media_super_t *)g_sec;
@@ -48,6 +50,11 @@ static void media_try_init(void) {
     if (s->version != 1) return;
     if (s->num_files > MEDIA_MAX_FILES) return;
 
+    uint64_t table_end = 512ull + (uint64_t)s->num_files * 64ull;
+    if ((table_end + 511ull) / 512ull > capacity) return;
+    if (s->data_start > capacity) return;
+
+    g_capacity = capacity;
     g_num_files = s->num_files;
     g_ready = 1;
 }
@@ -67,6 +74,7 @@ static int load_entry(uint32_t idx, media_entry_t *out) {
     uint32_t off     = idx * 64u;
     uint32_t sect    = 1u + (off / 512u);
     uint32_t in_sect = off % 512u;
+    if (sect >= g_capacity) return 0;
     if (!blk_read_sector_n(MEDIA_DEV, sect, g_sec)) return 0;
     bytes_copy_n(out, g_sec + in_sect, 64);
     return 1;
@@ -110,12 +118,17 @@ static int find_entry(const char *name, media_entry_t *out) {
 int media_size(const char *name) {
     media_entry_t e;
     if (!find_entry(name, &e)) return -1;
+    if (e.size > 0x7FFFFFFFu) return -1;
     return (int)e.size;
 }
 
 int media_read(const char *name, void *buf, uint32_t max) {
     media_entry_t e;
     if (!find_entry(name, &e)) return -1;
+
+    if (e.start_sector >= g_capacity) return -1;
+    uint64_t available = (g_capacity - e.start_sector) * 512ull;
+    if ((uint64_t)e.size > available) return -1;
 
     uint32_t to_read = e.size;
     if (to_read > max) to_read = max;

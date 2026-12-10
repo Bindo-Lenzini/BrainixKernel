@@ -7,7 +7,7 @@
 
 extern void uart_puts(const char *s);
 
-#define TITLEBAR_H 28
+#define TITLEBAR_H WM_TITLEBAR_H
 #define BORDER_W   2
 #define RESIZE_SIZE 14
 #define MIN_W      200

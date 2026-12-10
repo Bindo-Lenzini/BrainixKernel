@@ -69,6 +69,8 @@ int virtio_transport_init(const virtio_mmio_t *io, virtio_state_t *out);
 int virtio_set_features(const virtio_mmio_t *io, uint64_t features, virtio_state_t *out);
 int virtio_setup_queue(const virtio_mmio_t *io, uint16_t qidx, virtqueue_t *vq);
 int virtio_activate(const virtio_mmio_t *io, virtio_state_t *st);
+void virtio_reset_device(const virtio_mmio_t *io);
+void virtio_release_queue(virtqueue_t *vq);
 
 uint8_t  virtio_common_read8 (const virtio_mmio_t *io, uint32_t off);
 uint16_t virtio_common_read16(const virtio_mmio_t *io, uint32_t off);

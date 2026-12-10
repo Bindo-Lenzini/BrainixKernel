@@ -114,7 +114,8 @@ static const int ADAM7_DY[7] = {8, 8, 8, 4, 4, 2, 2};
 // ============================================================
 static uint32_t decode_pixel(const uint8_t *line, uint32_t idx,
                              int ch, uint8_t bit_depth, uint8_t color_type,
-                             const uint8_t *plte, const uint8_t *trns)
+                             const uint8_t *plte, int plte_len,
+                             const uint8_t *trns)
 {
     uint32_t r = 0, g = 0, b = 0, a = 255;
 
@@ -124,6 +125,7 @@ static uint32_t decode_pixel(const uint8_t *line, uint32_t idx,
         else if (color_type == 2) { r = px[0]; g = px[1]; b = px[2]; }
         else if (color_type == 3) {
             uint8_t ii = px[0];
+            if (ii >= plte_len) return 0xFF000000u;
             r = plte[ii * 3 + 0];
             g = plte[ii * 3 + 1];
             b = plte[ii * 3 + 2];
@@ -146,6 +148,7 @@ static uint32_t decode_pixel(const uint8_t *line, uint32_t idx,
             r = g = b = gv;
         } else {
             uint8_t ii = (uint8_t)val;
+            if (ii >= plte_len) return 0xFF000000u;
             r = plte[ii * 3 + 0];
             g = plte[ii * 3 + 1];
             b = plte[ii * 3 + 2];
@@ -187,8 +190,8 @@ static int unfilter_row(uint8_t *line, const uint8_t *prev,
 static int png_decode_sequential(const uint8_t *idat, uint32_t idat_len,
                                  uint32_t w, uint32_t h,
                                  int ch, uint8_t bit_depth, uint8_t color_type,
-                                 const uint8_t *plte, const uint8_t *trns,
-                                 image_t *out)
+                                 const uint8_t *plte, int plte_len,
+                                 const uint8_t *trns, image_t *out)
 {
     uint32_t bits_per_pixel = (uint32_t)ch * (uint32_t)bit_depth;
     uint32_t row_bits       = w * bits_per_pixel;
@@ -236,7 +239,7 @@ static int png_decode_sequential(const uint8_t *idat, uint32_t idat_len,
         uint8_t *line = raw + (uint64_t)y * stride + 1;
         for (uint32_t x = 0; x < w; x++) {
             pixels[(uint64_t)y * w + x] =
-                decode_pixel(line, x, ch, bit_depth, color_type, plte, trns);
+                decode_pixel(line, x, ch, bit_depth, color_type, plte, plte_len, trns);
         }
     }
 
@@ -251,8 +254,8 @@ static int png_decode_sequential(const uint8_t *idat, uint32_t idat_len,
 static int png_decode_interlaced(const uint8_t *idat, uint32_t idat_len,
                                  uint32_t w, uint32_t h,
                                  int ch, uint8_t bit_depth, uint8_t color_type,
-                                 const uint8_t *plte, const uint8_t *trns,
-                                 image_t *out)
+                                 const uint8_t *plte, int plte_len,
+                                 const uint8_t *trns, image_t *out)
 {
     uint32_t pass_w[7], pass_h[7], pass_row_bytes[7];
     uint64_t raw_size = 0;
@@ -342,7 +345,7 @@ static int png_decode_interlaced(const uint8_t *idat, uint32_t idat_len,
                 if (out_x < 0 || out_x >= (int)w) continue;
 
                 uint32_t argb = decode_pixel(line, px, ch, bit_depth,
-                                             color_type, plte, trns);
+                                             color_type, plte, plte_len, trns);
                 pixels[(uint64_t)out_y * w + out_x] = argb;
             }
         }
@@ -381,21 +384,31 @@ static int png_decode(const uint8_t *data, uint32_t len, image_t *out) {
     if (!idat) { set_err("idat buffer alloc failed"); return 0; }
     uint32_t idat_len = 0;
 
-    while (off + 12 <= len) {
+    while ((uint64_t)off + 12 <= len) {
         uint32_t clen = rd32be(data + off); off += 4;
+        if ((uint64_t)off + 4 + (uint64_t)clen + 4 > len) break;
         const uint8_t *ctype = data + off; off += 4;
 
-        if (off + clen + 4 > len) break;
         const uint8_t *cdata = data + off;
         off += clen + 4;
 
+        if (!got_ihdr && !(ctype[0] == 'I' && ctype[1] == 'H' &&
+                           ctype[2] == 'D' && ctype[3] == 'R')) {
+            set_err("first chunk is not IHDR");
+            page_free_bytes(idat, IDAT_BUF_BYTES);
+            return 0;
+        }
+
         if (ctype[0] == 'I' && ctype[1] == 'H' &&
             ctype[2] == 'D' && ctype[3] == 'R') {
+            if (got_ihdr) { set_err("duplicate IHDR"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
             if (clen < 13) { set_err("IHDR too short"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
             w = rd32be(cdata + 0);
             h = rd32be(cdata + 4);
             bit_depth  = cdata[8];
             color_type = cdata[9];
+            if (cdata[10] != 0) { set_err("bad compression method"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
+            if (cdata[11] != 0) { set_err("bad filter method"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
             interlace  = cdata[12];
             got_ihdr   = 1;
         } else if (ctype[0] == 'P' && ctype[1] == 'L' &&
@@ -460,10 +473,10 @@ static int png_decode(const uint8_t *data, uint32_t len, image_t *out) {
     int r;
     if (interlace == 0) {
         r = png_decode_sequential(idat, idat_len, w, h, ch, bit_depth, color_type,
-                                  plte, trns, out);
+                                  plte, plte_len, trns, out);
     } else if (interlace == 1) {
         r = png_decode_interlaced(idat, idat_len, w, h, ch, bit_depth, color_type,
-                                  plte, trns, out);
+                                  plte, plte_len, trns, out);
     } else {
         set_err("unsupported interlace method");
         r = 0;

@@ -122,7 +122,12 @@ int virtio_setup_queue(const virtio_mmio_t *io, uint16_t qidx, virtqueue_t *vq) 
     virtq_desc_t  *desc  = (virtq_desc_t *)phys_alloc_page();
     virtq_avail_t *avail = (virtq_avail_t *)phys_alloc_page();
     virtq_used_t  *used  = (virtq_used_t *)phys_alloc_page();
-    if (!desc || !avail || !used) return 0;
+    if (!desc || !avail || !used) {
+        if (desc)  phys_free_page(desc);
+        if (avail) phys_free_page(avail);
+        if (used)  phys_free_page(used);
+        return 0;
+    }
 
     mem_zero(desc,  sizeof(virtq_desc_t)  * VIRTQ_SIZE);
     mem_zero(avail, sizeof(virtq_avail_t));
@@ -141,7 +146,12 @@ int virtio_setup_queue(const virtio_mmio_t *io, uint16_t qidx, virtqueue_t *vq) 
     virtio_common_write16(io, VIRTIO_COMMON_Q_SELECT, qidx);
 
     uint16_t max_size = virtio_common_read16(io, VIRTIO_COMMON_Q_SIZE);
-    if (max_size == 0) return 0;
+    if (max_size == 0) {
+        phys_free_page(desc);
+        phys_free_page(avail);
+        phys_free_page(used);
+        return 0;
+    }
     if (max_size < VIRTQ_SIZE) {
         vq->queue_size = max_size;
     }
@@ -168,6 +178,20 @@ int virtio_activate(const virtio_mmio_t *io, virtio_state_t *st) {
     virtio_common_write8(io, VIRTIO_COMMON_STATUS, s);
     st->status = virtio_common_read8(io, VIRTIO_COMMON_STATUS);
     return (st->status & VIRTIO_STATUS_DRIVER_OK) ? 1 : 0;
+}
+
+void virtio_reset_device(const virtio_mmio_t *io) {
+    virtio_common_write8(io, VIRTIO_COMMON_STATUS, 0);
+    dsb_sy();
+}
+
+void virtio_release_queue(virtqueue_t *vq) {
+    if (!vq) return;
+    if (vq->desc)  phys_free_page(vq->desc);
+    if (vq->avail) phys_free_page(vq->avail);
+    if (vq->used)  phys_free_page(vq->used);
+    vq->desc = 0; vq->avail = 0; vq->used = 0;
+    vq->queue_size = 0;
 }
 
 void virtio_queue_notify(const virtio_mmio_t *io, const virtqueue_t *vq) {

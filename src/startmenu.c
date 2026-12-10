@@ -103,8 +103,8 @@ void startmenu_draw(int mx, int my) {
     if (!g_open) return;
 
     // Тень.
-    fb_fill_rect(MENU_X + 4, MENU_Y + 4, MENU_W, MENU_H, 0x40000000);
-    fb_fill_rect(MENU_X + 2, MENU_Y + 2, MENU_W, MENU_H, 0x80000000);
+    fb_blend_rect(MENU_X + 4, MENU_Y + 4, MENU_W, MENU_H, 0x000000, 64);
+    fb_blend_rect(MENU_X + 2, MENU_Y + 2, MENU_W, MENU_H, 0x000000, 128);
 
     // Тело.
     fb_fill_rect(MENU_X, MENU_Y, MENU_W, MENU_H, 0xFF142844);

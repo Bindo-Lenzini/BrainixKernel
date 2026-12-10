@@ -346,6 +346,7 @@ static void draw_content(wnd_type_t type, int cx, int cy, int cw, int ch) {
 }
 
 static void draw_desktop(void);
+static int dock_hit(int x, int y);
 static void full_redraw(void) {
     cursor_hide();
     draw_desktop();
@@ -357,8 +358,8 @@ static void full_redraw(void) {
 static void ui_handle_mouse(void) {
     int rx = mouse_x();
     int ry = mouse_y();
-    int nx = rx * 1280 / 32767;
-    int ny = ry * 800 / 32767;
+    int nx = (int)((int64_t)rx * 1280 / 32767);
+    int ny = (int)((int64_t)ry * 800 / 32767);
     if (nx < 0) nx = 0; if (nx > 1280 - MOUSE_W) nx = 1280 - MOUSE_W;
     if (ny < 0) ny = 0; if (ny > 800 - MOUSE_H) ny = 800 - MOUSE_H;
     if (nx == g_mouse_x && ny == g_mouse_y) return;
@@ -402,10 +403,12 @@ static void ui_handle_mouse(void) {
         return;
     }
 
+    int hover_now = dock_hit(nx, ny);
+    int hover_prev = dock_hit(g_mouse_x, g_mouse_y);
     cursor_hide();
     g_mouse_x = nx; g_mouse_y = ny;
     cursor_show();
-    if (startmenu_is_open()) { full_redraw(); cursor_show(); }
+    if (startmenu_is_open() || hover_now != hover_prev) { full_redraw(); cursor_show(); }
 }
 
 void kwin_cmd_help(win_t *w) {
@@ -693,14 +696,18 @@ uint64_t irq_handler(uint64_t sp) {
                             wm_raise(content_id);
 
                             if (w->type == WND_ABOUT) {
-                                int ccx = w->x + 4, ccy = w->y + 32;
-                                int ccw = w->w - 8, cch = w->h - 40;
+                                int ccx = w->x + WM_FRAME_PAD;
+                                int ccy = w->y + WM_TITLEBAR_H + WM_FRAME_PAD;
+                                int ccw = w->w - 2 * WM_FRAME_PAD;
+                                int cch = w->h - WM_TITLEBAR_H - WM_CONTENT_BOTTOM;
                                 if (about_hit_report(cx, cy, ccx, ccy, ccw, cch)) {
                                     open_ksh_with_sysinfo();
                                 }
                             } else {
-                                int ccx = w->x + 4, ccy = w->y + 32;
-                                int ccw = w->w - 8, cch = w->h - 40;
+                                int ccx = w->x + WM_FRAME_PAD;
+                                int ccy = w->y + WM_TITLEBAR_H + WM_FRAME_PAD;
+                                int ccw = w->w - 2 * WM_FRAME_PAD;
+                                int cch = w->h - WM_TITLEBAR_H - WM_CONTENT_BOTTOM;
                                 if (w->type == WND_PERSONALIZE)
                                     pers_click(&g_pers, cx, cy, ccx, ccy, ccw, cch);
                                 else if (w->type == WND_EDITOR)
@@ -734,8 +741,10 @@ uint64_t irq_handler(uint64_t sp) {
             }
 
             if (!mouse_left_down()) {
+                int was_moving = g_drag_active || g_resize_active;
                 g_drag_active = 0; g_drag_win_id = -1;
                 g_resize_active = 0; g_resize_win_id = -1;
+                if (was_moving) full_redraw();
             }
             ui_handle_mouse();
 

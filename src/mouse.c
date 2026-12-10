@@ -66,10 +66,21 @@ int mouse_init(uint64_t ecam_base) {
     virtio_transport_init(&g_io, &st);
     if (!virtio_set_features(&g_io, VIRTIO_F_VERSION_1, &st)) return 0;
     if (!virtio_setup_queue(&g_io, 0, &g_evq)) return 0;
-    if (!virtio_activate(&g_io, &st)) return 0;
+    if ((uint64_t)g_evq.queue_size * 8 > PAGE_SIZE) {
+        virtio_release_queue(&g_evq);
+        return 0;
+    }
+    if (!virtio_activate(&g_io, &st)) {
+        virtio_release_queue(&g_evq);
+        return 0;
+    }
 
     g_event_bufs = (uint8_t *)phys_alloc_page();
-    if (!g_event_bufs) return 0;
+    if (!g_event_bufs) {
+        virtio_reset_device(&g_io);
+        virtio_release_queue(&g_evq);
+        return 0;
+    }
 
     for (int i = 0; i < g_evq.queue_size; i++) {
         g_evq.desc[i].addr  = KVA_TO_PA(g_event_bufs + i * 8);
@@ -121,7 +132,9 @@ void mouse_poll(void) {
         if (id < g_evq.queue_size && len == 8) {
             uint8_t *evp = g_event_bufs + id * 8;
             uint64_t a = (uint64_t)evp & ~63ull;
+            uint64_t a2 = ((uint64_t)evp + 7) & ~63ull;
             __asm__ volatile("dc ivac, %0" :: "r"(a));
+            if (a2 != a) __asm__ volatile("dc ivac, %0" :: "r"(a2));
             dsb_sy();
 
             virtio_input_event_t *ev = (virtio_input_event_t *)evp;

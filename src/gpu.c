@@ -97,6 +97,25 @@ static uint32_t  g_fb_w         = 0;
 static uint32_t  g_fb_h         = 0;
 static uint32_t  g_fb_pages     = 0;
 static uint32_t  g_resource_id  = 1;
+static uint64_t  g_ecam         = 0;
+static uint64_t  g_entries_bytes = 0;
+static int       g_dead         = 0;
+
+static void free_pages(void *p, uint64_t pages) {
+    if (!p) return;
+    uint8_t *b = (uint8_t *)p;
+    for (uint64_t i = 0; i < pages; i++) phys_free_page(b + i * 4096);
+}
+
+static void free_buffers(void) {
+    free_pages(g_fb, g_fb_pages);
+    free_pages(g_cmd_buf, 1);
+    free_pages(g_resp_buf, 1);
+    free_pages(g_entries, (g_entries_bytes + 4095) / 4096);
+    g_fb = 0; g_cmd_buf = 0; g_resp_buf = 0; g_entries = 0;
+    g_entries_bytes = 0;
+    g_fb_pages = 0;
+}
 
 static int queue_state_valid(void) {
     cache_invalidate(g_cq.used, sizeof(virtq_used_t));
@@ -167,6 +186,7 @@ static int send3(void *cmd, uint32_t cmd_len,
                  void *resp, uint32_t resp_len) {
     if (!g_ready || !cmd || !payload || !resp || cmd_len == 0 ||
         cmd_len > PAGE_SIZE || payload_len == 0 ||
+        (uint64_t)payload_len > g_entries_bytes ||
         resp_len < VIRTIO_GPU_CTRL_HDR_SIZE || resp_len > PAGE_SIZE ||
         g_cq.queue_size < 3 ||
         !queue_state_valid()) return 0;
@@ -215,39 +235,17 @@ int gpu_init(uint64_t ecam_base) {
     virtio_transport_init(&g_io, &st);
     if (!virtio_set_features(&g_io, VIRTIO_F_VERSION_1, &st)) return 0;
     if (!virtio_setup_queue(&g_io, 0, &g_cq)) return 0;
-    if (g_cq.queue_size < 3) return 0;
+    if (g_cq.queue_size < 3) { virtio_release_queue(&g_cq); return 0; }
     cache_invalidate(g_cq.used, sizeof(virtq_used_t));
     g_last_used = g_cq.used->idx;
-    if (!virtio_activate(&g_io, &st)) return 0;
+    if (!virtio_activate(&g_io, &st)) { virtio_release_queue(&g_cq); return 0; }
 
+    g_ecam = ecam_base;
     g_ready = 1;
     return 1;
 }
 
-uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h) {
-    uint32_t fb_pages;
-    uint32_t entries_pages;
-    if (!g_ready || !gpu_framebuffer_layout(w, h, &fb_pages,
-                                             &entries_pages)) return 0;
-
-    g_fb_w = w;
-    g_fb_h = h;
-    g_fb_pages = fb_pages;
-
-    g_fb = (uint32_t *)phys_alloc_pages(g_fb_pages);
-    if (!g_fb) return 0;
-
-    g_cmd_buf  = (uint8_t *)phys_alloc_page();
-    g_resp_buf = (uint8_t *)phys_alloc_page();
-    g_entries  = (uint8_t *)phys_alloc_pages(entries_pages);
-    if (!g_cmd_buf || !g_resp_buf || !g_entries) return 0;
-
-    mem_zero(g_cmd_buf, 4096);
-    mem_zero(g_resp_buf, 4096);
-
-    uart_puts("  [gpu] fb at "); uart_puthex((uint64_t)g_fb);
-    uart_puts(" pages="); uart_putu(g_fb_pages); uart_puts("\n");
-
+static int gpu_attach_resource(uint32_t w, uint32_t h) {
     mem_zero(g_cmd_buf, 4096);
     virtio_gpu_resource_create_2d_t *rc = (virtio_gpu_resource_create_2d_t *)g_cmd_buf;
     rc->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
@@ -284,12 +282,52 @@ uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h) {
     if (!send2(ss, sizeof(*ss), g_resp_buf, 24)) return 0;
     if (!resp_ok()) return 0;
     uart_puts("  [gpu] SET_SCANOUT OK\n");
+    return 1;
+}
 
+int gpu_recover(void) {
+    if (g_dead || !g_ecam || !g_fb) return 0;
+    virtio_reset_device(&g_io);
+    virtio_release_queue(&g_cq);
+    g_ready = 0;
+    if (!gpu_init(g_ecam)) { g_dead = 1; return 0; }
+    if (!gpu_attach_resource(g_fb_w, g_fb_h)) { g_ready = 0; g_dead = 1; return 0; }
+    return 1;
+}
+
+uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h) {
+    uint32_t fb_pages;
+    uint32_t entries_pages;
+    if (!g_ready || !gpu_framebuffer_layout(w, h, &fb_pages,
+                                             &entries_pages)) return 0;
+
+    if (g_fb) free_buffers();
+
+    g_fb_w = w;
+    g_fb_h = h;
+    g_fb_pages = fb_pages;
+    g_entries_bytes = (uint64_t)entries_pages * 4096;
+
+    g_fb = (uint32_t *)phys_alloc_pages(g_fb_pages);
+    g_cmd_buf  = (uint8_t *)phys_alloc_page();
+    g_resp_buf = (uint8_t *)phys_alloc_page();
+    g_entries  = (uint8_t *)phys_alloc_pages(entries_pages);
+    if (!g_fb || !g_cmd_buf || !g_resp_buf || !g_entries) { free_buffers(); return 0; }
+
+    mem_zero(g_cmd_buf, 4096);
+    mem_zero(g_resp_buf, 4096);
+
+    uart_puts("  [gpu] fb at "); uart_puthex((uint64_t)g_fb);
+    uart_puts(" pages="); uart_putu(g_fb_pages); uart_puts("\n");
+
+    if (!gpu_attach_resource(w, h)) { free_buffers(); return 0; }
     return g_fb;
 }
 
-void gpu_flush_rect(int x, int y, int w, int h) {
-    if (!g_ready || !g_fb || w <= 0 || h <= 0) return;
+int gpu_flush_rect(int x, int y, int w, int h) {
+    if (!g_fb) return 0;
+    if (!g_ready && !gpu_recover()) return 0;
+    if (w <= 0 || h <= 0) return 1;
     int64_t left = x;
     int64_t top = y;
     int64_t width = w;
@@ -297,10 +335,10 @@ void gpu_flush_rect(int x, int y, int w, int h) {
     if (left < 0) { width += left; left = 0; }
     if (top < 0) { height += top; top = 0; }
     if (left >= g_fb_w || top >= g_fb_h ||
-        width <= 0 || height <= 0) return;
+        width <= 0 || height <= 0) return 1;
     if (left + width > g_fb_w) width = g_fb_w - left;
     if (top + height > g_fb_h) height = g_fb_h - top;
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0) return 1;
 
     uint32_t rect_x = (uint32_t)left;
     uint32_t rect_y = (uint32_t)top;
@@ -321,7 +359,8 @@ void gpu_flush_rect(int x, int y, int w, int h) {
     tr->r.width = rect_w; tr->r.height = rect_h;
     tr->offset = ((uint64_t)rect_y * g_fb_w + rect_x) * 4;
     tr->resource_id = g_resource_id;
-    if (!send2(tr, sizeof(*tr), g_resp_buf, 24)) return;
+    if (!send2(tr, sizeof(*tr), g_resp_buf, 24)) return 0;
+    if (!resp_ok()) return 0;
 
     mem_zero(g_cmd_buf, 4096);
     virtio_gpu_resource_flush_t *fl = (virtio_gpu_resource_flush_t *)g_cmd_buf;
@@ -329,11 +368,14 @@ void gpu_flush_rect(int x, int y, int w, int h) {
     fl->r.x = rect_x; fl->r.y = rect_y;
     fl->r.width = rect_w; fl->r.height = rect_h;
     fl->resource_id = g_resource_id;
-    send2(fl, sizeof(*fl), g_resp_buf, 24);
+    if (!send2(fl, sizeof(*fl), g_resp_buf, 24)) return 0;
+    if (!resp_ok()) return 0;
+    return 1;
 }
 
-void gpu_flush(void) {
-    if (!g_ready || !g_fb) return;
+int gpu_flush(void) {
+    if (!g_fb) return 0;
+    if (!g_ready && !gpu_recover()) return 0;
 
     cache_clean(g_fb, (uint64_t)g_fb_pages * 4096);
 
@@ -344,7 +386,8 @@ void gpu_flush(void) {
     tr->r.width = g_fb_w; tr->r.height = g_fb_h;
     tr->offset = 0;
     tr->resource_id = g_resource_id;
-    if (!send2(tr, sizeof(*tr), g_resp_buf, 24)) return;
+    if (!send2(tr, sizeof(*tr), g_resp_buf, 24)) return 0;
+    if (!resp_ok()) return 0;
 
     mem_zero(g_cmd_buf, 4096);
     virtio_gpu_resource_flush_t *fl = (virtio_gpu_resource_flush_t *)g_cmd_buf;
@@ -352,5 +395,7 @@ void gpu_flush(void) {
     fl->r.x = 0; fl->r.y = 0;
     fl->r.width = g_fb_w; fl->r.height = g_fb_h;
     fl->resource_id = g_resource_id;
-    send2(fl, sizeof(*fl), g_resp_buf, 24);
+    if (!send2(fl, sizeof(*fl), g_resp_buf, 24)) return 0;
+    if (!resp_ok()) return 0;
+    return 1;
 }

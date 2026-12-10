@@ -49,10 +49,17 @@ void fb_mark_dirty(int x, int y, int w, int h) {
 
 void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
              uint32_t stride_phys) {
+    if (stride_phys == 0) stride_phys = w_phys;
+    if (!base || w_phys < FB_SCALE || h_phys < FB_SCALE ||
+        stride_phys < w_phys || w_phys > 8192 || h_phys > 8192) {
+        g_base = 0;
+        g_con_ready = 0;
+        return;
+    }
     g_base        = base;
     g_w_phys      = w_phys;
     g_h_phys      = h_phys;
-    g_stride_phys = stride_phys ? stride_phys : w_phys;
+    g_stride_phys = stride_phys;
     g_w_log       = w_phys / FB_SCALE;
     g_h_log       = h_phys / FB_SCALE;
     g_con_x = 0; g_con_y = 0;
@@ -220,13 +227,15 @@ static int u8_decode(const char *s, uint32_t *out) {
     if (b0 < 0x80) { *out = b0; return 1; }
     if ((b0 & 0xE0) == 0xC0) {
         uint8_t b1 = (uint8_t)s[1];
-        if ((b1 & 0xC0) != 0x80) { *out = '?'; return 1; }
+        if ((b1 & 0xC0) != 0x80 || b0 < 0xC2) { *out = '?'; return 1; }
         *out = ((uint32_t)(b0 & 0x1F) << 6) | (b1 & 0x3F);
         return 2;
     }
     if ((b0 & 0xF0) == 0xE0) {
         uint8_t b1 = (uint8_t)s[1], b2 = (uint8_t)s[2];
         if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { *out = '?'; return 1; }
+        if (b0 == 0xE0 && b1 < 0xA0) { *out = '?'; return 1; }
+        if (b0 == 0xED && b1 >= 0xA0) { *out = '?'; return 1; }
         *out = ((uint32_t)(b0 & 0x0F) << 12) |
                ((uint32_t)(b1 & 0x3F) << 6) | (b2 & 0x3F);
         return 3;
@@ -236,6 +245,9 @@ static int u8_decode(const char *s, uint32_t *out) {
         if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
             *out = '?'; return 1;
         }
+        if (b0 > 0xF4) { *out = '?'; return 1; }
+        if (b0 == 0xF0 && b1 < 0x90) { *out = '?'; return 1; }
+        if (b0 == 0xF4 && b1 > 0x8F) { *out = '?'; return 1; }
         *out = ((uint32_t)(b0 & 0x07) << 18) |
                ((uint32_t)(b1 & 0x3F) << 12) |
                ((uint32_t)(b2 & 0x3F) << 6) | (b3 & 0x3F);
@@ -598,9 +610,9 @@ void fb_put_pixels(int x, int y, int w, int h, const uint32_t *in) {
 void fb_flush(void) {
     if (!g_con_ready) return;
     g_con_enabled = 0;
-    gpu_flush();
+    int ok = gpu_flush();
     g_con_enabled = 1;
-    g_dirty = 0;
+    if (ok) g_dirty = 0;
 }
 void fb_flush_dirty(void) {
     if (!g_con_ready || !g_dirty) return;
@@ -618,7 +630,10 @@ void fb_flush_dirty(void) {
     if (py + ph > (int)g_h_phys) ph = g_h_phys - py;
 
     if (pw > 0 && ph > 0) {
-        gpu_flush_rect(px, py, pw, ph);
+        if (!gpu_flush_rect(px, py, pw, ph)) {
+            g_con_enabled = 1;
+            return;
+        }
     }
     
     g_con_enabled = 1;

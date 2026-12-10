@@ -41,8 +41,10 @@ static inline int gpu_framebuffer_layout(uint32_t width, uint32_t height,
 int gpu_init(uint64_t ecam_base);
 uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h);
 
+int gpu_recover(void);
+
 // Полный flush. Частичный, к сожалению, QEMU обрабатывает неверно.
-void gpu_flush(void);
-void gpu_flush_rect(int x, int y, int w, int h);
+int gpu_flush(void);
+int gpu_flush_rect(int x, int y, int w, int h);
 
 #endif

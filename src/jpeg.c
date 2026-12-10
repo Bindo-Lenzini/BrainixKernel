@@ -151,6 +151,18 @@ static const uint8_t g_zigzag[64] = {
     58,59,52,45,38,31,39,46, 53,60,61,54,47,55,62,63
 };
 
+// natural index -> zigzag index (де-квантование в IDCT)
+static const uint8_t g_natzig[64] = {
+     0,  1,  5,  6, 14, 15, 27, 28,
+     2,  4,  7, 13, 16, 26, 29, 42,
+     3,  8, 12, 17, 25, 30, 41, 43,
+     9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54,
+    20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61,
+    35, 36, 48, 49, 57, 58, 62, 63
+};
+
 static const int32_t g_idct_tab[8][8] = {
     { 11585, 16069, 15137, 13623, 11585,  9102,  6270,  3196 },
     { 11585, 13623,  6270, -3196,-11585,-16069,-15137, -9102 },
@@ -193,7 +205,8 @@ typedef struct {
     int      quant_id;
     int      dc_table;
     int      ac_table;
-    int      bw, bh;
+    int      bw, bh;        // MCU-padded block grid (stride for storage)
+    int      bw_ni, bh_ni;  // real block grid for non-interleaved scans
     int16_t *coeffs;
 } jcomp_t;
 
@@ -224,15 +237,15 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
                          int mcus_x, int mcus_y, int non_interleaved,
                          int restart_interval)
 {
+    (void)qt;
     int16_t dc_pred[MAX_COMPS] = {0};
 
     if (non_interleaved) {
         jcomp_t *c = comps[0];
         const jhuff_t *hd = &hdc_tab[c->dc_table];
         const jhuff_t *ha = &hac_tab[c->ac_table];
-        int qid = c->quant_id;
         int idx = 0;
-        for (int by = 0; by < c->bh; by++) for (int bx = 0; bx < c->bw; bx++) {
+        for (int by = 0; by < c->bh_ni; by++) for (int bx = 0; bx < c->bw_ni; bx++) {
             if (restart_interval > 0 && idx > 0 && (idx % restart_interval) == 0) {
                 if (!jb_skip_restart(br)) return 0;
                 dc_pred[0] = 0;
@@ -242,7 +255,7 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
             int diff = 0;
             if (sym > 0) { int vb = jb_get_bits(br, sym); if (vb < 0) return 0; diff = jb_extend(vb, sym); }
             dc_pred[0] += diff;
-            blk[0] = (int16_t)(dc_pred[0] * qt[qid][0]);
+            blk[0] = (int16_t)dc_pred[0];
             int k = 1;
             while (k < 64) {
                 int ac_sym = jh_decode(br, ha); if (ac_sym < 0) return 0;
@@ -250,7 +263,7 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
                 if (sz == 0) { if (run == 15) { k += 16; continue; } break; }
                 k += run; if (k >= 64) return 0;
                 int vb = jb_get_bits(br, sz); if (vb < 0) return 0;
-                blk[g_zigzag[k]] = (int16_t)(jb_extend(vb, sz) * qt[qid][k]);
+                blk[g_zigzag[k]] = (int16_t)jb_extend(vb, sz);
                 k++;
             }
             idx++;
@@ -266,7 +279,6 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
                 jcomp_t *c = comps[ci];
                 const jhuff_t *hd = &hdc_tab[c->dc_table];
                 const jhuff_t *ha = &hac_tab[c->ac_table];
-                int qid = c->quant_id;
                 for (int by = 0; by < c->v; by++) for (int bx = 0; bx < c->h; bx++) {
                     int block_x = mx * c->h + bx, block_y = my * c->v + by;
                     if (block_x >= c->bw || block_y >= c->bh) continue;
@@ -275,7 +287,7 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
                     int diff = 0;
                     if (sym > 0) { int vb = jb_get_bits(br, sym); if (vb < 0) return 0; diff = jb_extend(vb, sym); }
                     dc_pred[ci] += diff;
-                    blk[0] = (int16_t)(dc_pred[ci] * qt[qid][0]);
+                    blk[0] = (int16_t)dc_pred[ci];
                     int k = 1;
                     while (k < 64) {
                         int ac_sym = jh_decode(br, ha); if (ac_sym < 0) return 0;
@@ -283,7 +295,7 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
                         if (sz == 0) { if (run == 15) { k += 16; continue; } break; }
                         k += run; if (k >= 64) return 0;
                         int vb = jb_get_bits(br, sz); if (vb < 0) return 0;
-                        blk[g_zigzag[k]] = (int16_t)(jb_extend(vb, sz) * qt[qid][k]);
+                        blk[g_zigzag[k]] = (int16_t)jb_extend(vb, sz);
                         k++;
                     }
                 }
@@ -300,11 +312,12 @@ static int scan_baseline(jb_t *br, jcomp_t **comps, int ncomp,
 static int scan_dc_first_ni(jb_t *br, jcomp_t *c, const jhuff_t *hdc_tab,
                             const uint8_t *qt, int al, int restart_interval)
 {
+    (void)qt;
     const jhuff_t *hd = &hdc_tab[c->dc_table];
     int p1 = 1 << al;
     int16_t pred = 0;
     int idx = 0;
-    for (int by = 0; by < c->bh; by++) for (int bx = 0; bx < c->bw; bx++) {
+    for (int by = 0; by < c->bh_ni; by++) for (int bx = 0; bx < c->bw_ni; bx++) {
         if (restart_interval > 0 && idx > 0 && (idx % restart_interval) == 0) {
             if (!jb_skip_restart(br)) return 0;
             pred = 0;
@@ -313,7 +326,7 @@ static int scan_dc_first_ni(jb_t *br, jcomp_t *c, const jhuff_t *hdc_tab,
         int diff = 0;
         if (sym > 0) { int vb = jb_get_bits(br, sym); if (vb < 0) return 0; diff = jb_extend(vb, sym); }
         pred += diff;
-        block_of(c, bx, by)[0] = (int16_t)(pred * p1 * qt[0]);
+        block_of(c, bx, by)[0] = (int16_t)(pred * p1);
         idx++;
     }
     return 1;
@@ -327,6 +340,7 @@ static int scan_dc_first_int(jb_t *br, jcomp_t **comps, int ncomp,
                              const uint8_t (*qt)[64],
                              int mcus_x, int mcus_y, int al, int restart_interval)
 {
+    (void)qt;
     int p1 = 1 << al;
     int mcu_idx = 0;
     for (int my = 0; my < mcus_y; my++) for (int mx = 0; mx < mcus_x; mx++) {
@@ -337,7 +351,6 @@ static int scan_dc_first_int(jb_t *br, jcomp_t **comps, int ncomp,
         for (int ci = 0; ci < ncomp; ci++) {
             jcomp_t *c = comps[ci];
             const jhuff_t *hd = &hdc_tab[c->dc_table];
-            int qid = c->quant_id;
             for (int by = 0; by < c->v; by++) for (int bx = 0; bx < c->h; bx++) {
                 int block_x = mx * c->h + bx, block_y = my * c->v + by;
                 if (block_x >= c->bw || block_y >= c->bh) continue;
@@ -345,7 +358,7 @@ static int scan_dc_first_int(jb_t *br, jcomp_t **comps, int ncomp,
                 int diff = 0;
                 if (sym > 0) { int vb = jb_get_bits(br, sym); if (vb < 0) return 0; diff = jb_extend(vb, sym); }
                 dc_pred[ci] += diff;
-                block_of(c, block_x, block_y)[0] = (int16_t)(dc_pred[ci] * p1 * qt[qid][0]);
+                block_of(c, block_x, block_y)[0] = (int16_t)(dc_pred[ci] * p1);
             }
         }
         mcu_idx++;
@@ -359,11 +372,12 @@ static int scan_dc_first_int(jb_t *br, jcomp_t **comps, int ncomp,
 static int scan_dc_refine(jb_t *br, jcomp_t **comps, int ncomp, int al,
                           int non_interleaved, int restart_interval)
 {
-    (void)non_interleaved;
     for (int ci = 0; ci < ncomp; ci++) {
         jcomp_t *c = comps[ci];
         int idx = 0;
-        for (int by = 0; by < c->bh; by++) for (int bx = 0; bx < c->bw; bx++) {
+        int nbw = non_interleaved ? c->bw_ni : c->bw;
+        int nbh = non_interleaved ? c->bh_ni : c->bh;
+        for (int by = 0; by < nbh; by++) for (int bx = 0; bx < nbw; bx++) {
             if (restart_interval > 0 && idx > 0 && (idx % restart_interval) == 0) {
                 if (!jb_skip_restart(br)) return 0;
             }
@@ -418,14 +432,18 @@ static int scan_ac_first(jb_t *br, jcomp_t *c, const jhuff_t *hac_tab,
                          const uint8_t *qt, int ss, int se, int al,
                          int restart_interval)
 {
+    (void)qt;
     const jhuff_t *ha = &hac_tab[c->ac_table];
     int p1 = 1 << al;
     int idx = 0;
-    for (int by = 0; by < c->bh; by++) for (int bx = 0; bx < c->bw; bx++) {
+    int eobrun = 0;
+    for (int by = 0; by < c->bh_ni; by++) for (int bx = 0; bx < c->bw_ni; bx++) {
         if (restart_interval > 0 && idx > 0 && (idx % restart_interval) == 0) {
             if (!jb_skip_restart(br)) return 0;
+            eobrun = 0;
         }
         int16_t *blk = block_of(c, bx, by);
+        if (eobrun > 0) { eobrun--; idx++; continue; }
         int k = ss;
         while (k <= se) {
             int sym = jh_decode(br, ha);
@@ -437,11 +455,21 @@ static int scan_ac_first(jb_t *br, jcomp_t *c, const jhuff_t *hac_tab,
                 return 0;
             }
             int run = sym >> 4, size = sym & 0x0F;
-            if (size == 0) { if (run == 15) { k += 16; continue; } break; }
+            if (size == 0) {
+                if (run == 15) { k += 16; continue; }
+                eobrun = 1 << run;
+                if (run > 0) {
+                    int extra = jb_get_bits(br, run);
+                    if (extra < 0) return 0;
+                    eobrun += extra;
+                }
+                eobrun--;
+                break;
+            }
             k += run;
             if (k > 63) return 0;
             int vb = jb_get_bits(br, size); if (vb < 0) return 0;
-            blk[g_zigzag[k]] = (int16_t)(jb_extend(vb, size) * p1 * qt[k]);
+            blk[g_zigzag[k]] = (int16_t)(jb_extend(vb, size) * p1);
             k++;
         }
         idx++;
@@ -460,7 +488,7 @@ static int scan_ac_refine(jb_t *br, jcomp_t *c, const jhuff_t *hac_tab,
     int eobrun = 0;
     int idx = 0;
 
-    for (int by = 0; by < c->bh; by++) for (int bx = 0; bx < c->bw; bx++) {
+    for (int by = 0; by < c->bh_ni; by++) for (int bx = 0; bx < c->bw_ni; bx++) {
         if (restart_interval > 0 && idx > 0 && (idx % restart_interval) == 0) {
             if (!jb_skip_restart(br)) return 0;
             eobrun = 0;
@@ -581,9 +609,14 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
         comps[i].coeffs = 0;
     }
     uint64_t coeffs_bytes[MAX_COMPS] = {0};
+    uint8_t *comp8[MAX_COMPS] = {0};
+    uint64_t comp8_bytes[MAX_COMPS] = {0};
+    uint32_t *out_pix = 0;
     int coeffs_allocated = 0;
     int got_sof = 0;
+    int got_eoi = 0;
     int scan_count = 0;
+    int scans_ok = 0;
 
     while (pos + 1 < len) {
         if (data[pos] != 0xFF) { jerr("expected marker"); goto fail; }
@@ -592,7 +625,7 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
         uint8_t marker = data[pos++];
 
         if (marker == 0xD8) continue;
-        if (marker == 0xD9) break;
+        if (marker == 0xD9) { got_eoi = 1; break; }
 
         if (pos + 2 > len) { jerr("truncated segment"); goto fail; }
         uint16_t seglen = ((uint16_t)data[pos] << 8) | data[pos + 1];
@@ -604,6 +637,7 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             while (pos < seg_end) {
                 int pq_tq = data[pos++]; int pq = pq_tq >> 4; int tq = pq_tq & 0x0F;
                 if (tq > 3) { jerr("DQT id>3"); goto fail; }
+                if (pos + (pq ? 128 : 64) > seg_end) { jerr("DQT short"); goto fail; }
                 for (int i = 0; i < 64; i++) {
                     if (pq == 0) qt[tq][i] = data[pos++];
                     else { qt[tq][i] = data[pos]; pos += 2; }
@@ -635,10 +669,12 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
 
             int prec = data[pos++];
             if (prec != 8) { jerr("only 8-bit"); goto fail; }
+            if (pos + 4 > seg_end) { jerr("SOF short"); goto fail; }
             height = ((int)data[pos] << 8) | data[pos + 1]; pos += 2;
             width  = ((int)data[pos] << 8) | data[pos + 1]; pos += 2;
             num_comp = data[pos++];
             if (num_comp != 1 && num_comp != 3) { jerr("only 1 or 3 comps"); goto fail; }
+            if (pos + 3 * num_comp > seg_end) { jerr("SOF short comps"); goto fail; }
             for (int i = 0; i < num_comp; i++) {
                 comps[i].id = data[pos++];
                 int hv = data[pos++];
@@ -681,6 +717,14 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             for (int i = 0; i < num_comp; i++) {
                 comps[i].bw = mcus_x * comps[i].h;
                 comps[i].bh = mcus_y * comps[i].v;
+                int64_t cw = ((int64_t)width * comps[i].h + hmax - 1) / hmax;
+                int64_t ch = ((int64_t)height * comps[i].v + vmax - 1) / vmax;
+                comps[i].bw_ni = (int)((cw + 7) / 8);
+                comps[i].bh_ni = (int)((ch + 7) / 8);
+                if (comps[i].bw_ni < 1) comps[i].bw_ni = 1;
+                if (comps[i].bh_ni < 1) comps[i].bh_ni = 1;
+                if (comps[i].bw_ni > comps[i].bw) comps[i].bw_ni = comps[i].bw;
+                if (comps[i].bh_ni > comps[i].bh) comps[i].bh_ni = comps[i].bh;
                 coeffs_bytes[i] = (uint64_t)comps[i].bw * comps[i].bh * 64 * sizeof(int16_t);
                 comps[i].coeffs = (int16_t *)page_alloc_bytes(coeffs_bytes[i]);
                 if (!comps[i].coeffs) { jerr("coeffs alloc"); goto fail; }
@@ -694,6 +738,7 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
         } else if (marker == 0xDA) {
             if (!got_sof) { jerr("SOS before SOF"); goto fail; }
             if (!coeffs_allocated) { jerr("coeffs not allocated"); goto fail; }
+            if (pos >= seg_end) { jerr("SOS short"); goto fail; }
 
             int ns = data[pos++];
             if (ns < 1 || ns > num_comp) { jerr("bad NS"); goto fail; }
@@ -713,6 +758,13 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             int ss = data[pos++], se = data[pos++], ahal = data[pos++];
             int ah = ahal >> 4, al = ahal & 0x0F;
             if (ss > 63 || se < ss || se > 63 || ah > 3 || al > 3) { jerr("bad SOS range"); goto fail; }
+            for (int i = 0; i < ns_valid; i++) {
+                jcomp_t *sc = scan_comps[i];
+                if (!hdc_valid[sc->dc_table]) { jerr("no DC huffman table"); goto fail; }
+                if ((!is_progressive || ss > 0) && !hac_valid[sc->ac_table]) {
+                    jerr("no AC huffman table"); goto fail;
+                }
+            }
             scan_count++;
 
             uart_puts("[jpeg] scan #"); uart_putu((uint64_t)scan_count);
@@ -730,7 +782,8 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
                 uart_puts(" ac="); uart_putu((uint64_t)scan_comps[i]->ac_table);
                 uart_puts("\n");
             }
-            dump_bytes("first 16 bytes", data + pos, 16);
+            dump_bytes("first 16 bytes", data + pos,
+                       (int)((len - pos) < 16 ? (len - pos) : 16));
 
             jb_t br;
             br.data = data; br.size = len; br.pos = pos;
@@ -788,7 +841,7 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
                     }
                 }
             }
-            (void)ok;
+            if (ok) scans_ok++;
 
             // После скана — ищем следующий маркер
             pos = br.pos;
@@ -816,13 +869,12 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
 
     if (!got_sof) { jerr("no SOF"); goto fail; }
     if (!coeffs_allocated) { jerr("no SOS"); goto fail; }
+    if (!got_eoi) { jerr("truncated (no EOI)"); goto fail; }
+    if (scans_ok != scan_count) { jerr("corrupt scan data"); goto fail; }
 
     // ============================================================
     // IDCT + YCbCr (всегда, даже если часть сканов упала)
     // ============================================================
-    uint8_t *comp8[MAX_COMPS] = {0};
-    uint64_t comp8_bytes[MAX_COMPS] = {0};
-
     for (int i = 0; i < num_comp; i++) {
         jcomp_t *c = &comps[i];
         int full_w = c->bw * 8, full_h = c->bh * 8;
@@ -832,14 +884,15 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
         for (int by = 0; by < c->bh; by++) for (int bx = 0; bx < c->bw; bx++) {
             int16_t *coef = block_of(c, bx, by);
             int32_t blk[64];
-            for (int k = 0; k < 64; k++) blk[k] = coef[k];
+            for (int k = 0; k < 64; k++)
+                blk[k] = (int32_t)coef[k] * (int32_t)qt[c->quant_id][g_natzig[k]];
             idct_block(blk);
             for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
                 comp8[i][(uint64_t)(by*8+y) * full_w + (bx*8+x)] = (uint8_t)blk[y*8+x];
         }
     }
 
-    uint32_t *out_pix = (uint32_t *)page_alloc_bytes((uint64_t)width * height * 4);
+    out_pix = (uint32_t *)page_alloc_bytes((uint64_t)width * height * 4);
     if (!out_pix) { jerr("output alloc"); goto fail; }
 
     if (num_comp == 1) {
@@ -865,9 +918,12 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
                 int r = Yv + (359*Crv)/256;
                 int g = Yv - (88*Cbv)/256 - (183*Crv)/256;
                 int b = Yv + (454*Cbv)/256;
-                if (r < 0) r = 0; if (r > 255) r = 255;
-                if (g < 0) g = 0; if (g > 255) g = 255;
-                if (b < 0) b = 0; if (b > 255) b = 255;
+                if (r < 0) r = 0;
+                else if (r > 255) r = 255;
+                if (g < 0) g = 0;
+                else if (g > 255) g = 255;
+                if (b < 0) b = 0;
+                else if (b > 255) b = 255;
                 out_pix[(uint64_t)y * width + x] =
                     0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
             }
@@ -885,7 +941,10 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
     return 1;
 
 fail:
-    for (int i = 0; i < num_comp; i++)
+    for (int i = 0; i < num_comp; i++) {
         if (comps[i].coeffs) page_free_bytes(comps[i].coeffs, coeffs_bytes[i]);
+        if (comp8[i]) page_free_bytes(comp8[i], comp8_bytes[i]);
+    }
+    if (out_pix) page_free_bytes(out_pix, (uint64_t)width * height * 4);
     return 0;
 }

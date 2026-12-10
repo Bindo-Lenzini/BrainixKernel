@@ -4,6 +4,10 @@
 
 #include <stdint.h>
 
+#define WM_TITLEBAR_H      28
+#define WM_FRAME_PAD       4
+#define WM_CONTENT_BOTTOM  8
+
 #define WM_MAX 8
 
 typedef enum {
