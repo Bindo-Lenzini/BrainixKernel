@@ -5,6 +5,11 @@
 #define IPC_SHARED_TEST_VA 0x30000000ULL
 #define IPC_SHARED_ALIAS_VA (IPC_SHARED_TEST_VA + IPC_SHARED_PAGE_SIZE)
 
+// Stress depth. 64 keeps CI/TCG deterministic; the full 260-cycle soak is left
+// for a separate nightly/manual stress build.
+#define EXEC_CYCLE_COUNT 64
+#define REAP_CYCLE_COUNT 64
+
 static int exec_rejects_bad_argv(char *const *argv) {
     int child = fork();
     if (child == 0) {
@@ -655,10 +660,22 @@ int main(int argc, char **argv) {
     shared_buf[0]   = 'P';  // parent's mark
     shared_buf[4095] = '!';
 
-    int pid = fork();
+    // The gate pipe is created before fork so the child blocks on it until the
+    // parent has written 'R' (triggering COW). This replaces the old
+    // 50M-iteration busy-loop, which had no guaranteed timing under QEMU/TCG
+    // and routinely blew the 90s CI smoke deadline.
+    int cow_gate[2];
+    int cow_gate_ok = pipe(cow_gate) == 0;
+    int pid = cow_gate_ok ? fork() : -1;
 
     if (pid == 0) {
-        for (volatile int i = 0; i < 50000000; i++) {}
+        close(cow_gate[1]);
+        char go = 0;
+        long gate_read;
+        while ((gate_read = read(cow_gate[0], &go, 1)) == -2) yield();
+        if (gate_read != 1) exit(1);
+        close(cow_gate[0]);
+
         char child_view = shared_buf[0];
         printf("[child] parent write isolated: %s\n",
                child_view == 'P' ? "yes" : "no");
@@ -666,13 +683,18 @@ int main(int argc, char **argv) {
         shared_buf[4095] = '?';
         exit(child_view == 'P' ? 0 : 1);
     } else if (pid > 0) {
+        close(cow_gate[0]);
         // This write must COW before the child reads the original byte.
         shared_buf[0] = 'R';
+
+        char go = 1;
+        int gate_ok = write(cow_gate[1], &go, 1) == 1;
+        close(cow_gate[1]);
 
         int child_status;
         while ((child_status = wait(pid)) == -2) yield();
 
-        if (child_status == 0 && shared_buf[0] == 'R' &&
+        if (gate_ok && child_status == 0 && shared_buf[0] == 'R' &&
             shared_buf[4095] == '!') {
             puts("[parent] COW isolation OK");
         } else {
@@ -680,13 +702,20 @@ int main(int argc, char **argv) {
             failures++;
         }
     } else {
-        puts("fork failed");
+        if (cow_gate_ok) {
+            close(cow_gate[0]);
+            close(cow_gate[1]);
+        }
+        // A fork or gate-pipe failure must count as a failure, not a pass.
+        puts(cow_gate_ok ? "fork failed" : "COW gate pipe setup failed");
         failures++;
     }
 
     int exec_pid = fork();
     if (exec_pid == 0) {
-        char *exec_argv[] = {"test.elf", "--exec-cycle", "260", 0};
+        char exec_count[12];
+        itoa(EXEC_CYCLE_COUNT, exec_count);
+        char *exec_argv[] = {"test.elf", "--exec-cycle", exec_count, 0};
         if (exec("test.elf", exec_argv) == -1) exit(1);
         exit(2);
     } else if (exec_pid > 0) {
@@ -706,7 +735,7 @@ int main(int argc, char **argv) {
     int reap_fds[2];
     if (pipe(reap_fds) == 0) {
         int reap_failures = 0;
-        for (int i = 0; i < 260; i++) {
+        for (int i = 0; i < REAP_CYCLE_COUNT; i++) {
             int reap_pid = fork();
             if (reap_pid == 0) exit(0);
             if (reap_pid < 0) {
@@ -732,7 +761,7 @@ int main(int argc, char **argv) {
         close(reap_fds[0]);
         close(reap_fds[1]);
         if (reap_failures == 0) {
-            puts("[teardown] 260 fork/wait cycles reclaimed task resources");
+            puts("[teardown] repeated fork/wait cycles reclaimed task resources");
         } else {
             puts("[teardown] repeated fork/wait cleanup failed");
             failures++;

@@ -22,44 +22,44 @@ GUEST_SECURITY_OK = b"BRAINIX_GUEST_SECURITY_OK"
 GUEST_SECURITY_FAIL = b"BRAINIX_GUEST_SECURITY_FAIL"
 SMP_BOOT_OK = b"BRAINIX_SMP_BOOT_OK: online=4 parked=3"
 
+# Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
+# "guest_fail" / "selftest_start" entries are only reported as *missing* when
+# they genuinely never appeared; they are never expected to co-occur.
+MARKERS = [
+    ("boot", BOOT_MARKER),
+    ("selftest_start", SELFTEST_START),
+    ("selftest_ok", SELFTEST_OK),
+    ("uaccess", UACCESS_OK),
+    ("credentials", CREDENTIALS_OK),
+    ("smp", SMP_BOOT_OK),
+    ("console", CONSOLE_SERVER_READY),
+    ("shell", USER_SHELL_READY),
+    ("guest_ok", GUEST_SECURITY_OK),
+]
 
-def main():
-    parser = argparse.ArgumentParser(description="Boot BrainixKernel under headless QEMU.")
-    parser.add_argument("--qemu", default="qemu-system-aarch64")
-    parser.add_argument("--kernel", required=True, type=Path)
-    parser.add_argument("--disk", required=True, type=Path)
-    parser.add_argument("--serial-log", required=True, type=Path)
-    parser.add_argument("--timeout", type=float, default=90.0)
-    args = parser.parse_args()
 
-    if not args.kernel.is_file():
-        print("SMOKE_FAIL: KERNEL_IMAGE_MISSING: {}".format(args.kernel), file=sys.stderr)
-        return 2
-    if not args.disk.is_file():
-        print("SMOKE_FAIL: DISK_IMAGE_MISSING: {}".format(args.disk), file=sys.stderr)
-        return 2
+def print_diagnostic(log_data):
+    """Print which expected markers never arrived plus the serial tail.
 
-    socket_dir = None
-    try:
-        args.serial_log.parent.mkdir(parents=True, exist_ok=True)
-        log_fd, log_name = tempfile.mkstemp(
-            prefix="." + args.serial_log.name + ".",
-            suffix=".tmp",
-            dir=str(args.serial_log.parent),
-        )
-        os.close(log_fd)
-    except OSError as error:
-        print("SMOKE_FAIL: SERIAL_LOG_CREATE_FAILED: {}".format(error), file=sys.stderr)
-        return 8
-    log_path = Path(log_name)
-    try:
-        socket_dir = Path(tempfile.mkdtemp(prefix="brainix-smoke-"))
-    except OSError as error:
-        log_path.unlink(missing_ok=True)
-        print("SMOKE_FAIL: SERIAL_SOCKET_CREATE_FAILED: {}".format(error), file=sys.stderr)
-        return 8
-    serial_socket_path = socket_dir / "serial.sock"
+    Written with sys.stderr.write so a large serial log is not materialised as
+    one giant formatted line.
+    """
+    missing = [name for name, marker in MARKERS if marker not in log_data]
+    print("SMOKE_DIAGNOSTIC: missing=" + ",".join(missing), file=sys.stderr)
+    sys.stderr.write("SMOKE_DIAGNOSTIC: serial_tail (last 4096 bytes):\n")
+    sys.stderr.write(bytes(log_data[-4096:]).decode("utf-8", errors="replace"))
+    if not log_data:
+        sys.stderr.write("\n")
 
+
+def run_smoke(args, log_path, serial_socket_path):
+    """Run the headless QEMU boot test and return the smoke exit code.
+
+    All of the read/verify logic lives here so it can `return` its result
+    code directly. QEMU/serial teardown happens in this function's `finally`
+    without a `return`, so cleanup can no longer mask an earlier result.
+    Publishing the log and removing the socket dir are owned by the caller.
+    """
     command = [
         args.qemu,
         "-M", "virt,gic-version=2",
@@ -193,6 +193,9 @@ def main():
 
             time.sleep(0.1)
 
+        # Timeout: report which markers never showed up and the serial tail so a
+        # boot stall, a stalled shell/VFS and a slow guest security test can be
+        # told apart without re-running.
         if BOOT_MARKER not in log_data:
             result = "KERNEL_BOOT_MARKER_MISSING"
         elif SELFTEST_START not in log_data:
@@ -215,6 +218,7 @@ def main():
             result = "GUEST_SECURITY_TEST_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
+        print_diagnostic(log_data)
         print("SMOKE_FAIL: {} (timeout={}s)".format(result, args.timeout), file=sys.stderr)
         return 5
     finally:
@@ -227,15 +231,62 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if process is not None and process.stderr:
+            process.stderr.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Boot BrainixKernel under headless QEMU.")
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--kernel", required=True, type=Path)
+    parser.add_argument("--disk", required=True, type=Path)
+    parser.add_argument("--serial-log", required=True, type=Path)
+    parser.add_argument("--timeout", type=float, default=90.0)
+    args = parser.parse_args()
+
+    if not args.kernel.is_file():
+        print("SMOKE_FAIL: KERNEL_IMAGE_MISSING: {}".format(args.kernel), file=sys.stderr)
+        return 2
+    if not args.disk.is_file():
+        print("SMOKE_FAIL: DISK_IMAGE_MISSING: {}".format(args.disk), file=sys.stderr)
+        return 2
+
+    socket_dir = None
+    try:
+        args.serial_log.parent.mkdir(parents=True, exist_ok=True)
+        log_fd, log_name = tempfile.mkstemp(
+            prefix="." + args.serial_log.name + ".",
+            suffix=".tmp",
+            dir=str(args.serial_log.parent),
+        )
+        os.close(log_fd)
+    except OSError as error:
+        print("SMOKE_FAIL: SERIAL_LOG_CREATE_FAILED: {}".format(error), file=sys.stderr)
+        return 8
+    log_path = Path(log_name)
+    try:
+        socket_dir = Path(tempfile.mkdtemp(prefix="brainix-smoke-"))
+    except OSError as error:
+        log_path.unlink(missing_ok=True)
+        print("SMOKE_FAIL: SERIAL_SOCKET_CREATE_FAILED: {}".format(error), file=sys.stderr)
+        return 8
+    serial_socket_path = socket_dir / "serial.sock"
+
+    result_code = run_smoke(args, log_path, serial_socket_path)
+    try:
+        # Publish the serial log and clear up the socket dir. A publish failure
+        # is recorded in result_code instead of a `return` inside `finally`, so
+        # it can no longer silently override the real test result.
         try:
             os.replace(log_path, args.serial_log)
         except OSError as error:
             print("SMOKE_FAIL: SERIAL_LOG_PUBLISH_FAILED: {}".format(error), file=sys.stderr)
-            return 8
+            result_code = 8
+    finally:
         if socket_dir is not None:
             shutil.rmtree(socket_dir)
-        if process is not None and process.stderr:
-            process.stderr.close()
+
+    return result_code
 
 
 if __name__ == "__main__":
