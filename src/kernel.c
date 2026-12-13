@@ -346,17 +346,45 @@ static void draw_content(wnd_type_t type, int cx, int cy, int cw, int ch) {
 }
 
 static void draw_desktop(void);
+static int dock_hit(int x, int y);
 static void full_redraw(void) {
+    fb_reset_clip();
+    cursor_hide();
     draw_desktop();
     wm_draw_all(draw_content);
     startmenu_draw(g_mouse_x, g_mouse_y);
+    cursor_show();
+}
+
+static void redraw_damage(int x0, int y0, int x1, int y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    cursor_hide();
+    fb_set_clip(x0, y0, x1 - x0, y1 - y0);
+    draw_desktop();
+    wm_draw_all(draw_content);
+    startmenu_draw(g_mouse_x, g_mouse_y);
+    fb_reset_clip();
+    cursor_show();
+}
+
+static void redraw_focused_content(void) {
+    wnd_t *w = wm_focused();
+    if (!w || !w->visible) return;
+    int cx = w->x + WM_FRAME_PAD;
+    int cy = w->y + WM_TITLEBAR_H + WM_FRAME_PAD;
+    int cw = w->w - 2 * WM_FRAME_PAD;
+    int ch = w->h - WM_TITLEBAR_H - WM_CONTENT_BOTTOM;
+    if (cw <= 0 || ch <= 0) return;
+    cursor_hide();
+    draw_content(w->type, cx, cy, cw, ch);
+    cursor_show();
 }
 
 static void ui_handle_mouse(void) {
     int rx = mouse_x();
     int ry = mouse_y();
-    int nx = rx * 1280 / 32767;
-    int ny = ry * 800 / 32767;
+    int nx = (int)((int64_t)rx * 1280 / 32767);
+    int ny = (int)((int64_t)ry * 800 / 32767);
     if (nx < 0) nx = 0; if (nx > 1280 - MOUSE_W) nx = 1280 - MOUSE_W;
     if (ny < 0) ny = 0; if (ny > 800 - MOUSE_H) ny = 800 - MOUSE_H;
     if (nx == g_mouse_x && ny == g_mouse_y) return;
@@ -366,22 +394,33 @@ static void ui_handle_mouse(void) {
         int dy = ny - g_resize_start_my;
         wnd_t *w = wm_get(g_resize_win_id);
         if (w) {
+            int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
             int new_w = g_resize_start_w + dx;
             int new_h = g_resize_start_h + dy;
             if (new_w != w->w || new_h != w->h) {
-                cursor_hide();
                 wm_set_size(g_resize_win_id, new_w, new_h);
-                static int resize_cnt = 0;
-                if (++resize_cnt % 3 == 0) full_redraw();
+                int x0 = ox < w->x ? ox : w->x;
+                int y0 = oy < w->y ? oy : w->y;
+                int x1 = (ox + ow) > (w->x + w->w) ? (ox + ow) : (w->x + w->w);
+                int y1 = (oy + oh) > (w->y + w->h) ? (oy + oh) : (w->y + w->h);
+                cursor_hide();
+                g_mouse_x = nx; g_mouse_y = ny;
+                redraw_damage(x0 - 16, y0 - 16, x1 + 16, y1 + 16);
+                fb_flush_dirty();
+                return;
             }
         }
+        cursor_hide();
         g_mouse_x = nx; g_mouse_y = ny;
-        cursor_show(); fb_flush_dirty();
+        cursor_show();
+        fb_flush_dirty();
         return;
     }
+
     if (g_drag_active && g_drag_win_id >= 0) {
         wnd_t *w = wm_get(g_drag_win_id);
         if (w) {
+            int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
             int new_x = nx - g_drag_off_x;
             int new_y = ny - g_drag_off_y;
             if (new_x < 0) new_x = 0;
@@ -390,20 +429,38 @@ static void ui_handle_mouse(void) {
             if (new_y > 800  - w->h) new_y = 800  - w->h;
             if (new_x != w->x || new_y != w->y) {
                 w->x = new_x; w->y = new_y;
+                int x0 = ox < new_x ? ox : new_x;
+                int y0 = oy < new_y ? oy : new_y;
+                int x1 = (ox + ow) > (new_x + w->w) ? (ox + ow) : (new_x + w->w);
+                int y1 = (oy + oh) > (new_y + w->h) ? (oy + oh) : (new_y + w->h);
                 cursor_hide();
-                static int drag_cnt = 0;
-                if (++drag_cnt % 3 == 0) full_redraw();
+                g_mouse_x = nx; g_mouse_y = ny;
+                redraw_damage(x0 - 16, y0 - 16, x1 + 16, y1 + 16);
+                fb_flush_dirty();
+                return;
             }
         }
+        cursor_hide();
         g_mouse_x = nx; g_mouse_y = ny;
-        cursor_show(); fb_flush_dirty();
+        cursor_show();
+        fb_flush_dirty();
         return;
     }
 
+    int hover_now = dock_hit(nx, ny);
+    int hover_prev = dock_hit(g_mouse_x, g_mouse_y);
     cursor_hide();
     g_mouse_x = nx; g_mouse_y = ny;
-    cursor_show();
-    if (startmenu_is_open()) { full_redraw(); cursor_show(); }
+    if (startmenu_is_open()) {
+        int mx, my, mw, mh;
+        startmenu_bounds(&mx, &my, &mw, &mh);
+        redraw_damage(mx - 4, my - 4, mx + mw + 4, my + mh + 4);
+    } else if (hover_now != hover_prev) {
+        redraw_damage(DOCK_X - 10, DOCK_Y - 10,
+                      DOCK_X + DOCK_W + 10, DOCK_Y + DOCK_H + 12);
+    } else {
+        cursor_show();
+    }
 }
 
 void kwin_cmd_help(win_t *w) {
@@ -588,11 +645,166 @@ static void desktop_double_click(int idx) {
 }
 
 static uint32_t tick_count = 0;
+static volatile int g_ui_pending = 0;
 
 static inline uint32_t current_cpu_index(void) {
     uint64_t mpidr;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     return (uint32_t)(mpidr & 0xFFu);
+}
+
+static void gui_frame(void) {
+    kbd_poll();
+    mouse_poll();
+    vnc_poll();
+
+    if (mouse_left_pressed()) {
+        int cx = g_mouse_x, cy = g_mouse_y;
+        int sm_item = startmenu_hit(cx, cy);
+        if (sm_item >= 0) {
+            handle_startmenu_click(sm_item);
+            full_redraw(); cursor_show();
+        } else {
+            if (startmenu_is_open()) startmenu_close();
+            int close_id  = wm_hit_close(cx, cy);
+            int max_id    = wm_hit_maximize(cx, cy);
+            int min_id    = wm_hit_minimize(cx, cy);
+            int resize_id = wm_hit_resize(cx, cy);
+            int dock_cell = dock_hit(cx, cy);
+
+            if (close_id >= 0) {
+                wnd_t *w = wm_get(close_id);
+                if (w) {
+                    if (w->type == WND_EDITOR) { editor_close(&g_edit); wm_show(close_id, 0); }
+                    else if (w->type == WND_FILES) wm_show(close_id, 0);
+                    else if (w->type == WND_PERSONALIZE) { pers_close(&g_pers); wm_show(close_id, 0); }
+                    else wm_show(close_id, 0);
+                }
+                full_redraw(); cursor_show();
+            } else if (max_id >= 0) {
+                wm_raise(max_id); wm_maximize_toggle(max_id);
+                full_redraw(); cursor_show();
+            } else if (min_id >= 0) {
+                wm_minimize(min_id);
+                if (g_win_ksh_id >= 0 && g_win_ksh_id != min_id)
+                    wm_raise(g_win_ksh_id);
+                full_redraw(); cursor_show();
+            } else if (resize_id >= 0) {
+                wm_raise(resize_id);
+                wnd_t *w = wm_get(resize_id);
+                if (w) {
+                    g_resize_active = 1;
+                    g_resize_win_id = resize_id;
+                    g_resize_start_mx = cx; g_resize_start_my = cy;
+                    g_resize_start_w  = w->w; g_resize_start_h = w->h;
+                }
+                full_redraw(); cursor_show();
+            } else if (dock_cell >= 0) {
+                handle_dock_click(dock_cell);
+                full_redraw(); cursor_show();
+            } else {
+                int title_id   = wm_hit_title(cx, cy);
+                int content_id = wm_hit_content(cx, cy);
+                int body_id    = wm_hit_test(cx, cy);
+                int di         = desktop_hit(cx, cy);
+
+                if (title_id >= 0) {
+                    wm_raise(title_id);
+                    wnd_t *w = wm_get(title_id);
+                    if (w) {
+                        g_drag_active = 1;
+                        g_drag_win_id = title_id;
+                        g_drag_off_x = cx - w->x;
+                        g_drag_off_y = cy - w->y;
+                    }
+                    full_redraw(); cursor_show();
+                } else if (content_id >= 0) {
+                    wnd_t *w = wm_get(content_id);
+                    wm_raise(content_id);
+
+                    if (w->type == WND_ABOUT) {
+                        int ccx = w->x + WM_FRAME_PAD;
+                        int ccy = w->y + WM_TITLEBAR_H + WM_FRAME_PAD;
+                        int ccw = w->w - 2 * WM_FRAME_PAD;
+                        int cch = w->h - WM_TITLEBAR_H - WM_CONTENT_BOTTOM;
+                        if (about_hit_report(cx, cy, ccx, ccy, ccw, cch)) {
+                            open_ksh_with_sysinfo();
+                        }
+                    } else {
+                        int ccx = w->x + WM_FRAME_PAD;
+                        int ccy = w->y + WM_TITLEBAR_H + WM_FRAME_PAD;
+                        int ccw = w->w - 2 * WM_FRAME_PAD;
+                        int cch = w->h - WM_TITLEBAR_H - WM_CONTENT_BOTTOM;
+                        if (w->type == WND_PERSONALIZE)
+                            pers_click(&g_pers, cx, cy, ccx, ccy, ccw, cch);
+                        else if (w->type == WND_EDITOR)
+                            editor_click(&g_edit, cx, cy, ccx, ccy, ccw, cch);
+                        else if (w->type == WND_FILES)
+                            files_click(&g_files, cx, cy, ccx, ccy, ccw, cch);
+                    }
+                    full_redraw(); cursor_show();
+                } else if (body_id >= 0) {
+                    wm_raise(body_id); full_redraw(); cursor_show();
+                } else if (di >= 0) {
+                    int prev_icon = g_last_click_icon;
+                    uint32_t prev_tick = g_last_click_tick;
+                    desktop_select(di);
+                    if (prev_icon == di && (tick_count - prev_tick) < 25) {
+                        desktop_double_click(di);
+                        g_last_click_icon = -1;
+                    } else {
+                        g_last_click_icon = di;
+                        g_last_click_tick = tick_count;
+                    }
+                    full_redraw(); cursor_show();
+                } else {
+                    if (desktop_selected() >= 0) {
+                        desktop_clear_selection();
+                        full_redraw(); cursor_show();
+                    }
+                }
+            }
+        }
+    }
+
+    if (!mouse_left_down()) {
+        int was_moving = g_drag_active || g_resize_active;
+        g_drag_active = 0; g_drag_win_id = -1;
+        g_resize_active = 0; g_resize_win_id = -1;
+        if (was_moving) full_redraw();
+    }
+    ui_handle_mouse();
+
+    if (g_edit_request) {
+        g_edit_request = 0;
+        open_editor(g_edit_request_name);
+        full_redraw(); cursor_show();
+    }
+    if (g_pers_request) {
+        g_pers_request = 0;
+        open_personalize_window();
+        full_redraw(); cursor_show();
+    }
+    win_ksh_pump(&g_term);
+    if (g_full_redraw_request) {
+        g_full_redraw_request = 0;
+        full_redraw(); cursor_show();
+    }
+    if ((tick_count % 30) == 0) {
+        wnd_t *f = wm_focused();
+        int blink = 0;
+        if (f && f->visible) {
+            if (f->type == WND_KSH) {
+                g_term.cursor_visible = !g_term.cursor_visible; blink = 1;
+            } else if (f->type == WND_EDITOR) {
+                g_edit.cursor_visible = !g_edit.cursor_visible; blink = 1;
+            } else if (f->type == WND_PERSONALIZE) {
+                g_pers.cursor_visible = !g_pers.cursor_visible; blink = 1;
+            }
+        }
+        if (blink) redraw_focused_content();
+    }
+    fb_flush_dirty();
 }
 
 uint64_t irq_handler(uint64_t sp) {
@@ -616,150 +828,10 @@ uint64_t irq_handler(uint64_t sp) {
             uart_drain_rx();
             tick_count++;
         }
-        // UI callbacks can perform disk I/O, so defer them during syscalls.
-        if (cpu_id == 0 && !in_syscall) {
-            kbd_poll();
-            mouse_poll();
-        }
         if (cpu_id == 0) net_poll();
         // vnc_poll();
 
-
-        if (cpu_id == 0 && g_ui_ready && !in_syscall) {
-            if (mouse_left_pressed()) {
-                int cx = g_mouse_x, cy = g_mouse_y;
-                int sm_item = startmenu_hit(cx, cy);
-                if (sm_item >= 0) {
-                    handle_startmenu_click(sm_item);
-                    full_redraw(); cursor_show();
-                } else {
-                    if (startmenu_is_open()) startmenu_close();
-                    int close_id  = wm_hit_close(cx, cy);
-                    int max_id    = wm_hit_maximize(cx, cy);
-                    int min_id    = wm_hit_minimize(cx, cy);
-                    int resize_id = wm_hit_resize(cx, cy);
-                    int dock_cell = dock_hit(cx, cy);
-
-                    if (close_id >= 0) {
-                        wnd_t *w = wm_get(close_id);
-                        if (w) {
-                            if (w->type == WND_EDITOR) { editor_close(&g_edit); wm_show(close_id, 0); }
-                            else if (w->type == WND_FILES) wm_show(close_id, 0);
-                            else if (w->type == WND_PERSONALIZE) { pers_close(&g_pers); wm_show(close_id, 0); }
-                            else wm_show(close_id, 0);
-                        }
-                        full_redraw(); cursor_show();
-                    } else if (max_id >= 0) {
-                        wm_raise(max_id); wm_maximize_toggle(max_id);
-                        full_redraw(); cursor_show();
-                    } else if (min_id >= 0) {
-                        wm_minimize(min_id);
-                        if (g_win_ksh_id >= 0 && g_win_ksh_id != min_id)
-                            wm_raise(g_win_ksh_id);
-                        full_redraw(); cursor_show();
-                    } else if (resize_id >= 0) {
-                        wm_raise(resize_id);
-                        wnd_t *w = wm_get(resize_id);
-                        if (w) {
-                            g_resize_active = 1;
-                            g_resize_win_id = resize_id;
-                            g_resize_start_mx = cx; g_resize_start_my = cy;
-                            g_resize_start_w  = w->w; g_resize_start_h = w->h;
-                        }
-                        full_redraw(); cursor_show();
-                    } else if (dock_cell >= 0) {
-                        handle_dock_click(dock_cell);
-                        full_redraw(); cursor_show();
-                    } else {
-                        int title_id   = wm_hit_title(cx, cy);
-                        int content_id = wm_hit_content(cx, cy);
-                        int body_id    = wm_hit_test(cx, cy);
-                        int di         = desktop_hit(cx, cy);
-
-                        if (title_id >= 0) {
-                            wm_raise(title_id);
-                            wnd_t *w = wm_get(title_id);
-                            if (w) {
-                                g_drag_active = 1;
-                                g_drag_win_id = title_id;
-                                g_drag_off_x = cx - w->x;
-                                g_drag_off_y = cy - w->y;
-                            }
-                            full_redraw(); cursor_show();
-                        } else if (content_id >= 0) {
-                            wnd_t *w = wm_get(content_id);
-                            wm_raise(content_id);
-
-                            if (w->type == WND_ABOUT) {
-                                int ccx = w->x + 4, ccy = w->y + 32;
-                                int ccw = w->w - 8, cch = w->h - 40;
-                                if (about_hit_report(cx, cy, ccx, ccy, ccw, cch)) {
-                                    open_ksh_with_sysinfo();
-                                }
-                            } else {
-                                int ccx = w->x + 4, ccy = w->y + 32;
-                                int ccw = w->w - 8, cch = w->h - 40;
-                                if (w->type == WND_PERSONALIZE)
-                                    pers_click(&g_pers, cx, cy, ccx, ccy, ccw, cch);
-                                else if (w->type == WND_EDITOR)
-                                    editor_click(&g_edit, cx, cy, ccx, ccy, ccw, cch);
-                                else if (w->type == WND_FILES)
-                                    files_click(&g_files, cx, cy, ccx, ccy, ccw, cch);
-                            }
-                            full_redraw(); cursor_show();
-                        } else if (body_id >= 0) {
-                            wm_raise(body_id); full_redraw(); cursor_show();
-                        } else if (di >= 0) {
-                            int prev_icon = g_last_click_icon;
-                            uint32_t prev_tick = g_last_click_tick;
-                            desktop_select(di);
-                            if (prev_icon == di && (tick_count - prev_tick) < 25) {
-                                desktop_double_click(di);
-                                g_last_click_icon = -1;
-                            } else {
-                                g_last_click_icon = di;
-                                g_last_click_tick = tick_count;
-                            }
-                            full_redraw(); cursor_show();
-                        } else {
-                            if (desktop_selected() >= 0) {
-                                desktop_clear_selection();
-                                full_redraw(); cursor_show();
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!mouse_left_down()) {
-                g_drag_active = 0; g_drag_win_id = -1;
-                g_resize_active = 0; g_resize_win_id = -1;
-            }
-            ui_handle_mouse();
-
-            if (g_edit_request) {
-                g_edit_request = 0;
-                open_editor(g_edit_request_name);
-                full_redraw(); cursor_show();
-            }
-            if (g_pers_request) {
-                g_pers_request = 0;
-                open_personalize_window();
-                full_redraw(); cursor_show();
-            }
-            win_ksh_pump(&g_term);
-            if (g_full_redraw_request) {
-                g_full_redraw_request = 0;
-                full_redraw(); cursor_show();
-            }
-            if ((tick_count % 30) == 0) {
-                g_term.cursor_visible = !g_term.cursor_visible;
-                g_edit.cursor_visible = !g_edit.cursor_visible;
-                g_pers.cursor_visible = !g_pers.cursor_visible;
-                full_redraw(); cursor_show();
-            }
-            fb_flush_dirty();
-        }
+        if (cpu_id == 0 && g_ui_ready) g_ui_pending = 1;
         // Переключаем задачу только если мы НЕ в syscall.
         // Иначе frame-вложенность сломается (см. exception.c).
         if (cpu_id < SMP_MAX_CPUS && !in_syscall) {
@@ -775,6 +847,15 @@ uint64_t irq_handler(uint64_t sp) {
 
 static void yield_kernel(void) {
     __asm__ volatile("svc #0");
+}
+
+static void gui_task(void) {
+    for (;;) {
+        if (!g_ui_pending) { yield_kernel(); continue; }
+        g_ui_pending = 0;
+        gui_frame();
+        yield_kernel();
+    }
 }
 
 static void task_printer_a(void) {
@@ -1041,11 +1122,12 @@ void kernel_main(uint64_t dtb) {
     uart_puts("[step 25] create tasks\n");
     task_t *a = task_create("A", task_printer_a);
     task_t *b = task_create("B", task_printer_b);
+    task_t *ui = task_create("gui", gui_task);
     uint64_t echo_size = (uint64_t)(user_echo_end - user_echo_start);
     uint64_t u_size    = (uint64_t)(user_print_u_end - user_print_u_start);
     task_t *u1 = task_create_user("U1", user_echo_start, echo_size);
     task_t *u2 = task_create_user("U2", user_print_u_start, u_size);
-    if (!a || !b || !u1 || !u2 ) panic("task_create failed");
+    if (!a || !b || !ui || !u1 || !u2 ) panic("task_create failed");
 
     // User-space shell: sh.elf. Запускаем как U-shell (stdin/stdout через UART).
     const initrd_file_t *elf_file = initrd_find("sh.elf");
@@ -1118,6 +1200,7 @@ void kernel_main(uint64_t dtb) {
     }
 
     sched_add(a);
+    sched_add(ui);
     sched_add(vfs_service_task);
     sched_add(console_input_task);
     sched_add(console_output_task);

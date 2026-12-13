@@ -150,6 +150,8 @@ void backdrop_capture(void) {
 // ----------------------------------------------------------------------------
 // Рисуем матовую панель
 // ----------------------------------------------------------------------------
+static uint32_t g_row[SCR_W];
+
 static void draw_frosted_row(int x, int y, int w,
                              uint32_t tint, uint32_t alpha)
 {
@@ -163,9 +165,9 @@ static void draw_frosted_row(int x, int y, int w,
     const uint32_t *src_row = g_blur + (uint64_t)y * SCR_W;
     for (int xx = x0; xx < x1; xx++) {
         uint32_t bg = src_row[xx];
-        uint32_t c  = mix_u32(tint, bg, alpha);
-        fb_putpixel(xx, y, c);
+        g_row[xx - x0] = mix_u32(tint, bg, alpha);
     }
+    fb_blit_rgb(x0, y, x1 - x0, 1, g_row);
 }
 
 void backdrop_draw_frosted_rect(int x, int y, int w, int h,

@@ -34,6 +34,12 @@ static image_t  g_image           = {0};
 static char     g_custom_name[64] = {0};
 static char     g_last_reason[100] = {0};
 
+static uint32_t *g_cache       = 0;
+static uint64_t  g_cache_bytes = 0;
+static int       g_cache_w     = 0;
+static int       g_cache_h     = 0;
+static int       g_cache_valid = 0;
+
 static int str_eq(const char *a, const char *b) {
     while (*a && *b) { if (*a++ != *b++) return 0; }
     return *a == 0 && *b == 0;
@@ -92,6 +98,7 @@ static void adopt_image(image_t *img, const char *name) {
     g_custom = 1;
     str_copy_n(g_custom_name, name, sizeof(g_custom_name));
     g_last_reason[0] = 0;
+    g_cache_valid = 0;
     backdrop_invalidate();
 }
 
@@ -124,6 +131,7 @@ int wallpaper_set_by_name(const char *name) {
             g_custom_name[0] = 0;
             g_current = i;
             g_last_reason[0] = 0;
+            g_cache_valid = 0;
             backdrop_invalidate();
             return 1;
         }
@@ -153,14 +161,30 @@ void wallpaper_set_by_index(int idx) {
     g_custom_name[0] = 0;
     g_current = idx;
     g_last_reason[0] = 0;
+    g_cache_valid = 0;
     backdrop_invalidate();
 }
 
-static void draw_image_cover(const image_t *img) {
+static void fill_gradient_v_buf(uint32_t *buf, int w, int h,
+                                uint32_t top, uint32_t bot) {
+    if (!buf || w <= 0 || h <= 0) return;
+    int denom = (h > 1) ? (h - 1) : 1;
+    for (int j = 0; j < h; j++) {
+        uint32_t t   = (uint32_t)j * 255 / (uint32_t)denom;
+        uint32_t inv = 255 - t;
+        uint32_t r = (((top >> 16) & 0xFF) * inv + ((bot >> 16) & 0xFF) * t) / 255;
+        uint32_t g = (((top >> 8)  & 0xFF) * inv + ((bot >> 8)  & 0xFF) * t) / 255;
+        uint32_t b = (( top        & 0xFF) * inv + ( bot        & 0xFF) * t) / 255;
+        uint32_t c = 0xFF000000u | (r << 16) | (g << 8) | b;
+        uint32_t *row = buf + (uint64_t)j * w;
+        for (int i = 0; i < w; i++) row[i] = c;
+    }
+}
+
+static void draw_image_cover_buf(const image_t *img, uint32_t *buf,
+                                 uint32_t dw, uint32_t dh) {
     uint32_t sw = img->width, sh = img->height;
-    if (sw == 0 || sh == 0 || !img->pixels) return;
-    uint32_t dw = fb_width(), dh = fb_height();
-    if (dw == 0 || dh == 0) return;
+    if (sw == 0 || sh == 0 || !img->pixels || dw == 0 || dh == 0) return;
     uint64_t lhs = (uint64_t)dw * sh, rhs = (uint64_t)dh * sw;
     uint32_t scaled_w, scaled_h;
     if (lhs >= rhs) {
@@ -187,16 +211,56 @@ static void draw_image_cover(const image_t *img) {
             if ((uint32_t)sx >= scaled_w) sx = (int32_t)scaled_w - 1;
             uint32_t src_x = (uint32_t)sx * sw / scaled_w;
             if (src_x >= sw) src_x = sw - 1;
-            fb_putpixel((int)x, (int)y, src_row[src_x] | 0xFF000000u);
+            uint32_t c = src_row[src_x] | 0xFF000000u;
+            if (buf) buf[(uint64_t)y * dw + x] = c;
+            else     fb_putpixel((int)x, (int)y, c);
         }
     }
 }
 
-void wallpaper_draw(void) {
+static int cache_ensure(int w, int h) {
+    if (g_cache && g_cache_w == w && g_cache_h == h) return 1;
+    if (g_cache && g_cache_bytes) {
+        uint64_t pages = (g_cache_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+        uint8_t *b = (uint8_t *)g_cache;
+        for (uint64_t i = 0; i < pages; i++) phys_free_page(b + i * PAGE_SIZE);
+    }
+    g_cache = 0; g_cache_bytes = 0; g_cache_w = 0; g_cache_h = 0;
+    uint64_t bytes = (uint64_t)w * h * 4;
+    uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint32_t *p = (uint32_t *)phys_alloc_pages(pages);
+    if (!p) return 0;
+    g_cache = p; g_cache_bytes = bytes;
+    g_cache_w = w; g_cache_h = h;
+    g_cache_valid = 0;
+    return 1;
+}
+
+static void cache_render(void) {
     if (g_custom && g_image.ok) {
-        draw_image_cover(&g_image);
+        draw_image_cover_buf(&g_image, g_cache,
+                             (uint32_t)g_cache_w, (uint32_t)g_cache_h);
+    } else {
+        const wp_preset_t *p = &g_presets[g_current];
+        fill_gradient_v_buf(g_cache, g_cache_w, g_cache_h, p->top, p->bot);
+    }
+    g_cache_valid = 1;
+}
+
+void wallpaper_draw(void) {
+    int w = (int)fb_width(), h = (int)fb_height();
+    if (w <= 0 || h <= 0) return;
+
+    if (cache_ensure(w, h)) {
+        if (!g_cache_valid) cache_render();
+        fb_blit_rgb(0, 0, w, h, g_cache);
+        return;
+    }
+
+    if (g_custom && g_image.ok) {
+        draw_image_cover_buf(&g_image, 0, (uint32_t)w, (uint32_t)h);
         return;
     }
     const wp_preset_t *p = &g_presets[g_current];
-    fb_fill_gradient_v(0, 0, (int)fb_width(), (int)fb_height(), p->top, p->bot);
+    fb_fill_gradient_v(0, 0, w, h, p->top, p->bot);
 }

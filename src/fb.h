@@ -42,6 +42,7 @@ void fb_fill_round_rect_top_v_grad_aa(int x, int y, int w, int h, int r,
 void fb_blit_argb(int x, int y, int w, int h, const uint32_t *pixels);
 void fb_blit_argb_scaled(int x, int y, int dw, int dh,
                          int sw, int sh, const uint32_t *pixels);
+void fb_blit_rgb(int x, int y, int w, int h, const uint32_t *pixels);
 
 void fb_fill_circle_aa(int cx, int cy, int r, uint32_t color);
 void fb_fill_round_rect_aa(int x, int y, int w, int h, int r, uint32_t color);
@@ -53,6 +54,8 @@ void fb_console_clear(void);
 int  fb_console_is_ready(void);
 
 void fb_mark_dirty(int x, int y, int w, int h);
+void fb_set_clip(int x, int y, int w, int h);
+void fb_reset_clip(void);
 void fb_flush(void);
 void fb_flush_dirty(void);
 void fb_get_pixels(int x, int y, int w, int h, uint32_t *out);

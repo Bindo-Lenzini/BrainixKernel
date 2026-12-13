@@ -24,9 +24,48 @@ static uint32_t  g_con_fg = 0xFFE0E0E0;
 static uint32_t  g_con_bg = 0xFF101828;
 
 #define LINE_H 10
-static int g_dirty = 0;
-static int g_dirty_x0 = 9999, g_dirty_y0 = 9999;
-static int g_dirty_x1 = -1, g_dirty_y1 = -1;
+
+#define FB_MAX_DIRTY_RECTS 32
+typedef struct { int x0, y0, x1, y1; } fb_rect_t;
+
+static fb_rect_t g_rects[FB_MAX_DIRTY_RECTS];
+static int       g_nrects = 0;
+static int       g_dirty  = 0;
+
+static int g_clip_on = 0;
+static int g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
+
+static inline int imin_i(int a, int b) { return a < b ? a : b; }
+static inline int imax_i(int a, int b) { return a > b ? a : b; }
+
+void fb_set_clip(int x, int y, int w, int h) {
+    int x1 = x + w, y1 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
+    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
+    g_clip_on = 1;
+    g_clip_x0 = x; g_clip_y0 = y;
+    g_clip_x1 = (x1 < x) ? x : x1;
+    g_clip_y1 = (y1 < y) ? y : y1;
+}
+void fb_reset_clip(void) { g_clip_on = 0; }
+
+static int clip_phys(int *x0, int *y0, int *x1, int *y1) {
+    if (*x0 < 0) *x0 = 0;
+    if (*y0 < 0) *y0 = 0;
+    if (*x1 > (int)g_w_phys) *x1 = (int)g_w_phys;
+    if (*y1 > (int)g_h_phys) *y1 = (int)g_h_phys;
+    if (g_clip_on) {
+        int cx0 = g_clip_x0 * FB_SCALE, cy0 = g_clip_y0 * FB_SCALE;
+        int cx1 = g_clip_x1 * FB_SCALE, cy1 = g_clip_y1 * FB_SCALE;
+        if (*x0 < cx0) *x0 = cx0;
+        if (*y0 < cy0) *y0 = cy0;
+        if (*x1 > cx1) *x1 = cx1;
+        if (*y1 > cy1) *y1 = cy1;
+    }
+    return *x0 < *x1 && *y0 < *y1;
+}
 
 static inline uint32_t mix_u32(uint32_t fg, uint32_t bg, uint32_t a) {
     uint32_t inv = 255 - a;
@@ -39,12 +78,57 @@ static inline uint32_t mix_u32(uint32_t fg, uint32_t bg, uint32_t a) {
 }
 
 void fb_mark_dirty(int x, int y, int w, int h) {
-    if (w <= 0 || h <= 0) return;
+    if (!g_base || w <= 0 || h <= 0) return;
+
+    int x1 = x + w, y1 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
+    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
+    if (g_clip_on) {
+        if (x < g_clip_x0) x = g_clip_x0;
+        if (y < g_clip_y0) y = g_clip_y0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+    }
+    if (x >= x1 || y >= y1) return;
+
     g_dirty = 1;
-    if (x < g_dirty_x0) g_dirty_x0 = x;
-    if (y < g_dirty_y0) g_dirty_y0 = y;
-    if (x + w > g_dirty_x1) g_dirty_x1 = x + w;
-    if (y + h > g_dirty_y1) g_dirty_y1 = y + h;
+
+    for (int i = 0; i < g_nrects; i++) {
+        fb_rect_t *r = &g_rects[i];
+        if (x >= r->x0 && y >= r->y0 && x1 <= r->x1 && y1 <= r->y1) return;
+        if (x <= r->x1 + 1 && x1 + 1 >= r->x0 &&
+            y <= r->y1 + 1 && y1 + 1 >= r->y0) {
+            if (x  < r->x0) r->x0 = x;
+            if (y  < r->y0) r->y0 = y;
+            if (x1 > r->x1) r->x1 = x1;
+            if (y1 > r->y1) r->y1 = y1;
+            return;
+        }
+    }
+
+    if (g_nrects < FB_MAX_DIRTY_RECTS) {
+        g_rects[g_nrects].x0 = x; g_rects[g_nrects].y0 = y;
+        g_rects[g_nrects].x1 = x1; g_rects[g_nrects].y1 = y1;
+        g_nrects++;
+        return;
+    }
+
+    int best = 0;
+    int64_t best_cost = -1;
+    for (int i = 0; i < g_nrects; i++) {
+        fb_rect_t *r = &g_rects[i];
+        int nx0 = imin_i(r->x0, x), ny0 = imin_i(r->y0, y);
+        int nx1 = imax_i(r->x1, x1), ny1 = imax_i(r->y1, y1);
+        int64_t cost = (int64_t)(nx1 - nx0) * (ny1 - ny0);
+        if (best_cost < 0 || cost < best_cost) { best_cost = cost; best = i; }
+    }
+    fb_rect_t *r = &g_rects[best];
+    if (x  < r->x0) r->x0 = x;
+    if (y  < r->y0) r->y0 = y;
+    if (x1 > r->x1) r->x1 = x1;
+    if (y1 > r->y1) r->y1 = y1;
 }
 
 void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
@@ -65,16 +149,21 @@ void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
     g_con_x = 0; g_con_y = 0;
     g_con_ready = 1; g_con_enabled = 1;
     g_dirty = 0;
+    g_nrects = 0;
+    g_clip_on = 0;
 }
 
 uint32_t fb_width(void)  { return g_w_log; }
 uint32_t fb_height(void) { return g_h_log; }
 
 void fb_putpixel(int x, int y, uint32_t color) {
-    fb_mark_dirty(x, y, 1, 1);
     if (!g_base) return;
     if (x < 0 || y < 0) return;
     if ((uint32_t)x >= g_w_log || (uint32_t)y >= g_h_log) return;
+    if (g_clip_on &&
+        (x < g_clip_x0 || x >= g_clip_x1 ||
+         y < g_clip_y0 || y >= g_clip_y1)) return;
+    fb_mark_dirty(x, y, 1, 1);
     int px = x * FB_SCALE;
     int py = y * FB_SCALE;
     for (int j = 0; j < FB_SCALE; j++) {
@@ -93,18 +182,13 @@ uint32_t fb_getpixel(int x, int y) {
 }
 
 void fb_fill_rect(int x, int y, int w, int h, uint32_t color) {
-    fb_mark_dirty(x, y, w, h);
     if (!g_base || w <= 0 || h <= 0) return;
-    int px = x * FB_SCALE;
-    int py = y * FB_SCALE;
-    int pw = w * FB_SCALE;
-    int ph = h * FB_SCALE;
-    int x0 = px, y0 = py, x1 = px + pw, y1 = py + ph;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_w_phys) x1 = (int)g_w_phys;
-    if (y1 > (int)g_h_phys) y1 = (int)g_h_phys;
-    if (x0 >= x1 || y0 >= y1) return;
+    fb_mark_dirty(x, y, w, h);
+    int x0 = x * FB_SCALE;
+    int y0 = y * FB_SCALE;
+    int x1 = x0 + w * FB_SCALE;
+    int y1 = y0 + h * FB_SCALE;
+    if (!clip_phys(&x0, &y0, &x1, &y1)) return;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = g_base + (uint32_t)yy * g_stride_phys;
         for (int xx = x0; xx < x1; xx++) row[xx] = color;
@@ -126,18 +210,13 @@ void fb_fill_gradient_v(int x, int y, int w, int h, uint32_t top, uint32_t bot) 
 }
 
 void fb_darken_rect(int x, int y, int w, int h, uint32_t factor) {
-    fb_mark_dirty(x, y, w, h);
     if (!g_base) return;
-    int px = x * FB_SCALE;
-    int py = y * FB_SCALE;
-    int pw = w * FB_SCALE;
-    int ph = h * FB_SCALE;
-    int x0 = px, y0 = py, x1 = px + pw, y1 = py + ph;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_w_phys) x1 = (int)g_w_phys;
-    if (y1 > (int)g_h_phys) y1 = (int)g_h_phys;
-    if (x0 >= x1 || y0 >= y1) return;
+    fb_mark_dirty(x, y, w, h);
+    int x0 = x * FB_SCALE;
+    int y0 = y * FB_SCALE;
+    int x1 = x0 + w * FB_SCALE;
+    int y1 = y0 + h * FB_SCALE;
+    if (!clip_phys(&x0, &y0, &x1, &y1)) return;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = g_base + (uint32_t)yy * g_stride_phys;
         for (int xx = x0; xx < x1; xx++) {
@@ -201,6 +280,9 @@ void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
             int py = py0 + row;
             if (px < 0 || py < 0) continue;
             if ((uint32_t)px >= g_w_phys || (uint32_t)py >= g_h_phys) continue;
+            if (g_clip_on &&
+                (px < g_clip_x0 * FB_SCALE || px >= g_clip_x1 * FB_SCALE ||
+                 py < g_clip_y0 * FB_SCALE || py >= g_clip_y1 * FB_SCALE)) continue;
 
             uint32_t color;
             if (a == 0) {
@@ -322,6 +404,10 @@ static void ssaa_rrect(int X, int Y, int W, int H, int R,
     if (R > W/2) R = W/2;
     if (R > H/2) R = H/2;
 
+    fb_mark_dirty(X / FB_SCALE, Y / FB_SCALE,
+                  (W + FB_SCALE - 1) / FB_SCALE,
+                  (H + FB_SCALE - 1) / FB_SCALE);
+
     int W4 = W * 4;
     int H4 = H * 4;
     int R4 = R * 4;
@@ -331,7 +417,14 @@ static void ssaa_rrect(int X, int Y, int W, int H, int R,
     int top_corner_zone = R;
     int bot_corner_zone = H - R;
 
-    for (int py = 0; py < H; py++) {
+    int cx0 = X, cy0 = Y, cx1 = X + W, cy1 = Y + H;
+    if (!clip_phys(&cx0, &cy0, &cx1, &cy1)) return;
+    int py_start = cy0 - Y; if (py_start < 0) py_start = 0;
+    int py_end   = cy1 - Y; if (py_end > H) py_end = H;
+    int px_start = cx0 - X; if (px_start < 0) px_start = 0;
+    int px_end   = cx1 - X; if (px_end > W) px_end = W;
+
+    for (int py = py_start; py < py_end; py++) {
         int phys_y = Y + py;
         if (phys_y < 0 || (uint32_t)phys_y >= g_h_phys) continue;
         uint32_t *row = g_base + (uint32_t)phys_y * g_stride_phys;
@@ -352,7 +445,7 @@ static void ssaa_rrect(int X, int Y, int W, int H, int R,
         int py4_top = py * 4 + 1;
         int py4_bot = py * 4 + 3;
 
-        for (int px = 0; px < W; px++) {
+        for (int px = px_start; px < px_end; px++) {
             int phys_x = X + px;
             if (phys_x < 0 || (uint32_t)phys_x >= g_w_phys) continue;
 
@@ -448,16 +541,12 @@ void fb_fill_circle_aa(int cx, int cy, int r, uint32_t color) {
 // ============================================================
 void fb_blend_rect(int x, int y, int w, int h, uint32_t color, uint32_t alpha) {
     if (!g_base || alpha == 0 || w <= 0 || h <= 0) return;
-    int px = x * FB_SCALE;
-    int py = y * FB_SCALE;
-    int pw = w * FB_SCALE;
-    int ph = h * FB_SCALE;
-    int x0 = px, y0 = py, x1 = px + pw, y1 = py + ph;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g_w_phys) x1 = (int)g_w_phys;
-    if (y1 > (int)g_h_phys) y1 = (int)g_h_phys;
-    if (x0 >= x1 || y0 >= y1) return;
+    fb_mark_dirty(x, y, w, h);
+    int x0 = x * FB_SCALE;
+    int y0 = y * FB_SCALE;
+    int x1 = x0 + w * FB_SCALE;
+    int y1 = y0 + h * FB_SCALE;
+    if (!clip_phys(&x0, &y0, &x1, &y1)) return;
 
     if (alpha >= 255) {
         for (int yy = y0; yy < y1; yy++) {
@@ -484,6 +573,9 @@ static void plot_blend(int x, int y, uint32_t color, uint32_t alpha) {
 
 void fb_draw_line_aa(int x0, int y0, int x1, int y1,
                      uint32_t color, uint32_t alpha) {
+    int lx0 = imin_i(x0, x1), ly0 = imin_i(y0, y1);
+    int lx1 = imax_i(x0, x1), ly1 = imax_i(y0, y1);
+    fb_mark_dirty(lx0, ly0, lx1 - lx0 + 1, ly1 - ly0 + 1);
     // Рисуем линию в физических координатах с AA.
     int X0 = x0 * FB_SCALE;
     int Y0 = y0 * FB_SCALE;
@@ -502,6 +594,9 @@ void fb_draw_line_aa(int x0, int y0, int x1, int y1,
                 int px = X0 + i, py = Y0 + j;
                 if (px < 0 || py < 0) continue;
                 if ((uint32_t)px >= g_w_phys || (uint32_t)py >= g_h_phys) continue;
+                if (g_clip_on &&
+                    (px < g_clip_x0 * FB_SCALE || px >= g_clip_x1 * FB_SCALE ||
+                     py < g_clip_y0 * FB_SCALE || py >= g_clip_y1 * FB_SCALE)) continue;
                 uint32_t *r = g_base + (uint32_t)py * g_stride_phys;
                 r[px] = (alpha >= 255) ? color : mix_u32(color, r[px], alpha);
             }
@@ -516,6 +611,9 @@ void fb_draw_line_aa(int x0, int y0, int x1, int y1,
                 int fx = px + i, fy = py + j;
                 if (fx < 0 || fy < 0) continue;
                 if ((uint32_t)fx >= g_w_phys || (uint32_t)fy >= g_h_phys) continue;
+                if (g_clip_on &&
+                    (fx < g_clip_x0 * FB_SCALE || fx >= g_clip_x1 * FB_SCALE ||
+                     fy < g_clip_y0 * FB_SCALE || fy >= g_clip_y1 * FB_SCALE)) continue;
                 uint32_t *r = g_base + (uint32_t)fy * g_stride_phys;
                 r[fx] = (alpha >= 255) ? color : mix_u32(color, r[fx], alpha);
             }
@@ -532,14 +630,23 @@ static inline uint32_t blend_argb(uint32_t src, uint32_t dst) {
 }
 
 void fb_blit_argb(int x, int y, int w, int h, const uint32_t *pixels) {
-    if (!g_base) return;
-    for (int j = 0; j < h; j++) {
-        int py = y + j;
-        if (py < 0 || py >= (int)g_h_log) continue;
-        for (int i = 0; i < w; i++) {
-            int px = x + i;
-            if (px < 0 || px >= (int)g_w_log) continue;
-            uint32_t src = pixels[j * w + i];
+    if (!g_base || !pixels || w <= 0 || h <= 0) return;
+    fb_mark_dirty(x, y, w, h);
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
+    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
+    if (g_clip_on) {
+        if (x0 < g_clip_x0) x0 = g_clip_x0;
+        if (y0 < g_clip_y0) y0 = g_clip_y0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            uint32_t src = pixels[(uint64_t)(py - y) * w + (px - x)];
             if (((src >> 24) & 0xFF) == 0) continue;
             uint32_t dst = fb_getpixel(px, py);
             fb_putpixel(px, py, blend_argb(src, dst));
@@ -550,19 +657,61 @@ void fb_blit_argb(int x, int y, int w, int h, const uint32_t *pixels) {
 
 void fb_blit_argb_scaled(int x, int y, int dw, int dh,
                          int sw, int sh, const uint32_t *pixels) {
-    if (!g_base || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
-    for (int j = 0; j < dh; j++) {
-        int py = y + j;
-        if (py < 0 || py >= (int)g_h_log) continue;
-        int sy = j * sh / dh;
-        for (int i = 0; i < dw; i++) {
-            int px = x + i;
-            if (px < 0 || px >= (int)g_w_log) continue;
-            int sx = i * sw / dw;
-            uint32_t src = pixels[sy * sw + sx];
+    if (!g_base || !pixels || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    fb_mark_dirty(x, y, dw, dh);
+    int x0 = x, y0 = y, x1 = x + dw, y1 = y + dh;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
+    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
+    if (g_clip_on) {
+        if (x0 < g_clip_x0) x0 = g_clip_x0;
+        if (y0 < g_clip_y0) y0 = g_clip_y0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int py = y0; py < y1; py++) {
+        int sy = (py - y) * sh / dh;
+        for (int px = x0; px < x1; px++) {
+            int sx = (px - x) * sw / dw;
+            uint32_t src = pixels[(uint64_t)sy * sw + sx];
             if (((src >> 24) & 0xFF) == 0) continue;
             uint32_t dst = fb_getpixel(px, py);
             fb_putpixel(px, py, blend_argb(src, dst));
+        }
+    }
+    g_dirty = 1;
+}
+
+void fb_blit_rgb(int x, int y, int w, int h, const uint32_t *pixels) {
+    if (!g_base || !pixels || w <= 0 || h <= 0) return;
+    fb_mark_dirty(x, y, w, h);
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
+    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
+    if (g_clip_on) {
+        if (x0 < g_clip_x0) x0 = g_clip_x0;
+        if (y0 < g_clip_y0) y0 = g_clip_y0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+    int cols = x1 - x0;
+    for (int yy = y0; yy < y1; yy++) {
+        const uint32_t *src_row = pixels + (uint64_t)(yy - y) * w + (x0 - x);
+        int py = yy * FB_SCALE;
+        for (int j = 0; j < FB_SCALE; j++) {
+            uint32_t *dst_row = g_base + (uint32_t)(py + j) * g_stride_phys;
+            uint32_t *dst = dst_row + (x0 * FB_SCALE);
+            for (int i = 0; i < cols; i++) {
+                uint32_t c = src_row[i];
+                dst[0] = c;
+                dst[1] = c;
+                dst += FB_SCALE;
+            }
         }
     }
     g_dirty = 1;
@@ -596,6 +745,7 @@ void fb_console_putc(char c) {
 
 
 void fb_get_pixels(int x, int y, int w, int h, uint32_t *out) {
+    if (!g_base || !out || w <= 0 || h <= 0) return;
     int px = x * FB_SCALE;
     int py = y * FB_SCALE;
     int pw = w * FB_SCALE;
@@ -608,6 +758,7 @@ void fb_get_pixels(int x, int y, int w, int h, uint32_t *out) {
     }
 }
 void fb_put_pixels(int x, int y, int w, int h, const uint32_t *in) {
+    if (!g_base || !in || w <= 0 || h <= 0) return;
     int px = x * FB_SCALE;
     int py = y * FB_SCALE;
     int pw = w * FB_SCALE;
@@ -626,33 +777,28 @@ void fb_flush(void) {
     g_con_enabled = 0;
     int ok = gpu_flush();
     g_con_enabled = 1;
-    if (ok) g_dirty = 0;
+    if (ok) { g_dirty = 0; g_nrects = 0; }
 }
 void fb_flush_dirty(void) {
-    if (!g_con_ready || !g_dirty) return;
+    if (!g_con_ready || !g_dirty || g_nrects == 0) return;
 
     g_con_enabled = 0;
-    
-    int px = g_dirty_x0 * FB_SCALE;
-    int py = g_dirty_y0 * FB_SCALE;
-    int pw = (g_dirty_x1 - g_dirty_x0) * FB_SCALE;
-    int ph = (g_dirty_y1 - g_dirty_y0) * FB_SCALE;
-    
-    if (px < 0) { pw += px; px = 0; }
-    if (py < 0) { ph += py; py = 0; }
-    if (px + pw > (int)g_w_phys) pw = g_w_phys - px;
-    if (py + ph > (int)g_h_phys) ph = g_h_phys - py;
-
-    if (pw > 0 && ph > 0) {
-        if (!gpu_flush_rect(px, py, pw, ph)) {
-            g_con_enabled = 1;
-            return;
+    int ok = 1;
+    for (int i = 0; i < g_nrects; i++) {
+        fb_rect_t *r = &g_rects[i];
+        int px = r->x0 * FB_SCALE;
+        int py = r->y0 * FB_SCALE;
+        int pw = (r->x1 - r->x0) * FB_SCALE;
+        int ph = (r->y1 - r->y0) * FB_SCALE;
+        if (pw > 0 && ph > 0 && !gpu_flush_rect(px, py, pw, ph)) {
+            ok = 0;
+            break;
         }
     }
-    
     g_con_enabled = 1;
-    
+
+    if (!ok) return;
+
     g_dirty = 0;
-    g_dirty_x0 = 9999; g_dirty_y0 = 9999;
-    g_dirty_x1 = -1; g_dirty_y1 = -1;
+    g_nrects = 0;
 }
