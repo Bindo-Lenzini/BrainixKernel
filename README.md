@@ -230,8 +230,10 @@ files. The service runs with the default unprivileged user credentials.
   causes a spurious yield on the next SVC exit.
 - Add a cross-CPU wake/block/IPI race harness (`tests/smp_wake_race.c`,
   `make smp-wake-race`/`smp-wake-fuzz`) covering deferred reschedule delivery,
-  generation rewind across CPUs, and a concurrent 4-CPU stress; libFuzzer
-  reports 0 crashes across 5M runs and `make host-test` passes 254 checks.
+  generation rewind across CPUs, and a concurrent 4-CPU stress.
+- Run the expanded host-fuzzing suite: the cross-CPU race model, scheduler
+  stress, and IPC wake regressions pass under ASan/UBSan, libFuzzer reports
+  0 crashes across 5M runs, and `make host-test` passes 254 checks.
 - Residual risk: the remaining `make smoke` hang may stem from a timing race
   the host model cannot reproduce; confirming it on real multi-core QEMU
   remains the gate before APs may schedule tasks.
@@ -657,7 +659,7 @@ precedence over the calendar.
 
 | Stage | Milestone | Target window | Status |
 | --- | --- | --- | --- |
-| 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026–early January 2027 | **In progress** — lock-order/task-lifecycle/wakeup audit and host fuzzing complete (smp-wake-race, sched-stress, 254 host-test PASS); AP scheduling still gated on confirming the residual console-wakeup hang under real QEMU smoke |
+| 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026–early January 2027 | **In progress** — lock-order/task-lifecycle/wakeup audit complete; host fuzzing clean (smp-wake-race, sched-stress, libFuzzer 5M runs, 254 host-test PASS). AP scheduling still gated on confirming the residual console-wakeup hang under real QEMU smoke |
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | Planned |
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | Planned |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | Planned |
