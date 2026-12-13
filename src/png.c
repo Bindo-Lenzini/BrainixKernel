@@ -51,6 +51,23 @@ static uint16_t rd16le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+static const uint32_t g_crc_nibble[16] = {
+    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
+};
+
+static uint32_t png_crc32(const uint8_t *buf, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        crc = (crc >> 4) ^ g_crc_nibble[crc & 0x0Fu];
+        crc = (crc >> 4) ^ g_crc_nibble[crc & 0x0Fu];
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 // ---- Память ----
 static void *page_alloc_bytes(uint64_t bytes) {
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -115,13 +132,16 @@ static const int ADAM7_DY[7] = {8, 8, 8, 4, 4, 2, 2};
 static uint32_t decode_pixel(const uint8_t *line, uint32_t idx,
                              int ch, uint8_t bit_depth, uint8_t color_type,
                              const uint8_t *plte, int plte_len,
-                             const uint8_t *trns)
+                             const uint8_t *trns, int gray_trns)
 {
     uint32_t r = 0, g = 0, b = 0, a = 255;
 
     if (bit_depth == 8) {
         const uint8_t *px = line + (uint64_t)idx * ch;
-        if (color_type == 0) { r = g = b = px[0]; }
+        if (color_type == 0) {
+            r = g = b = px[0];
+            if (gray_trns >= 0 && (int)px[0] == gray_trns) a = 0;
+        }
         else if (color_type == 2) { r = px[0]; g = px[1]; b = px[2]; }
         else if (color_type == 3) {
             uint8_t ii = px[0];
@@ -146,6 +166,7 @@ static uint32_t decode_pixel(const uint8_t *line, uint32_t idx,
             uint32_t maxv = (1u << bit_depth) - 1u;
             uint32_t gv   = val * 255u / maxv;
             r = g = b = gv;
+            if (gray_trns >= 0 && (int)val == gray_trns) a = 0;
         } else {
             uint8_t ii = (uint8_t)val;
             if (ii >= plte_len) return 0xFF000000u;
@@ -191,7 +212,8 @@ static int png_decode_sequential(const uint8_t *idat, uint32_t idat_len,
                                  uint32_t w, uint32_t h,
                                  int ch, uint8_t bit_depth, uint8_t color_type,
                                  const uint8_t *plte, int plte_len,
-                                 const uint8_t *trns, image_t *out)
+                                 const uint8_t *trns, int gray_trns,
+                                 image_t *out)
 {
     uint32_t bits_per_pixel = (uint32_t)ch * (uint32_t)bit_depth;
     uint32_t row_bits       = w * bits_per_pixel;
@@ -239,7 +261,8 @@ static int png_decode_sequential(const uint8_t *idat, uint32_t idat_len,
         uint8_t *line = raw + (uint64_t)y * stride + 1;
         for (uint32_t x = 0; x < w; x++) {
             pixels[(uint64_t)y * w + x] =
-                decode_pixel(line, x, ch, bit_depth, color_type, plte, plte_len, trns);
+                decode_pixel(line, x, ch, bit_depth, color_type,
+                             plte, plte_len, trns, gray_trns);
         }
     }
 
@@ -255,7 +278,8 @@ static int png_decode_interlaced(const uint8_t *idat, uint32_t idat_len,
                                  uint32_t w, uint32_t h,
                                  int ch, uint8_t bit_depth, uint8_t color_type,
                                  const uint8_t *plte, int plte_len,
-                                 const uint8_t *trns, image_t *out)
+                                 const uint8_t *trns, int gray_trns,
+                                 image_t *out)
 {
     uint32_t pass_w[7], pass_h[7], pass_row_bytes[7];
     uint64_t raw_size = 0;
@@ -345,7 +369,8 @@ static int png_decode_interlaced(const uint8_t *idat, uint32_t idat_len,
                 if (out_x < 0 || out_x >= (int)w) continue;
 
                 uint32_t argb = decode_pixel(line, px, ch, bit_depth,
-                                             color_type, plte, plte_len, trns);
+                                             color_type, plte, plte_len,
+                                             trns, gray_trns);
                 pixels[(uint64_t)out_y * w + out_x] = argb;
             }
         }
@@ -373,14 +398,32 @@ static int png_decode(const uint8_t *data, uint32_t len, image_t *out) {
     uint8_t  bit_depth = 0, color_type = 0;
     int      interlace = 0;
     int      got_ihdr  = 0;
+    int      r         = 0;
 
     uint8_t  plte[256 * 3];
     uint8_t  trns[256];
-    int      plte_len = 0;
+    int      plte_len  = 0;
+    int      gray_trns = -1;
     for (int i = 0; i < 256 * 3; i++) plte[i] = 0;
     for (int i = 0; i < 256; i++) trns[i] = 255;
 
-    uint8_t *idat = (uint8_t *)page_alloc_bytes(IDAT_BUF_BYTES);
+    uint64_t idat_bytes = 0;
+    {
+        uint32_t p = 8;
+        while ((uint64_t)p + 12 <= len) {
+            uint32_t clen = rd32be(data + p);
+            if ((uint64_t)p + 12 + clen > len) break;
+            const uint8_t *ct = data + p + 4;
+            if (ct[0] == 'I' && ct[1] == 'D' && ct[2] == 'A' && ct[3] == 'T')
+                idat_bytes += clen;
+            if (ct[0] == 'I' && ct[1] == 'E' && ct[2] == 'N' && ct[3] == 'D') break;
+            p += 12 + clen;
+        }
+    }
+    if (idat_bytes == 0) { set_err("no IDAT chunks"); return 0; }
+    if (idat_bytes > IDAT_BUF_BYTES) { set_err("IDAT too big (>8MB)"); return 0; }
+
+    uint8_t *idat = (uint8_t *)page_alloc_bytes(idat_bytes);
     if (!idat) { set_err("idat buffer alloc failed"); return 0; }
     uint32_t idat_len = 0;
 
@@ -392,23 +435,27 @@ static int png_decode(const uint8_t *data, uint32_t len, image_t *out) {
         const uint8_t *cdata = data + off;
         off += clen + 4;
 
+        if (png_crc32(ctype, clen + 4u) != rd32be(cdata + clen)) {
+            set_err("bad chunk CRC");
+            goto fail;
+        }
+
         if (!got_ihdr && !(ctype[0] == 'I' && ctype[1] == 'H' &&
                            ctype[2] == 'D' && ctype[3] == 'R')) {
             set_err("first chunk is not IHDR");
-            page_free_bytes(idat, IDAT_BUF_BYTES);
-            return 0;
+            goto fail;
         }
 
         if (ctype[0] == 'I' && ctype[1] == 'H' &&
             ctype[2] == 'D' && ctype[3] == 'R') {
-            if (got_ihdr) { set_err("duplicate IHDR"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
-            if (clen < 13) { set_err("IHDR too short"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
+            if (got_ihdr) { set_err("duplicate IHDR"); goto fail; }
+            if (clen < 13) { set_err("IHDR too short"); goto fail; }
             w = rd32be(cdata + 0);
             h = rd32be(cdata + 4);
             bit_depth  = cdata[8];
             color_type = cdata[9];
-            if (cdata[10] != 0) { set_err("bad compression method"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
-            if (cdata[11] != 0) { set_err("bad filter method"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
+            if (cdata[10] != 0) { set_err("bad compression method"); goto fail; }
+            if (cdata[11] != 0) { set_err("bad filter method"); goto fail; }
             interlace  = cdata[12];
             got_ihdr   = 1;
         } else if (ctype[0] == 'P' && ctype[1] == 'L' &&
@@ -419,15 +466,18 @@ static int png_decode(const uint8_t *data, uint32_t len, image_t *out) {
             plte_len = n;
         } else if (ctype[0] == 't' && ctype[1] == 'R' &&
                    ctype[2] == 'N' && ctype[3] == 'S') {
-            int n = (int)clen;
-            if (n > 256) n = 256;
-            for (int i = 0; i < n; i++) trns[i] = cdata[i];
+            if (color_type == 0) {
+                if (clen >= 2) gray_trns = ((int)cdata[0] << 8) | cdata[1];
+            } else if (color_type == 3) {
+                int n = (int)clen;
+                if (n > 256) n = 256;
+                for (int i = 0; i < n; i++) trns[i] = cdata[i];
+            }
         } else if (ctype[0] == 'I' && ctype[1] == 'D' &&
                    ctype[2] == 'A' && ctype[3] == 'T') {
-            if ((uint64_t)idat_len + clen > IDAT_BUF_BYTES) {
-                set_err("IDAT too big (>8MB)");
-                page_free_bytes(idat, IDAT_BUF_BYTES);
-                return 0;
+            if ((uint64_t)idat_len + clen > idat_bytes) {
+                set_err("IDAT length mismatch");
+                goto fail;
             }
             for (uint32_t i = 0; i < clen; i++) idat[idat_len + i] = cdata[i];
             idat_len += clen;
@@ -437,55 +487,49 @@ static int png_decode(const uint8_t *data, uint32_t len, image_t *out) {
         }
     }
 
-    if (!got_ihdr) { set_err("no IHDR chunk"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
-    if (idat_len == 0) { set_err("no IDAT chunks"); page_free_bytes(idat, IDAT_BUF_BYTES); return 0; }
+    if (!got_ihdr) { set_err("no IHDR chunk"); goto fail; }
+    if (idat_len == 0) { set_err("no IDAT chunks"); goto fail; }
 
     int ch = channels_of(color_type);
-    if (ch == 0) {
-        set_err("unsupported color_type");
-        page_free_bytes(idat, IDAT_BUF_BYTES);
-        return 0;
-    }
+    if (ch == 0) { set_err("unsupported color_type"); goto fail; }
     if (bit_depth != 8) {
         if (color_type != 0 && color_type != 3) {
             set_err("bit_depth!=8 only for gray/palette");
-            page_free_bytes(idat, IDAT_BUF_BYTES);
-            return 0;
+            goto fail;
         }
         if (bit_depth != 1 && bit_depth != 2 && bit_depth != 4) {
             set_err("unsupported bit_depth");
-            page_free_bytes(idat, IDAT_BUF_BYTES);
-            return 0;
+            goto fail;
         }
     }
     if (color_type == 3 && plte_len == 0) {
         set_err("palette PNG but no PLTE chunk");
-        page_free_bytes(idat, IDAT_BUF_BYTES);
-        return 0;
+        goto fail;
     }
     if (w == 0 || h == 0 || w > IMG_MAX_DIM || h > IMG_MAX_DIM ||
         (uint64_t)w * h > IMG_MAX_PIXELS) {
         set_err("bad dimensions or too big");
-        page_free_bytes(idat, IDAT_BUF_BYTES);
-        return 0;
+        goto fail;
     }
 
-    int r;
     if (interlace == 0) {
         r = png_decode_sequential(idat, idat_len, w, h, ch, bit_depth, color_type,
-                                  plte, plte_len, trns, out);
+                                  plte, plte_len, trns, gray_trns, out);
     } else if (interlace == 1) {
         r = png_decode_interlaced(idat, idat_len, w, h, ch, bit_depth, color_type,
-                                  plte, plte_len, trns, out);
+                                  plte, plte_len, trns, gray_trns, out);
     } else {
         set_err("unsupported interlace method");
-        r = 0;
+        goto fail;
     }
 
-    page_free_bytes(idat, IDAT_BUF_BYTES);
-
+    page_free_bytes(idat, idat_bytes);
     if (r) g_last_error[0] = 0;
     return r;
+
+fail:
+    page_free_bytes(idat, idat_bytes);
+    return 0;
 }
 
 // ============================================================

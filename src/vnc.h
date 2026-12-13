@@ -28,12 +28,13 @@ typedef struct {
     
     uint32_t rect_x, rect_y, rect_w, rect_h;
     uint32_t *rect_buf;
-    int rect_bytes_read;
+    uint32_t rect_bytes_read;
+    uint32_t rect_total;
+    uint32_t rects_left;
 } vnc_t;
 
 void vnc_init(void);
 void vnc_connect(const uint8_t *ip, uint16_t port);
 void vnc_poll(void);
-void vnc_draw(int cx, int cy, int cw, int ch);
 
 #endif

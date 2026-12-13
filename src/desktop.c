@@ -48,15 +48,11 @@ static int str_len(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static void draw_icon_at(int idx, int ix, int iy) {
     int sel = (idx == g_selected);
 
-    // Подсветка ячейки при выборе — мягкая AA-плашка
     if (sel) {
         fb_blend_round_rect_aa(ix + 4, iy + 2, ICON_CELL - 8, ICON_CELL - 4,
-                               12, 0xFF4A90E2, 70);
-        // Тонкая рамка
-        fb_blend_round_rect_aa(ix + 4, iy + 2, ICON_CELL - 8, ICON_CELL - 4,
-                               12, 0xFF4A90E2, 180);
+                               12, 0xFF4A90E2, 200);
         fb_blend_round_rect_aa(ix + 5, iy + 3, ICON_CELL - 10, ICON_CELL - 6,
-                               11, 0x00000000, 0);  // no-op, оставляем
+                               11, 0xFF4A90E2, 70);
     }
 
     // Иконка 48×48 по центру ячейки

@@ -31,6 +31,8 @@ static void vnc_print_hex(const char *label, const uint8_t *buf, int len) {
 static vnc_t g_vnc;
 static const char *VNC_PASSWORD = "9178"; // ПАРОЛЬ ОТ MAC!
 
+#define VNC_MAX_RECT_PIXELS (4u * 1024u * 1024u)
+
 /* ================= DES АЛГОРИТМ (FIXED) ================= */
 typedef unsigned char des_byte;
 typedef uint32_t des_u32;
@@ -294,8 +296,9 @@ void vnc_poll(void) {
                 uint8_t pad; uint16_t num_rects;
                 vnc_recv(g_vnc.fd, &pad, 1);
                 vnc_recv(g_vnc.fd, &num_rects, 2);
-                if (num_rects > 0) g_vnc.state = VNC_STATE_WAIT_RECT_HEADER;
-                else g_vnc.state = VNC_STATE_RUNNING;
+                g_vnc.rects_left = num_rects;
+                g_vnc.state = num_rects > 0 ? VNC_STATE_WAIT_RECT_HEADER
+                                            : VNC_STATE_RUNNING;
             } else {
                 tcp_discard_rx(g_vnc.fd);
             }
@@ -311,9 +314,19 @@ void vnc_poll(void) {
             g_vnc.rect_h = (hdr[6] << 8) | hdr[7];
             uint32_t enc_type = (hdr[8] << 24) | (hdr[9] << 16) | (hdr[10] << 8) | hdr[11];
             
-            if (enc_type == 0) {
-                g_vnc.rect_buf = (uint32_t *)kmalloc(g_vnc.rect_w * g_vnc.rect_h * 4);
+            uint64_t pixels = (uint64_t)g_vnc.rect_w * (uint64_t)g_vnc.rect_h;
+            uint64_t bytes  = pixels * 4u;
+            if (g_vnc.rect_w == 0 || g_vnc.rect_h == 0 ||
+                pixels > VNC_MAX_RECT_PIXELS) {
+                uart_puts("[vnc] rect too big, dropping stream\n");
+                tcp_discard_rx(g_vnc.fd);
+                g_vnc.rects_left = 0;
+                g_vnc.state = VNC_STATE_RUNNING;
+            } else if (enc_type == 0) {
+                if (g_vnc.rect_buf) { kfree(g_vnc.rect_buf); g_vnc.rect_buf = 0; }
+                g_vnc.rect_buf = (uint32_t *)kmalloc((uint32_t)bytes);
                 g_vnc.rect_bytes_read = 0;
+                g_vnc.rect_total = (uint32_t)bytes;
                 g_vnc.state = VNC_STATE_WAIT_RECT_DATA;
             } else {
                 g_vnc.state = VNC_STATE_RUNNING;
@@ -321,19 +334,30 @@ void vnc_poll(void) {
         }
     }
     else if (g_vnc.state == VNC_STATE_WAIT_RECT_DATA) {
-        int total_bytes = g_vnc.rect_w * g_vnc.rect_h * 4;
-        int remaining = total_bytes - g_vnc.rect_bytes_read;
-        
+        uint8_t scratch[256];
+        uint32_t total = g_vnc.rect_total;
+        uint32_t remaining = total - g_vnc.rect_bytes_read;
         uint32_t available = tcp_rx_available(g_vnc.fd);
-        if (available > 0 && remaining > 0) {
-            int to_read = available > (uint32_t)remaining
-                ? remaining : (int)available;
-            uint8_t *dst = (uint8_t *)g_vnc.rect_buf + g_vnc.rect_bytes_read;
-            vnc_recv(g_vnc.fd, dst, to_read);
-            g_vnc.rect_bytes_read += to_read;
+
+        while (available > 0 && remaining > 0) {
+            uint32_t chunk = remaining < available ? remaining : available;
+            void *dst;
+            if (g_vnc.rect_buf) {
+                dst = (uint8_t *)g_vnc.rect_buf + g_vnc.rect_bytes_read;
+            } else {
+                if (chunk > sizeof(scratch)) chunk = sizeof(scratch);
+                dst = scratch;
+            }
+            int n = vnc_recv(g_vnc.fd, dst, (int)chunk);
+            if (n <= 0) break;
+            g_vnc.rect_bytes_read += (uint32_t)n;
+            remaining -= (uint32_t)n;
+            available = tcp_rx_available(g_vnc.fd);
         }
 
-        if (g_vnc.rect_bytes_read >= total_bytes) {
+        if (g_vnc.rect_bytes_read < total) return;
+
+        if (g_vnc.rect_buf) {
             for (uint32_t i = 0; i < g_vnc.rect_w * g_vnc.rect_h; i++) {
                 uint32_t px = g_vnc.rect_buf[i];
                 uint32_t b = (px >> 24) & 0xFF;
@@ -341,20 +365,22 @@ void vnc_poll(void) {
                 uint32_t r = (px >> 8) & 0xFF;
                 g_vnc.rect_buf[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
             }
-            
-            fb_blit_argb(g_vnc.rect_x, g_vnc.rect_y, g_vnc.rect_w, g_vnc.rect_h, g_vnc.rect_buf);
-            
+
+            fb_blit_argb(g_vnc.rect_x, g_vnc.rect_y,
+                         g_vnc.rect_w, g_vnc.rect_h, g_vnc.rect_buf);
             kfree(g_vnc.rect_buf);
+            g_vnc.rect_buf = 0;
+        }
+
+        if (g_vnc.rects_left > 0) g_vnc.rects_left--;
+        if (g_vnc.rects_left > 0) {
+            g_vnc.state = VNC_STATE_WAIT_RECT_HEADER;
+        } else {
             g_vnc.state = VNC_STATE_RUNNING;
-            
             uint8_t fbur[10] = { 3, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
             fbur[6] = (g_vnc.width >> 8);  fbur[7] = (g_vnc.width & 0xFF);
             fbur[8] = (g_vnc.height >> 8); fbur[9] = (g_vnc.height & 0xFF);
             vnc_send(g_vnc.fd, fbur, 10);
         }
     }
-}
-
-void vnc_draw(int cx, int cy, int cw, int ch) {
-    (void)cx; (void)cy; (void)cw; (void)ch;
 }

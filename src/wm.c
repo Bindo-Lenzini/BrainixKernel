@@ -159,7 +159,7 @@ void wm_maximize_toggle(int idx) {
         w->saved_w = w->w; w->saved_h = w->h;
         w->x = 0; w->y = 52;
         w->w = 1280;
-        w->h = 800 - 52 - 56 - 12;
+        w->h = 800 - 52 - 64 - 12 - 8;
         w->maximized = 1;
     } else {
         w->x = w->saved_x; w->y = w->saved_y;
@@ -197,25 +197,8 @@ static void draw_window_frame(wnd_t *w) {
     int bh = w->h - 2*BORDER_W;
 
     if (w->focused) {
-        // Gradient titlebar
-        for (int i = 0; i < TITLEBAR_H; i++) {
-            uint32_t t = (uint32_t)i * 255 / (TITLEBAR_H - 1);
-            uint32_t inv = 255 - t;
-            uint32_t r = (((CLR_TITLE_TOP >> 16) & 0xFF) * inv + ((CLR_TITLE_BOT >> 16) & 0xFF) * t) / 255;
-            uint32_t g = (((CLR_TITLE_TOP >> 8)  & 0xFF) * inv + ((CLR_TITLE_BOT >> 8)  & 0xFF) * t) / 255;
-            uint32_t b = (( CLR_TITLE_TOP        & 0xFF) * inv + ( CLR_TITLE_BOT        & 0xFF) * t) / 255;
-            uint32_t c = 0xFF000000u | (r << 16) | (g << 8) | b;
-            if (i == 0) { fb_fill_round_rect_top_aa(bx, by, bw, TITLEBAR_H, TITLE_R, c); break; }
-        }
-        for (int i = TITLE_R; i < TITLEBAR_H; i++) {
-            uint32_t t = (uint32_t)i * 255 / (TITLEBAR_H - 1);
-            uint32_t inv = 255 - t;
-            uint32_t r = (((CLR_TITLE_TOP >> 16) & 0xFF) * inv + ((CLR_TITLE_BOT >> 16) & 0xFF) * t) / 255;
-            uint32_t g = (((CLR_TITLE_TOP >> 8)  & 0xFF) * inv + ((CLR_TITLE_BOT >> 8)  & 0xFF) * t) / 255;
-            uint32_t b = (( CLR_TITLE_TOP        & 0xFF) * inv + ( CLR_TITLE_BOT        & 0xFF) * t) / 255;
-            uint32_t c = 0xFF000000u | (r << 16) | (g << 8) | b;
-            fb_fill_rect(bx + TITLE_R, by + i, bw - 2*TITLE_R, 1, c);
-        }
+        fb_fill_round_rect_top_v_grad_aa(bx, by, bw, TITLEBAR_H, TITLE_R,
+                                         CLR_TITLE_TOP, CLR_TITLE_BOT);
         // Верхний блик
         fb_blend_rect(bx + TITLE_R, by, bw - 2*TITLE_R, 1, 0xFFFFFFFF, 50);
     } else {
@@ -226,8 +209,7 @@ static void draw_window_frame(wnd_t *w) {
                               bw, bh - TITLEBAR_H,
                               TITLE_R, CLR_BODY);
 
-    fb_draw_string_aa(w->x + 12, w->y + 6, w->title, CLR_TITLE_FG,
-                      w->focused ? CLR_TITLE_TOP : CLR_TITLE_NF);
+    fb_draw_string_aa(w->x + 12, w->y + 6, w->title, CLR_TITLE_FG, 0);
 
     int by_ = w->y + 10;
     int cx_close = w->x + w->w - 20;
