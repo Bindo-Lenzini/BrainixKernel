@@ -95,11 +95,11 @@ void icon_draw_editor(int x, int y, int selected) {
     (void)selected;
     bg_squircle(x, y, 0xFFFBFBFD, 0xFFE0E2E8);
 
-    // Тёмная полоса-заголовок сверху
-    fb_fill_round_rect_top_aa(x + 9, y + 12, 30, 6, 3, 0xFF3A6EA8);
-
     // Тело документа
     fb_fill_round_rect_aa(x + 9, y + 12, 30, 26, 3, 0xFF303A4A);
+
+    // Тёмная полоса-заголовок сверху
+    fb_fill_round_rect_top_aa(x + 9, y + 12, 30, 6, 3, 0xFF3A6EA8);
 
     // Строки текста
     fb_fill_round_rect_aa(x + 13, y + 22, 22, 2, 1, 0xFFFFFFFF);

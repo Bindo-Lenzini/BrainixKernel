@@ -19,6 +19,8 @@ int  startmenu_hit(int x, int y);
 // mx, my — координаты мыши для hover.
 void startmenu_draw(int mx, int my);
 
+void startmenu_bounds(int *x, int *y, int *w, int *h);
+
 void system_shutdown(void);
 void system_reboot(void);
 

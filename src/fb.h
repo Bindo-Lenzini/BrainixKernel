@@ -36,6 +36,8 @@ void fb_draw_line_aa(int x0, int y0, int x1, int y1,
 
 void fb_fill_round_rect_v_grad_aa(int x, int y, int w, int h, int r,
                                   uint32_t top, uint32_t bot);
+void fb_fill_round_rect_top_v_grad_aa(int x, int y, int w, int h, int r,
+                                      uint32_t top, uint32_t bot);
 
 void fb_blit_argb(int x, int y, int w, int h, const uint32_t *pixels);
 void fb_blit_argb_scaled(int x, int y, int dw, int dh,

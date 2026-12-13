@@ -227,13 +227,15 @@ static int u8_decode(const char *s, uint32_t *out) {
     if (b0 < 0x80) { *out = b0; return 1; }
     if ((b0 & 0xE0) == 0xC0) {
         uint8_t b1 = (uint8_t)s[1];
-        if ((b1 & 0xC0) != 0x80 || b0 < 0xC2) { *out = '?'; return 1; }
+        if (b1 == 0 || (b1 & 0xC0) != 0x80 || b0 < 0xC2) { *out = '?'; return 1; }
         *out = ((uint32_t)(b0 & 0x1F) << 6) | (b1 & 0x3F);
         return 2;
     }
     if ((b0 & 0xF0) == 0xE0) {
-        uint8_t b1 = (uint8_t)s[1], b2 = (uint8_t)s[2];
-        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { *out = '?'; return 1; }
+        uint8_t b1 = (uint8_t)s[1];
+        if (b1 == 0) { *out = '?'; return 1; }
+        uint8_t b2 = (uint8_t)s[2];
+        if (b2 == 0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { *out = '?'; return 1; }
         if (b0 == 0xE0 && b1 < 0xA0) { *out = '?'; return 1; }
         if (b0 == 0xED && b1 >= 0xA0) { *out = '?'; return 1; }
         *out = ((uint32_t)(b0 & 0x0F) << 12) |
@@ -241,8 +243,13 @@ static int u8_decode(const char *s, uint32_t *out) {
         return 3;
     }
     if ((b0 & 0xF8) == 0xF0) {
-        uint8_t b1 = (uint8_t)s[1], b2 = (uint8_t)s[2], b3 = (uint8_t)s[3];
-        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+        uint8_t b1 = (uint8_t)s[1];
+        if (b1 == 0) { *out = '?'; return 1; }
+        uint8_t b2 = (uint8_t)s[2];
+        if (b2 == 0) { *out = '?'; return 1; }
+        uint8_t b3 = (uint8_t)s[3];
+        if (b3 == 0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 ||
+            (b3 & 0xC0) != 0x80) {
             *out = '?'; return 1;
         }
         if (b0 > 0xF4) { *out = '?'; return 1; }
@@ -411,6 +418,13 @@ void fb_fill_round_rect_v_grad_aa(int x, int y, int w, int h, int r,
     ssaa_rrect(x * FB_SCALE, y * FB_SCALE,
                w * FB_SCALE, h * FB_SCALE, r * FB_SCALE,
                top, bot, 0, 255);
+}
+
+void fb_fill_round_rect_top_v_grad_aa(int x, int y, int w, int h, int r,
+                                      uint32_t top, uint32_t bot) {
+    ssaa_rrect(x * FB_SCALE, y * FB_SCALE,
+               w * FB_SCALE, h * FB_SCALE, r * FB_SCALE,
+               top, bot, 1, 255);
 }
 
 void fb_blend_round_rect_aa(int x, int y, int w, int h, int r,

@@ -50,6 +50,13 @@ void startmenu_toggle(void) { g_open = !g_open; g_hover = -1; }
 void startmenu_close(void)  { g_open = 0; g_hover = -1; }
 int  startmenu_is_open(void) { return g_open; }
 
+void startmenu_bounds(int *x, int *y, int *w, int *h) {
+    if (x) *x = MENU_X;
+    if (y) *y = MENU_Y;
+    if (w) *w = MENU_W;
+    if (h) *h = MENU_H;
+}
+
 int startmenu_hit(int x, int y) {
     if (!g_open) return -1;
     if (x < MENU_X || x >= MENU_X + MENU_W) return -1;
@@ -79,7 +86,7 @@ static void draw_circle_3d(int cx, int cy, int r, uint32_t top, uint32_t bot) {
                           ((i-1)*(i-1) + j*j) <= r*r &&
                           (i*i + (j+1)*(j+1)) <= r*r &&
                           (i*i + (j-1)*(j-1)) <= r*r;
-            if (inside2 && !inside) {
+            if (inside && !inside2) {
                 fb_putpixel(cx + i, cy + j, 0xFF101010);
             }
         }
