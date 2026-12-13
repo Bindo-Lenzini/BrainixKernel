@@ -1,7 +1,4 @@
 // BrainixKernel — jpeg.c
-// Baseline + Progressive JPEG. С graceful-degradation:
-// если какой-то прогрессивный скан падает — пропускаем его,
-// но продолжаем с остальными. В конце всегда IDCT.
 
 #include <stdint.h>
 #include "jpeg.h"
@@ -23,8 +20,6 @@ static void jerr(const char *s) {
     g_jpeg_err[i] = 0;
     uart_puts("[jpeg] "); uart_puts(s); uart_puts("\n");
 }
-
-static void jlog(const char *s) { uart_puts("[jpeg] "); uart_puts(s); uart_puts("\n"); }
 
 const char *jpeg_last_error(void) { return g_jpeg_err; }
 
@@ -616,7 +611,6 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
     int got_sof = 0;
     int got_eoi = 0;
     int scan_count = 0;
-    int scans_ok = 0;
 
     while (pos + 1 < len) {
         if (data[pos] != 0xFF) { jerr("expected marker"); goto fail; }
@@ -637,11 +631,9 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             while (pos < seg_end) {
                 int pq_tq = data[pos++]; int pq = pq_tq >> 4; int tq = pq_tq & 0x0F;
                 if (tq > 3) { jerr("DQT id>3"); goto fail; }
+                if (pq != 0) { jerr("16-bit DQT not allowed for 8-bit"); goto fail; }
                 if (pos + (pq ? 128 : 64) > seg_end) { jerr("DQT short"); goto fail; }
-                for (int i = 0; i < 64; i++) {
-                    if (pq == 0) qt[tq][i] = data[pos++];
-                    else { qt[tq][i] = data[pos]; pos += 2; }
-                }
+                for (int i = 0; i < 64; i++) qt[tq][i] = data[pos++];
                 qt_valid[tq] = 1;
             }
         } else if (marker == 0xC4) {
@@ -672,6 +664,7 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             if (pos + 4 > seg_end) { jerr("SOF short"); goto fail; }
             height = ((int)data[pos] << 8) | data[pos + 1]; pos += 2;
             width  = ((int)data[pos] << 8) | data[pos + 1]; pos += 2;
+            if (pos >= seg_end) { jerr("SOF short (no component count)"); goto fail; }
             num_comp = data[pos++];
             if (num_comp != 1 && num_comp != 3) { jerr("only 1 or 3 comps"); goto fail; }
             if (pos + 3 * num_comp > seg_end) { jerr("SOF short comps"); goto fail; }
@@ -793,55 +786,57 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
             int mcus_y = (height + vmax * 8 - 1) / (vmax * 8);
             int ni = (ns == 1);
 
-            int ok = 1;
             if (!is_progressive) {
-                ok = scan_baseline(&br, scan_comps, ns, hdc, hac, qt,
-                                   mcus_x, mcus_y, ni, restart_interval);
-                if (!ok) { jerr("baseline scan failed"); goto fail; }
-            } else {
-                if (ss == 0 && se == 0 && ah == 0) {
-                    if (ni) {
-                        if (!scan_dc_first_ni(&br, scan_comps[0], hdc,
-                                              qt[scan_comps[0]->quant_id], al,
-                                              restart_interval)) {
-                            jlog("DC first ni FAILED (continuing)");
-                            ok = 0;
-                        }
-                    } else {
-                        int16_t dc_pred[MAX_COMPS] = {0};
-                        if (!scan_dc_first_int(&br, scan_comps, ns, dc_pred,
-                                               hdc, qt, mcus_x, mcus_y, al,
-                                               restart_interval)) {
-                            jlog("DC first int FAILED (continuing)");
-                            ok = 0;
-                        }
-                    }
-                } else if (ss == 0 && se == 0 && ah > 0) {
-                    if (ni) {
-                        if (!scan_dc_refine(&br, scan_comps, ns, al, 1, restart_interval)) {
-                            jlog("DC refine FAILED (continuing)"); ok = 0;
-                        }
-                    } else {
-                        if (!scan_dc_refine_int(&br, scan_comps, ns, al, mcus_x, mcus_y,
-                                                restart_interval)) {
-                            jlog("DC refine int FAILED (continuing)"); ok = 0;
-                        }
-                    }
-                } else if (ss > 0 && ah == 0) {
-                    if (!ni) { jlog("AC first must be 1 comp (continuing)"); ok = 0; }
-                    else if (!scan_ac_first(&br, scan_comps[0], hac, qt[scan_comps[0]->quant_id],
-                                            ss, se, al, restart_interval)) {
-                        jlog("AC first FAILED (continuing)"); ok = 0;
+                if (!scan_baseline(&br, scan_comps, ns, hdc, hac, qt,
+                                   mcus_x, mcus_y, ni, restart_interval)) {
+                    jerr("baseline scan failed");
+                    goto fail;
+                }
+            } else if (ss == 0 && se == 0 && ah == 0) {
+                if (ni) {
+                    if (!scan_dc_first_ni(&br, scan_comps[0], hdc,
+                                          qt[scan_comps[0]->quant_id], al,
+                                          restart_interval)) {
+                        jerr("DC first scan failed");
+                        goto fail;
                     }
                 } else {
-                    if (!ni) { jlog("AC refine must be 1 comp (continuing)"); ok = 0; }
-                    else if (!scan_ac_refine(&br, scan_comps[0], hac, ss, se, al,
-                                             restart_interval)) {
-                        jlog("AC refine FAILED (continuing)"); ok = 0;
+                    int16_t dc_pred[MAX_COMPS] = {0};
+                    if (!scan_dc_first_int(&br, scan_comps, ns, dc_pred,
+                                           hdc, qt, mcus_x, mcus_y, al,
+                                           restart_interval)) {
+                        jerr("DC first scan failed");
+                        goto fail;
                     }
                 }
+            } else if (ss == 0 && se == 0) {
+                if (ni) {
+                    if (!scan_dc_refine(&br, scan_comps, ns, al, 1, restart_interval)) {
+                        jerr("DC refine scan failed");
+                        goto fail;
+                    }
+                } else {
+                    if (!scan_dc_refine_int(&br, scan_comps, ns, al, mcus_x, mcus_y,
+                                            restart_interval)) {
+                        jerr("DC refine scan failed");
+                        goto fail;
+                    }
+                }
+            } else if (ah == 0) {
+                if (!ni) { jerr("AC scan must be single-component"); goto fail; }
+                if (!scan_ac_first(&br, scan_comps[0], hac, qt[scan_comps[0]->quant_id],
+                                   ss, se, al, restart_interval)) {
+                    jerr("AC first scan failed");
+                    goto fail;
+                }
+            } else {
+                if (!ni) { jerr("AC scan must be single-component"); goto fail; }
+                if (!scan_ac_refine(&br, scan_comps[0], hac, ss, se, al,
+                                    restart_interval)) {
+                    jerr("AC refine scan failed");
+                    goto fail;
+                }
             }
-            if (ok) scans_ok++;
 
             // После скана — ищем следующий маркер
             pos = br.pos;
@@ -870,7 +865,6 @@ int jpeg_decode(const uint8_t *data, uint32_t len, image_t *out) {
     if (!got_sof) { jerr("no SOF"); goto fail; }
     if (!coeffs_allocated) { jerr("no SOS"); goto fail; }
     if (!got_eoi) { jerr("truncated (no EOI)"); goto fail; }
-    if (scans_ok != scan_count) { jerr("corrupt scan data"); goto fail; }
 
     // ============================================================
     // IDCT + YCbCr (всегда, даже если часть сканов упала)
