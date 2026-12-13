@@ -51,6 +51,24 @@ static uint64_t g_wake_generation;
 void sched_test_set_cpu_id(uint32_t cpu_id) {
     cpu_test_set_id(cpu_id);
 }
+
+// Reset all scheduler-global state for a fresh fuzz/stress iteration. Only the
+// per-CPU "current" pointers, idle tasks and sched_active flags are left alone:
+// the host harness owns those. Must be called with no other scheduler activity.
+void sched_test_reset(void) {
+    spinlock_init(&sched_lock);
+    g_head = 0;
+    g_reaper_id = 0;
+    __atomic_store_n(&g_wake_generation, 0, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < cpu_count(); i++) {
+        cpu_local_t *c = cpu_by_id(i);
+        if (c) {
+            c->current = 0;
+            c->retired = 0;
+            c->resched_pending = 0;
+        }
+    }
+}
 #endif
 
 static int task_is_current_unlocked(const task_t *task) {
@@ -340,6 +358,11 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
     cpu->current = next;
     next->state = TASK_RUNNING;
     if (retire) cpu->retired = retire;
+    // A deferred reschedule IPI (resched_pending) requested a switch while this
+    // CPU was in a syscall. We are switching now, so the request is satisfied;
+    // clearing it prevents a stale flag from causing a spurious yield on the
+    // next SVC exit of whichever task runs here afterwards.
+    cpu->resched_pending = 0;
 
 
     // Переключение TTBR0 с ASID. Без TLB flush: записи предыдущей
@@ -404,10 +427,19 @@ uint64_t sched_block_retry_gen(uint64_t sp, uint64_t generation) {
         spinlock_unlock_irqrestore(&sched_lock, irq_state);
         frame[0x100 / 8] += 4;
     }
+#ifdef SMP_TRACE
+    if (current->state == TASK_BLOCKED) {
+        uart_puts("[tr:blk] task=");
+        uart_puts(current->name);
+        uart_puts(" blocked cpu=");
+        uart_putu((uint64_t)cpu->id);
+        uart_puts("\n");
+    }
+#endif
     return next_sp;
 }
 
-void sched_wake_blocked(void) {
+int sched_wake_blocked(void) {
     int woke = 0;
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
     __atomic_add_fetch(&g_wake_generation, 1, __ATOMIC_RELEASE);
@@ -425,9 +457,8 @@ void sched_wake_blocked(void) {
 
 #ifndef SCHED_HOST_TEST
     if (woke) smp_reschedule_others();
-#else
-    (void)woke;
 #endif
+    return woke;
 }
 
 #ifndef SCHED_HOST_TEST

@@ -136,7 +136,22 @@ uint64_t exception_sync_handler(uint64_t sp) {
             task_t *cur = sched_current();
             if (cur) cur->in_syscall = 1;
             uint64_t r = syscall_dispatch(sp);
-            if (cur && sched_current() == cur) cur->in_syscall = 0;
+            if (cur && sched_current() == cur) {
+                cur->in_syscall = 0;
+                // A reschedule IPI may have been deferred while we were in the
+                // syscall (irq_handler set resched_pending). Now that the
+                // syscall has completed and no lock is held, honor it.
+                cpu_local_t *c = cpu_local();
+                if (c && c->resched_pending) {
+                    c->resched_pending = 0;
+#ifdef SMP_TRACE
+                    uart_puts("[tr:exc] deferred resched honored on svc exit task=");
+                    uart_puts(cur->name);
+                    uart_puts("\n");
+#endif
+                    r = sched_yield_from_frame(sp);
+                }
+            }
             return r;
         }
         // SVC из EL1 (kernel_yield).

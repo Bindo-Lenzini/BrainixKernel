@@ -89,4 +89,9 @@ int ipc_consume_bkfs(int idx, uint8_t endpoint, int *inode,
                      uint32_t *offset, uint8_t *transfer_rights);
 void *ipc_shared_page(int idx);
 
+#ifdef IPC_HOST_TEST
+// Reset all IPC channel state for a fresh fuzz/stress iteration.
+void ipc_test_reset(void);
+#endif
+
 #endif

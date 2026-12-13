@@ -21,7 +21,8 @@ task_t *sched_current(void);
 task_t *sched_first(void);
 void jump_to_frame(uint64_t sp) __attribute__((noreturn));
 
-// Разбудить все TASK_BLOCKED → TASK_READY.
-void sched_wake_blocked(void);
+// Разбудить все TASK_BLOCKED → TASK_READY. Возвращает 1, если хотя бы одна
+// задача стала READY (т.е. текущий CPU должен перепланировать), иначе 0.
+int sched_wake_blocked(void);
 
 #endif

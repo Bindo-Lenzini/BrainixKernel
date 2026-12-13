@@ -36,6 +36,31 @@ static ipc_channel_t g_channels[IPC_MAX];
 static spinlock_t g_ipc_lock = SPINLOCK_INIT;
 static uint64_t g_next_message_sequence = 1;
 
+#ifdef IPC_HOST_TEST
+// Reset all IPC state for a fresh fuzz/stress iteration. Must be called with
+// no other IPC activity.
+void ipc_test_reset(void) {
+    for (int i = 0; i < IPC_MAX; i++) {
+        ipc_channel_t *channel = &g_channels[i];
+        if (channel->used && channel->shared_page) {
+            phys_free_page(channel->shared_page);
+            channel->shared_page = 0;
+        }
+        channel->used = 0;
+        channel->refs[0] = 0;
+        channel->refs[1] = 0;
+        channel->vfs_proxy_rights[0] = 0;
+        channel->vfs_proxy_rights[1] = 0;
+        channel->inbox[0].head = 0;
+        channel->inbox[0].count = 0;
+        channel->inbox[1].head = 0;
+        channel->inbox[1].count = 0;
+    }
+    spinlock_init(&g_ipc_lock);
+    g_next_message_sequence = 1;
+}
+#endif
+
 static void ipc_ref_unlocked(int idx, uint8_t endpoint);
 static void ipc_close_unlocked(int idx, uint8_t endpoint);
 static int ipc_consume_endpoint_unlocked(

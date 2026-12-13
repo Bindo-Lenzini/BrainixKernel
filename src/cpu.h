@@ -26,6 +26,7 @@ typedef struct cpu_local {
     task_t  *retired;         // task we switched away from, not yet finalized
     task_t  *idle;            // per-CPU idle task (never in the run queue)
     uaccess_state_t uaccess;  // per-CPU copy_from/to_user recovery state
+    volatile int resched_pending;  // reschedule requested while in_syscall; honored on svc exit
 } cpu_local_t;
 
 // Initialise the boot CPU from the DTB CPU list. The boot CPU is always

@@ -72,6 +72,7 @@ void cpu_init(const uint64_t *hw_ids, int count) {
         g_cpus[i].current = 0;
         g_cpus[i].retired = 0;
         g_cpus[i].idle = 0;
+        g_cpus[i].resched_pending = 0;
         g_cpus[i].uaccess.recovery_elr = 0;
         g_cpus[i].uaccess.start = 0;
         g_cpus[i].uaccess.end = 0;

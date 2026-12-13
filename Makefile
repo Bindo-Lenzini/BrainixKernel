@@ -19,6 +19,8 @@ QEMU    := qemu-system-aarch64
 PYTHON  := python3
 SMP_CPUS ?= 4
 QEMU_RAM ?= 2048M
+# Optional SMP scheduling trace (off by default; build with `make TRACE=1`).
+TRACE ?= 0
 ifeq ($(shell uname -s),Darwin)
 QEMU_DISPLAY ?= cocoa,zoom-to-fit=on
 else
@@ -40,6 +42,10 @@ CFLAGS := --target=$(TARGET) \
           -I$(SRC_DIR) -Iinclude
 
 ASFLAGS := --target=$(TARGET)
+
+ifneq ($(TRACE),0)
+CFLAGS += -DSMP_TRACE
+endif
 
 USER_CFLAGS := --target=$(TARGET) \
                -ffreestanding -nostdlib -O2 -Wall -Wextra \
@@ -145,7 +151,8 @@ USER_OBJS_BASE := \
 
 USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget
 
-.PHONY: all clean run smoke host-test
+.PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
+        smp-wake-race smp-wake-fuzz
 
 all: $(KERNEL_BIN)
 
@@ -251,6 +258,48 @@ $(BUILD_DIR)/sched_test: tests/sched_test.c $(SRC_DIR)/sched.c \
 	    -DSCHED_HOST_TEST -DCPU_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
 	    tests/sched_test.c $(SRC_DIR)/sched.c $(SRC_DIR)/cpu.c -o $@
 
+# Multicore scheduler stress + fuzz harness (ASan/UBSan). Standalone mode
+# hammers yield/wake/block/remove from several CPU threads and checks run-queue
+# and ownership invariants; built with -DSTANDALONE and run by `make sched-stress`.
+$(BUILD_DIR)/sched_stress: tests/sched_stress.c $(SRC_DIR)/sched.c \
+                           $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
+                           $(SRC_DIR)/smp.h $(SRC_DIR)/smp_defs.h \
+                           $(SRC_DIR)/cpu.c $(SRC_DIR)/cpu.h \
+                           $(SRC_DIR)/spinlock.h \
+                           include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -DSCHED_HOST_TEST -DCPU_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
+	    tests/sched_stress.c $(SRC_DIR)/sched.c $(SRC_DIR)/cpu.c -o $@
+
+# Cross-CPU wake/block/IPI race harness. Standalone mode runs deterministic
+# regressions (deferred reschedule delivers a woken task to the right CPU;
+# generation rewind across CPUs) plus a concurrent stress; built with
+# -DSTANDALONE and run by `make smp-wake-race`. The default libFuzzer target
+# randomizes SVC enter/exit, yield, block and wake across 4 CPUs and checks the
+# scheduler invariants after every step; run by `make smp-wake-fuzz`.
+$(BUILD_DIR)/smp_wake_race: tests/smp_wake_race.c $(SRC_DIR)/sched.c \
+                            $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
+                            $(SRC_DIR)/smp.h $(SRC_DIR)/smp_defs.h \
+                            $(SRC_DIR)/cpu.c $(SRC_DIR)/cpu.h \
+                            $(SRC_DIR)/spinlock.h \
+                            include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -DSCHED_HOST_TEST -DCPU_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
+	    tests/smp_wake_race.c $(SRC_DIR)/sched.c $(SRC_DIR)/cpu.c -o $@
+
+$(BUILD_DIR)/smp_wake_race_libfuzzer: tests/smp_wake_race.c $(SRC_DIR)/sched.c \
+                            $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
+                            $(SRC_DIR)/smp.h $(SRC_DIR)/smp_defs.h \
+                            $(SRC_DIR)/cpu.c $(SRC_DIR)/cpu.h \
+                            $(SRC_DIR)/spinlock.h \
+                            include/spinlock.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -DSCHED_HOST_TEST -DCPU_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
+	    tests/smp_wake_race.c $(SRC_DIR)/sched.c $(SRC_DIR)/cpu.c -o $@
+
 $(BUILD_DIR)/mmu_cow_test: tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
                            $(SRC_DIR)/mmu.h $(SRC_DIR)/physmem.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DMMU_HOST_TEST \
@@ -334,6 +383,59 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/net_input_test
 	$(BUILD_DIR)/virtio_blk_test
 	$(BUILD_DIR)/virtio_gpu_test
+
+sched-stress: $(BUILD_DIR)/sched_stress
+	$(BUILD_DIR)/sched_stress
+
+smp-wake-race: $(BUILD_DIR)/smp_wake_race
+	$(BUILD_DIR)/smp_wake_race
+
+smp-wake-fuzz: $(BUILD_DIR)/smp_wake_race_libfuzzer
+	$(BUILD_DIR)/smp_wake_race_libfuzzer -runs=5000000 -timeout=30 -max_len=64
+
+# IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
+# runs a deterministic lost-wakeup regression through the real sched generation
+# mechanism plus a concurrent producer/consumer queue stress; built with
+# -DSTANDALONE and run by `make ipc-wake-stress`. The default libFuzzer target
+# drives a single-threaded IPC state machine with random payloads and transfer
+# types (ASan/UBSan) and is run by `make ipc-wake-fuzz`.
+$(BUILD_DIR)/ipc_wake_fuzz: tests/ipc_wake_fuzz.c $(SRC_DIR)/ipc.c \
+                            $(SRC_DIR)/ipc.h $(SRC_DIR)/sched.c \
+                            $(SRC_DIR)/sched.h $(SRC_DIR)/task.h \
+                            $(SRC_DIR)/mmu.h $(SRC_DIR)/smp.h \
+                            $(SRC_DIR)/smp_defs.h $(SRC_DIR)/cpu.c \
+                            $(SRC_DIR)/cpu.h $(SRC_DIR)/physmem.h \
+                            $(SRC_DIR)/bkfs.h $(SRC_DIR)/cred.h \
+                            $(SRC_DIR)/spinlock.h \
+                            include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -DIPC_HOST_TEST -DSCHED_HOST_TEST -DCPU_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/ipc_wake_fuzz.c $(SRC_DIR)/ipc.c $(SRC_DIR)/sched.c \
+	    $(SRC_DIR)/cpu.c -o $@
+
+$(BUILD_DIR)/ipc_wake_fuzz_libfuzzer: tests/ipc_wake_fuzz.c $(SRC_DIR)/ipc.c \
+                            $(SRC_DIR)/ipc.h $(SRC_DIR)/sched.c \
+                            $(SRC_DIR)/sched.h $(SRC_DIR)/task.h \
+                            $(SRC_DIR)/mmu.h $(SRC_DIR)/smp.h \
+                            $(SRC_DIR)/smp_defs.h $(SRC_DIR)/cpu.c \
+                            $(SRC_DIR)/cpu.h $(SRC_DIR)/physmem.h \
+                            $(SRC_DIR)/bkfs.h $(SRC_DIR)/cred.h \
+                            $(SRC_DIR)/spinlock.h \
+                            include/spinlock.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -DIPC_HOST_TEST -DSCHED_HOST_TEST -DCPU_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/ipc_wake_fuzz.c $(SRC_DIR)/ipc.c $(SRC_DIR)/sched.c \
+	    $(SRC_DIR)/cpu.c -o $@
+
+ipc-wake-stress: $(BUILD_DIR)/ipc_wake_fuzz
+	$(BUILD_DIR)/ipc_wake_fuzz
+
+ipc-wake-fuzz: $(BUILD_DIR)/ipc_wake_fuzz_libfuzzer
+	$(BUILD_DIR)/ipc_wake_fuzz_libfuzzer -runs=5000000 -timeout=30 -max_len=64
 
 clean:
 	rm -rf $(BUILD_DIR)

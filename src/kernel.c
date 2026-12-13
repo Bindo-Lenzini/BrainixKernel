@@ -116,15 +116,12 @@ static uint32_t rx_tail = 0;
 static spinlock_t uart_rx_lock = SPINLOCK_INIT;
 
 // The UART interrupt produces bytes; the console task may consume on any CPU.
-static void rx_push(uint8_t b) {
-    spinlock_irq_state_t irq_state =
-        spinlock_lock_irqsave(&uart_rx_lock);
+static void rx_push_unlocked(uint8_t b) {
     uint32_t next = (rx_head + 1) % RX_BUF_SIZE;
     if (next != rx_tail) {
         rx_buf[rx_head] = b;
         rx_head = next;
     }
-    spinlock_unlock_irqrestore(&uart_rx_lock, irq_state);
 }
 
 int uart_rx_pop(uint8_t *out) {
@@ -140,11 +137,22 @@ int uart_rx_pop(uint8_t *out) {
     spinlock_unlock_irqrestore(&uart_rx_lock, irq_state);
     return 1;
 }
-static void uart_drain_rx(void) {
+
+// Returns non-zero if at least one RX byte was drained into the software ring.
+// The whole drain is serialized under uart_rx_lock: the UART receive interrupt
+// (CPU0) and the timer safety-net drain (any CPU) can run concurrently on
+// different cores, and an unserialized FR-check/DR-read sequence could read an
+// empty FIFO and push a garbage byte into the software ring.
+static int uart_drain_rx(void) {
+    int drained = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&uart_rx_lock);
     while (!(*UART0_FR & UART_FR_RXFE)) {
         uint8_t b = (uint8_t)(*UART0_DR & 0xFF);
-        rx_push(b);
+        rx_push_unlocked(b);
+        drained = 1;
     }
+    spinlock_unlock_irqrestore(&uart_rx_lock, irq_state);
+    return drained;
 }
 static void uart_init_rx(void) { *UART0_IMSC = UART_RXIM | UART_RTIM; dsb_sy(); }
 void panic(const char *msg) {
@@ -599,22 +607,49 @@ uint64_t irq_handler(uint64_t sp) {
 
     // SGIs are per-CPU IPIs: currently reschedule requests from other cores.
     if (irq < 16) {
-        if (irq == SMP_SGI_RESCHEDULE && !in_syscall) do_switch = 1;
+        if (irq == SMP_SGI_RESCHEDULE) {
+            if (!in_syscall) {
+                do_switch = 1;
+            } else {
+                // A reschedule request that lands while this CPU is inside a
+                // user syscall cannot switch immediately (frame nesting).
+                // Remember it; the syscall exit path honors it instead of
+                // dropping it.
+                cpu_local_t *c = cpu_local();
+                if (c) c->resched_pending = 1;
+#ifdef SMP_TRACE
+                uart_puts("[tr:ipi] resched IPI deferred (in_syscall) cpu=");
+                uart_putu((uint64_t)cpu);
+                uart_puts("\n");
+#endif
+            }
+        }
     }
 
     if (irq == UART_IRQ) {
         uart_drain_rx();
         *UART0_ICR = UART_RXIC | UART_RTIC;
         dsb_sy();
-        sched_wake_blocked();
+        // A received byte may have made a blocked task (console-in) runnable.
+        // Reschedule the current CPU now instead of letting it sleep on WFI
+        // until the next timer tick; the woken task must be able to consume
+        // the byte that caused the interrupt.
+        if (sched_wake_blocked() && !in_syscall) do_switch = 1;
     }
 
     if (irq == TIMER_IRQ) {
         timer_set(timer_hz / 60);
-        if (cpu == 0) {
-            uart_drain_rx();
-            tick_count++;
+        // The UART receive interrupt is level-sensitive: if the FIFO is
+        // drained before the GIC samples the IRQ line, the UART IRQ (which is
+        // the task wake-up) can be missed entirely. That window is not tied to
+        // CPU0: a byte can land while CPU0 is busy or has IRQs masked, so the
+        // drain+wake safety net runs on EVERY CPU (serialized by uart_rx_lock).
+        // This guarantees a received byte is never slept through even if CPU0
+        // cannot service the UART interrupt promptly.
+        if (uart_drain_rx()) {
+            if (sched_wake_blocked() && !in_syscall) do_switch = 1;
         }
+        if (cpu == 0) tick_count++;
         // UI callbacks can perform disk I/O, so defer them during syscalls.
         if (cpu == 0 && !in_syscall) {
             kbd_poll();
