@@ -59,12 +59,33 @@ static task_t *alloc_task(const char *name,
     t->cred = cred_alloc_unprivileged();
     if (!t->cred) { kfree(t); return 0; }
 
+    t->cspace = (cspace_t *)kmalloc(sizeof(cspace_t));
+    if (!t->cspace) { cred_free(t->cred); kfree(t); return 0; }
+    cspace_init(t->cspace);
+
     uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
     uint8_t *kstack_kva = (uint8_t *)phys_alloc_pages(kpages);
-    if (!kstack_kva) { cred_free(t->cred); kfree(t); return 0; }
+    if (!kstack_kva) {
+        cred_free(t->cred);
+        cspace_destroy(t->cspace);
+        kfree(t->cspace);
+        kfree(t);
+        return 0;
+    }
 
     copy_name(t, name);
     t->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
+    // Bootstrap the CSpace with a root authority capability for this task (the
+    // task itself). User tasks may only derive attenuated capabilities from it
+    // or revoke their own; they cannot mint arbitrary capabilities.
+    {
+        uint32_t self_idx = 0;
+        if (cspace_insert(t->cspace, CAP_TYPE_SERVICE, t->id, CAP_RIGHT_ALL,
+                          &self_idx) != 0) {
+            // Degenerate but safe: an empty CSpace simply denies all capability
+            // operations for this task.
+        }
+    }
     t->state      = TASK_READY;
     t->next       = 0;
     t->to_window  = 0;
@@ -181,6 +202,11 @@ void task_destroy(task_t *t) {
         mmu_release_asid(t->asid);
     }
     cred_free(t->cred);
+    if (t->cspace) {
+        cspace_destroy(t->cspace);
+        kfree(t->cspace);
+        t->cspace = 0;
+    }
     if (t->kstack_base) {
         uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
         for (uint64_t i = 0; i < kpages; i++) {
@@ -476,6 +502,15 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
         return 0;
     }
 
+    child->cspace = (cspace_t *)kmalloc(sizeof(cspace_t));
+    if (!child->cspace) {
+        cred_free(child->cred);
+        for (uint64_t i = 0; i < kpages; i++) phys_free_page(kstack + i * PAGE_SIZE);
+        kfree(child);
+        return 0;
+    }
+    cspace_init(child->cspace);
+
     // 2. Явное копирование только нужных полей
     child->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
     child->state      = TASK_READY;
@@ -510,11 +545,30 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
                     if (child->fds[j].used) task_fd_release(&child->fds[j]);
                 }
                 cred_free(child->cred);
+                if (child->cspace) {
+                    cspace_destroy(child->cspace);
+                    kfree(child->cspace);
+                }
                 for (uint64_t j = 0; j < kpages; j++) phys_free_page(kstack + j * PAGE_SIZE);
                 kfree(child);
                 return 0;
             }
         }
+    }
+
+    // 3b. Клон CSpace: независимая копия capabilities (никаких связей с
+    //     родителем — отзыв в родителе не задевает ребёнка).
+    if (parent->cspace &&
+        cspace_copy(child->cspace, parent->cspace) != 0) {
+        for (int j = 0; j < TASK_MAX_FDS; j++) {
+            if (child->fds[j].used) task_fd_release(&child->fds[j]);
+        }
+        cred_free(child->cred);
+        cspace_destroy(child->cspace);
+        kfree(child->cspace);
+        for (uint64_t j = 0; j < kpages; j++) phys_free_page(kstack + j * PAGE_SIZE);
+        kfree(child);
+        return 0;
     }
 
     // 4. Копирование kernel-стека (фрейма)

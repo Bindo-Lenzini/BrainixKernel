@@ -78,6 +78,7 @@ C_SOURCES := \
     $(SRC_DIR)/elf.c \
     $(SRC_DIR)/task.c \
     $(SRC_DIR)/cred.c \
+    $(SRC_DIR)/cap.c \
     $(SRC_DIR)/cpu.c \
     $(SRC_DIR)/sched.c \
     $(SRC_DIR)/smp.c \
@@ -152,7 +153,7 @@ USER_OBJS_BASE := \
 USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
-        smp-wake-race smp-wake-fuzz
+        smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz
 
 all: $(KERNEL_BIN)
 
@@ -369,7 +370,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/socket_rx_test $(BUILD_DIR)/physmem_test \
            $(BUILD_DIR)/heap_test \
            $(BUILD_DIR)/net_input_test $(BUILD_DIR)/virtio_blk_test \
-           $(BUILD_DIR)/virtio_gpu_test
+           $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -383,6 +384,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/net_input_test
 	$(BUILD_DIR)/virtio_blk_test
 	$(BUILD_DIR)/virtio_gpu_test
+	$(BUILD_DIR)/cap_cspace_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
@@ -392,6 +394,34 @@ smp-wake-race: $(BUILD_DIR)/smp_wake_race
 
 smp-wake-fuzz: $(BUILD_DIR)/smp_wake_race_libfuzzer
 	$(BUILD_DIR)/smp_wake_race_libfuzzer -runs=5000000 -timeout=30 -max_len=64
+
+# Capability-space harness (src/cap.c + include/cap.h). Standalone mode runs
+# deterministic regressions (attenuation, revocation cascade, delete-with-
+# reparent, generation/use-after-revoke safety, fork-copy independence, bounds
+# and no-privilege-escalation) plus a multi-threaded concurrent stress, built
+# with -DSTANDALONE and run by `make cap-cspace-stress`. The default libFuzzer
+# target drives a single-threaded mint/derive/revoke/delete/lookup/copy state
+# machine and validates the CSpace invariants plus a snapshot oracle after
+# every step (ASan/UBSan) and is run by `make cap-cspace-fuzz`.
+$(BUILD_DIR)/cap_cspace_test: tests/cap_cspace_test.c $(SRC_DIR)/cap.c \
+                              include/cap.h include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/cap_cspace_test.c $(SRC_DIR)/cap.c -o $@
+
+$(BUILD_DIR)/cap_cspace_test_libfuzzer: tests/cap_cspace_test.c $(SRC_DIR)/cap.c \
+                              include/cap.h include/spinlock.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/cap_cspace_test.c $(SRC_DIR)/cap.c -o $@
+
+cap-cspace-stress: $(BUILD_DIR)/cap_cspace_test
+	$(BUILD_DIR)/cap_cspace_test
+
+cap-cspace-fuzz: $(BUILD_DIR)/cap_cspace_test_libfuzzer
+	$(BUILD_DIR)/cap_cspace_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation
@@ -441,6 +471,3 @@ clean:
 	rm -rf $(BUILD_DIR)
 	rm -f $(MEDIA_IMG)
 	rm -f $(NET_PCAP)
-
-build/cap.o: src/cap.c include/cap.h
-	$(CC) $(CFLAGS) -c $< -o $@

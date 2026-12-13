@@ -1,41 +1,129 @@
+// BrainixKernel — cap.h
+//
+// Strict capability model for per-task capability spaces (CSpace) with
+// derivation (attenuation), revocation cascade over the inheritance tree, and
+// generation-tagged slots for use-after-revoke safety.
+//
+// A capability grants a set of rights over an object. Capabilities are
+// minted by the kernel (cspace_insert) and handed to a task's CSpace. A task
+// may only derive *attenuated* children (child rights are a subset of the
+// parent's rights) and may only revoke capabilities it holds the CAP_RIGHT_REVOKE
+// right for. Revoking a capability transitively revokes every capability
+// derived from it in the same CSpace (the inheritance tree).
+//
+// The model is strictly monotonic: a derived capability can never grant rights
+// its parent does not already grant, so there is no privilege-escalation path
+// through derivation, and revocation always removes the whole descendant
+// subtree so no capability can outlive the authority that created it.
 #ifndef BRAINIX_CAP_H
 #define BRAINIX_CAP_H
 
 #include <stdint.h>
 #include "spinlock.h"
 
-// Базовые права (битовая маска)
-#define CAP_RIGHT_READ    (1 << 0)
-#define CAP_RIGHT_WRITE   (1 << 1)
-#define CAP_RIGHT_EXEC    (1 << 2)
-#define CAP_RIGHT_DERIVE  (1 << 3)
-#define CAP_RIGHT_REVOKE  (1 << 4)
+// Capability rights (bitmask). Rights are monotonic under derivation: a derived
+// capability can never hold a right its parent does not hold.
+#define CAP_RIGHT_READ     (1u << 0)  // may read the object
+#define CAP_RIGHT_WRITE    (1u << 1)  // may write the object
+#define CAP_RIGHT_EXEC     (1u << 2)  // may execute the object
+#define CAP_RIGHT_DERIVE   (1u << 3)  // may derive child capabilities
+#define CAP_RIGHT_REVOKE   (1u << 4)  // may revoke this capability
+#define CAP_RIGHT_DELEGATE (1u << 5)  // may transfer to another CSpace (future)
+#define CAP_RIGHT_ALL (CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXEC | \
+                       CAP_RIGHT_DERIVE | CAP_RIGHT_REVOKE | CAP_RIGHT_DELEGATE)
 
 typedef enum {
-    CAP_TYPE_NONE = 0,
-    CAP_TYPE_VMEM,
-    CAP_TYPE_PMEM,
-    CAP_TYPE_IRQ,
-    CAP_TYPE_IPC_END,
-    CAP_TYPE_VFS_NODE
+    CAP_TYPE_NONE = 0,   // free slot
+    CAP_TYPE_VMEM,       // virtual-memory region
+    CAP_TYPE_PMEM,       // physical-memory region
+    CAP_TYPE_IRQ,        // interrupt line
+    CAP_TYPE_IPC_END,    // IPC endpoint
+    CAP_TYPE_VFS_NODE,   // filesystem node
+    CAP_TYPE_SERVICE,    // generic service / task authority
 } cap_type_t;
 
+#define CAP_NO_SLOT (-1)
+#define CAP_INDEX_MAX 63
+
 typedef struct {
-    uint32_t rights;
-    uint32_t type;
-    uint64_t object_ptr;
-    uint32_t generation;
-    uint32_t _pad;
+    uint32_t rights;        // CAP_RIGHT_* bitmask; 0 only for a free slot
+    uint32_t type;          // cap_type_t; CAP_TYPE_NONE for a free slot
+    uint64_t object_ptr;    // opaque object reference (type-specific)
+    uint64_t generation;    // monotonic per-slot reuse counter (stale handles)
+    int32_t  parent;        // slot index of the deriving capability, CAP_NO_SLOT
+    int32_t  first_child;   // first derived child, CAP_NO_SLOT
+    int32_t  next_sibling;  // next sibling under the same parent, CAP_NO_SLOT
 } cap_t;
 
-#define CSPACE_SIZE 64
+#define CSPACE_SIZE 64       // must be <= 64 so the visited bitmap fits a u64
+#define CSPACE_BITMAP_MAX 64
+
 typedef struct {
     spinlock_t lock;
     cap_t caps[CSPACE_SIZE];
-    uint32_t used;
+    uint32_t used;          // number of live (non-free) capabilities
 } cspace_t;
 
-void cspace_init(cspace_t *cs);
-int cspace_alloc(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights, uint32_t *out_cindex);
+// A capability reference that survives slot reuse: index plus the generation
+// the slot had when the handle was taken. A handle is valid only if the slot
+// is still live AND still has the same generation.
+typedef struct {
+    uint32_t index;
+    uint64_t generation;
+} cap_handle_t;
 
-#endif
+void cspace_init(cspace_t *cs);
+void cspace_destroy(cspace_t *cs);
+
+// Mint a new root capability (no parent). Kernel-internal authority: user tasks
+// obtain capabilities only through derivation, so they can never exceed the
+// rights of the capability they derived from.
+// Returns 0 and stores the slot index in *out_index, or -1 on error.
+int cspace_insert(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights,
+                  uint32_t *out_index);
+
+// Derive a child capability with `rights` from `parent_index`. Requires the
+// parent to be live and to hold CAP_RIGHT_DERIVE, and `rights` to be a non-empty
+// subset of the parent's rights (attenuation). The child is linked into the
+// parent's inheritance subtree.
+// Returns 0 and stores the child slot index in *out_index, or -1 on error.
+int cap_derive(cspace_t *cs, uint32_t parent_index, uint32_t rights,
+               uint32_t *out_index);
+
+// Revoke the capability at `index` and every capability derived from it
+// (transitive cascade over the inheritance tree). If need_right is non-zero the
+// capability must additionally grant all of those rights (authorization).
+// Returns 0 on success, -1 on error (invalid index, missing right).
+int cap_revoke(cspace_t *cs, uint32_t index, uint32_t need_right);
+
+// Delete a single capability at `index` (not its descendants). Descendants are
+// reparented to the deleted capability's parent, so no live capability is
+// orphaned. If need_right is non-zero the capability must grant those rights.
+// Returns 0 on success, -1 on error.
+int cap_delete(cspace_t *cs, uint32_t index, uint32_t need_right);
+
+// Look up a live capability. Returns 0 and copies it into *out, or -1 if the
+// slot is free or out of range.
+int cap_lookup(cspace_t *cs, uint32_t index, cap_t *out);
+
+// Return 1 if the capability at `index` is live and grants all of `right`,
+// else 0.
+int cap_has_right(cspace_t *cs, uint32_t index, uint32_t right);
+
+// Return a handle for a live capability (for stale-detection), or 0 on error.
+int cap_handle(cspace_t *cs, uint32_t index, cap_handle_t *out);
+
+// Return 1 if `handle` still refers to a live capability (same index, same
+// generation, slot not free), else 0.
+int cap_handle_valid(cspace_t *cs, const cap_handle_t *handle);
+
+// Deep-copy a CSpace (fork). The destination receives an independent copy: the
+// copies carry no parent link into the source, so revocation in one CSpace
+// never leaks into the other. Returns 0 on success.
+int cspace_copy(cspace_t *dst, const cspace_t *src);
+
+// First child / next sibling traversal (kernel/tooling helpers).
+int32_t cap_first_child(cspace_t *cs, uint32_t index);
+int32_t cap_next_sibling(cspace_t *cs, int32_t index);
+
+#endif // BRAINIX_CAP_H

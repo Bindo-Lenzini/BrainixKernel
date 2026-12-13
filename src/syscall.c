@@ -1713,6 +1713,51 @@ static uint64_t sys_setgroups(int count, const gid_t *user_groups) {
         ? 0 : (uint64_t)-1;
 }
 
+// ---- Capability (CSpace) operations --------------------------------------
+//
+// Capability operations run against the calling task's own CSpace. The task
+// can only derive attenuated children (child rights must be a subset of the
+// parent's rights and the parent must grant CAP_RIGHT_DERIVE) and can only
+// revoke/delete capabilities it holds CAP_RIGHT_REVOKE for. There is no path
+// that mints new capabilities or widens rights, so a task can never exceed the
+// rights of the capabilities the kernel handed it.
+
+static uint64_t sys_cap_derive(uint64_t src, uint64_t rights) {
+    task_t *cur = sched_current();
+    // Reject out-of-range indexes on the full width before truncation so a
+    // large user value cannot wrap into a valid slot. Rights are validated as
+    // a full 64-bit value so a value with high bits set is rejected rather
+    // than silently truncated to a different (still valid) rights set.
+    if (!cur || !cur->cspace || src >= CSPACE_SIZE) return (uint64_t)-1;
+    if ((rights & ~(uint64_t)CAP_RIGHT_ALL) != 0) return (uint64_t)-1;
+    uint32_t out = 0;
+    if (cap_derive(cur->cspace, (uint32_t)src, (uint32_t)rights, &out) != 0)
+        return (uint64_t)-1;
+    return (uint64_t)out;
+}
+
+static uint64_t sys_cap_revoke(uint64_t idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
+    return cap_revoke(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE) == 0
+        ? 0 : (uint64_t)-1;
+}
+
+static uint64_t sys_cap_delete(uint64_t idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
+    return cap_delete(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE) == 0
+        ? 0 : (uint64_t)-1;
+}
+
+static uint64_t sys_cap_rights(uint64_t idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
+    cap_t c;
+    if (cap_lookup(cur->cspace, (uint32_t)idx, &c) != 0) return (uint64_t)-1;
+    return (uint64_t)c.rights;
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -1804,6 +1849,10 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_CHMOD)    ret = sys_chmod((const char *)a0, a1);
     if (nr == SYS_CHOWN)    ret = sys_chown((const char *)a0, a1, a2);
     if (nr == SYS_IPC_MAP)  ret = sys_ipc_map((int)a0, a1);
+    if (nr == SYS_CAP_DERIVE) ret = sys_cap_derive(a0, a1);
+    if (nr == SYS_CAP_REVOKE) ret = sys_cap_revoke(a0);
+    if (nr == SYS_CAP_DELETE) ret = sys_cap_delete(a0);
+    if (nr == SYS_CAP_RIGHTS) ret = sys_cap_rights(a0);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

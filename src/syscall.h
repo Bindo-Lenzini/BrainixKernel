@@ -47,6 +47,10 @@
 #define SYS_VFS_FD        41
 #define SYS_IPC_SEND_VFS  42
 #define SYS_IPC_RECV_VFS  43
+#define SYS_CAP_DERIVE    44
+#define SYS_CAP_REVOKE    45
+#define SYS_CAP_DELETE    46
+#define SYS_CAP_RIGHTS    47
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

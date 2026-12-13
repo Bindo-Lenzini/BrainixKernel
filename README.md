@@ -219,6 +219,31 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-14 — Capability CSpace model, attenuation, and cascade revocation
+
+- Implement a strict capability model with per-task CSpace tables
+  (`include/cap.h`, `src/cap.c`): capabilities carry a rights bitmask and
+  inheritance-tree links; minting is kernel-only, derivation is strictly
+  attenuating (a derived capability never widens the parent's rights), and
+  revoking a capability cascades to every capability derived from it.
+- Add generation-tagged slots so a stale capability handle taken before a
+  revoke never matches after the slot is reused (use-after-revoke safety), and
+  a single-capability delete that reparents descendants so no capability is
+  orphaned.
+- Wire the CSpace into the task lifecycle: every task is created with a CSpace
+  bootstrapped with a root authority capability, `fork` deep-copies it into an
+  independent CSpace, and task teardown frees it.
+- Add a capability syscall family (`cap_derive`/`cap_revoke`/`cap_delete`/
+  `cap_rights`) operating on the calling task's CSpace, making the capability
+  model the access authority instead of the classical `uid == 0` bypass.
+- Audit findings fixed: a CSpace leak on a task-create failure path and silent
+  64-to-32-bit truncation of a user-supplied rights value. The lock-order graph
+  stays acyclic (the CSpace lock is a leaf lock) and the concurrent stress
+  passes.
+- Host fuzzing: `cap-cspace-stress` (deterministic regressions plus an 8-thread
+  concurrent stress) and libFuzzer `cap-cspace-fuzz` (5,000,000 runs, 0
+  crashes/leaks) pass; `make host-test` passes 301 checks.
+
 ### 2026-12-13 — SMP wake-chain audit and host fuzzing
 
 - Serialize `uart_drain_rx()` under `uart_rx_lock` and drain the UART RX FIFO
@@ -660,7 +685,7 @@ precedence over the calendar.
 | Stage | Milestone | Target window | Status |
 | --- | --- | --- | --- |
 | 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026–early January 2027 | **In progress** — lock-order/task-lifecycle/wakeup audit complete; host fuzzing clean (smp-wake-race, sched-stress, libFuzzer 5M runs, 254 host-test PASS). AP scheduling still gated on confirming the residual console-wakeup hang under real QEMU smoke |
-| 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | Planned |
+| 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **In progress** — per-task CSpace, capability tokens, attenuation, and cascade revocation implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 301 host-test PASS). Routing existing IPC/VFS/syscall authorization through the CSpace remains |
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | Planned |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | Planned |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | Planned |
