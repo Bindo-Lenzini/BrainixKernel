@@ -1721,8 +1721,17 @@ uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t a2  = f[2];
     uint64_t a3  = f[3];
     uint64_t a4  = f[4];
+    uint64_t wait_generation = sched_wait_generation();
     if (nr == SYS_EXIT)    return do_exit(a0, sp);
-    if (nr == SYS_YIELD)   return sched_yield_from_frame(sp);
+    if (nr == SYS_YIELD) {
+        // Unlike blocking syscalls, yield resumes after the SVC instruction.
+        // Clear in_syscall now so the task is preemptible as soon as it
+        // returns to EL0, and supply the POSIX return value.
+        f[0] = 0;
+        task_t *cur = sched_current();
+        if (cur) cur->in_syscall = 0;
+        return sched_yield_from_frame(sp);
+    }
     if (nr == SYS_FORK)    return sys_fork(sp);
     if (nr == SYS_EXEC) {
         uint64_t exec_result = sys_exec(sp, (const char *)a0,
@@ -1815,8 +1824,12 @@ uint64_t syscall_dispatch(uint64_t sp) {
                                   cur->console_server;
     if (block_ipc || block_console_read || block_console_write ||
         block_console_uart_read) {
-        uint64_t next_sp = sched_block_retry(sp);
-        if (next_sp == sp) f[0] = ret;
+        uint64_t saved_elr = f[0x100 / 8];
+        uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
+        // If the scheduler rewound ELR to re-run the syscall after a wake
+        // race, leave x0 (the first argument) untouched. Writing the EAGAIN
+        // result there would make the retry use the return value as fd.
+        if (next_sp == sp && f[0x100 / 8] == saved_elr) f[0] = ret;
         return next_sp;
     }
     f[0] = ret;

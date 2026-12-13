@@ -14,7 +14,7 @@ NET_PCAP   := net.pcap
 CC      := clang
 LD      := ld.lld
 HOSTCC ?= cc
-OBJCOPY ?= /opt/homebrew/opt/llvm/bin/llvm-objcopy
+OBJCOPY ?= llvm-objcopy
 QEMU    := qemu-system-aarch64
 PYTHON  := python3
 SMP_CPUS ?= 4
@@ -72,6 +72,7 @@ C_SOURCES := \
     $(SRC_DIR)/elf.c \
     $(SRC_DIR)/task.c \
     $(SRC_DIR)/cred.c \
+    $(SRC_DIR)/cpu.c \
     $(SRC_DIR)/sched.c \
     $(SRC_DIR)/smp.c \
     $(SRC_DIR)/syscall.c \
@@ -227,9 +228,12 @@ smoke: $(KERNEL_BIN) $(DISK_IMG)
 	sh $(SCRIPTS)/smoke.sh --qemu "$(QEMU)" --kernel "$(KERNEL_BIN)" \
 	    --disk "$(DISK_IMG)" --serial-log "$(BUILD_DIR)/smoke-serial.log"
 
-$(BUILD_DIR)/elf_test: tests/elf_test.c $(SRC_DIR)/elf.c $(SRC_DIR)/elf.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
-	    tests/elf_test.c $(SRC_DIR)/elf.c -o $@
+$(BUILD_DIR)/elf_test: tests/elf_test.c $(SRC_DIR)/elf.c $(SRC_DIR)/elf.h \
+                       $(SRC_DIR)/cpu.c $(SRC_DIR)/cpu.h \
+                       $(SRC_DIR)/smp_defs.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DCPU_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/elf_test.c $(SRC_DIR)/elf.c $(SRC_DIR)/cpu.c -o $@
 
 $(BUILD_DIR)/bkfs_test: tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c \
                         $(SRC_DIR)/bkfs.h $(SRC_DIR)/blk.h $(SRC_DIR)/cred.h \
@@ -239,10 +243,13 @@ $(BUILD_DIR)/bkfs_test: tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c \
 
 $(BUILD_DIR)/sched_test: tests/sched_test.c $(SRC_DIR)/sched.c \
                          $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
-                         $(SRC_DIR)/smp.h $(SRC_DIR)/spinlock.h \
+                         $(SRC_DIR)/smp.h $(SRC_DIR)/smp_defs.h \
+                         $(SRC_DIR)/cpu.c $(SRC_DIR)/cpu.h \
+                         $(SRC_DIR)/spinlock.h \
                          include/spinlock.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -DSCHED_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
-	    tests/sched_test.c $(SRC_DIR)/sched.c -o $@
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread \
+	    -DSCHED_HOST_TEST -DCPU_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
+	    tests/sched_test.c $(SRC_DIR)/sched.c $(SRC_DIR)/cpu.c -o $@
 
 $(BUILD_DIR)/mmu_cow_test: tests/mmu_cow_test.c $(SRC_DIR)/mmu.c \
                            $(SRC_DIR)/mmu.h $(SRC_DIR)/physmem.h | $(BUILD_DIR)

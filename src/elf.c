@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "elf.h"
 #include "mmu.h"
-#include "smp.h"
+#include "cpu.h"
 
 #define EI_NIDENT 16
 
@@ -46,16 +46,11 @@ typedef struct __attribute__((packed)) {
 #define ELFDATA2LSB      1
 
 // Последняя ошибка.
-static char g_elf_err[SMP_MAX_CPUS][100];
+static char g_elf_err[CPU_MAX_CPUS][100];
 
 static uint32_t elf_error_cpu(void) {
-#if defined(__aarch64__) && defined(__STDC_HOSTED__) && !__STDC_HOSTED__
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    uint32_t cpu_id = (uint32_t)(mpidr & 0xFFu);
-    if (cpu_id < SMP_MAX_CPUS) return cpu_id;
-#endif
-    return 0;
+    uint32_t id = cpu_id();
+    return id < CPU_MAX_CPUS ? id : 0;
 }
 
 static void set_err(const char *s) {

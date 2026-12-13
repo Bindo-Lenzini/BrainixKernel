@@ -1,14 +1,11 @@
 // BrainixKernel — uaccess.S
 // Ассемблерные хелперы для безопасного копирования kernel<->user.
+// Recovery state живёт в cpu_local_t и адресуется через TPIDR_EL1.
 
 .section .text
 
 .global copy_from_user
 .global copy_to_user
-.global __uaccess_recovery_elr
-.global __uaccess_active
-.global __uaccess_start
-.global __uaccess_end
 
 // int copy_from_user(void *dst, const void *user_src, uint64_t len)
 copy_from_user:
@@ -34,19 +31,10 @@ copy_from_user:
     mov x21, x2
     bl mmu_pan_off
 
-    adr x9, .Lcff_recovery
-    adr x10, __uaccess_recovery_elr
-    str x9, [x10]
-
-    adr x10, __uaccess_start
-    str x20, [x10]
-    add x9, x20, x21
-    adr x10, __uaccess_end
-    str x9, [x10]
-
-    adr x10, __uaccess_active
-    mov x9, #1
-    str x9, [x10]
+    mov x0, x20
+    add x1, x20, x21
+    adr x2, .Lcff_recovery
+    bl uaccess_begin
 
     mov x9, #0
 .Lcff_loop:
@@ -59,15 +47,13 @@ copy_from_user:
 
 .Lcff_done:
     bl mmu_pan_on
-    adr x10, __uaccess_active
-    str xzr, [x10]
+    bl uaccess_end
     mov x0, #0
     b .Lcff_epilogue
 
 .Lcff_recovery:
     bl mmu_pan_on
-    adr x10, __uaccess_active
-    str xzr, [x10]
+    bl uaccess_end
     mov x0, #-1
 
 .Lcff_epilogue:
@@ -111,19 +97,10 @@ copy_to_user:
     mov x21, x2
     bl mmu_pan_off
 
-    adr x9, .Lctu_recovery
-    adr x10, __uaccess_recovery_elr
-    str x9, [x10]
-
-    adr x10, __uaccess_start
-    str x19, [x10]
-    add x9, x19, x21
-    adr x10, __uaccess_end
-    str x9, [x10]
-
-    adr x10, __uaccess_active
-    mov x9, #1
-    str x9, [x10]
+    mov x0, x19
+    add x1, x19, x21
+    adr x2, .Lctu_recovery
+    bl uaccess_begin
 
     mov x9, #0
 .Lctu_loop:
@@ -136,15 +113,13 @@ copy_to_user:
 
 .Lctu_done:
     bl mmu_pan_on
-    adr x10, __uaccess_active
-    str xzr, [x10]
+    bl uaccess_end
     mov x0, #0
     b .Lctu_epilogue
 
 .Lctu_recovery:
     bl mmu_pan_on
-    adr x10, __uaccess_active
-    str xzr, [x10]
+    bl uaccess_end
     mov x0, #-1
 
 .Lctu_epilogue:
@@ -163,21 +138,3 @@ copy_to_user:
 .Lctu_bad_range:
     mov x0, #-1
     ret
-
-.section .data
-.align 3
-.global __uaccess_recovery_elr
-__uaccess_recovery_elr:
-    .quad 0
-
-.global __uaccess_active
-__uaccess_active:
-    .quad 0
-
-.global __uaccess_start
-__uaccess_start:
-    .quad 0
-
-.global __uaccess_end
-__uaccess_end:
-    .quad 0

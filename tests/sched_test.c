@@ -4,8 +4,8 @@
 #include <pthread.h>
 #include "sched.h"
 #include "mmu.h"
+#include "cpu.h"
 
-volatile int g_in_syscall[4];
 extern void sched_test_set_cpu_id(uint32_t cpu_id);
 
 static jmp_buf scheduler_start;
@@ -96,7 +96,14 @@ int main(void) {
     task_t child = {.id = 3, .state = TASK_READY, .parent_id = 2};
     task_t outsider = {.id = 4, .state = TASK_READY};
     task_t dead = {.id = 5, .state = TASK_DEAD};
+    task_t idle0 = {.id = 100, .state = TASK_READY, .sp_saved = 0x7000};
+    task_t idle1 = {.id = 101, .state = TASK_READY, .sp_saved = 0x7100};
     int passed = 1;
+
+    sched_test_set_cpu_id(0);
+    cpu_by_id(0)->idle = &idle0;
+    cpu_by_id(1)->idle = &idle1;
+    cpu_by_id(1)->sched_active = 1;
 
     task_t service_roles = {
         .console_server = 1,
@@ -132,7 +139,7 @@ int main(void) {
     passed &= check(child.parent_id == 0,
                     "orphan falls back to kernel ownership without a reaper");
 
-    task_t orphan = {.id = 10, .state = TASK_DEAD};
+    task_t orphan = {.id = 10, .state = TASK_DEAD, .switched_out = 1};
     task_t adopted = {.id = 11, .state = TASK_READY, .parent_id = 10};
     sched_add(&orphan);
     sched_add(&adopted);
@@ -148,9 +155,10 @@ int main(void) {
                     "dead orphan is retained outside syscall scheduling");
 
     destroy_reenters_scheduler = 1;
-    g_in_syscall[0] = 1;
+    task_t *syscall_prev = sched_current();
+    syscall_prev->in_syscall = 1;
     (void)sched_yield_from_frame(0x2000);
-    g_in_syscall[0] = 0;
+    syscall_prev->in_syscall = 0;
     destroy_reenters_scheduler = 0;
     passed &= check(!task_is_scheduled(&orphan) &&
                     destroyed_task_count == 1 &&
@@ -187,13 +195,15 @@ int main(void) {
     uint64_t idle_frame[0x120 / sizeof(uint64_t)] = {0};
     idle_frame[0x100 / sizeof(uint64_t)] = 0x2004;
     uint64_t idle_sp = (uint64_t)idle_frame;
-    passed &= check(sched_block_retry(idle_sp) == idle_sp &&
-                    idle_frame[0x100 / sizeof(uint64_t)] == 0x2004 &&
-                    current->state == TASK_RUNNING,
-                    "blocking falls back without corrupting frame when no peer is runnable");
+    uint64_t idle_ret = sched_block_retry(idle_sp);
+    passed &= check(idle_ret == idle0.sp_saved &&
+                    idle_frame[0x100 / sizeof(uint64_t)] == 0x2000 &&
+                    current->state == TASK_BLOCKED &&
+                    sched_current() == &idle0,
+                    "blocking with no peer switches to the per-CPU idle task");
     sched_wake_blocked();
-    passed &= check(current->state == TASK_RUNNING,
-                    "scheduler lock is released after a no-peer yield");
+    passed &= check(current->state == TASK_READY,
+                    "scheduler lock is released after an idle fallback yield");
 
     parent.sp_saved = 0x3030;
     sched_test_set_cpu_id(1);
@@ -237,6 +247,7 @@ int main(void) {
     passed &= check(sched_wait_child(init.id, 20, &child_exit_code) == 0,
                     "wait reports a live child as pending");
     waiting_child.state = TASK_DEAD;
+    waiting_child.switched_out = 1;
     waiting_child.exit_code = 77;
     destroy_reenters_scheduler = 1;
     int wait_result = sched_wait_child(init.id, 20, &child_exit_code);

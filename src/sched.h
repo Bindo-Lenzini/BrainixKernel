@@ -12,6 +12,9 @@ void sched_mark_current_dead(uint64_t exit_code);
 int sched_wait_child(uint64_t parent_id, int64_t child_id,
                      uint64_t *out_exit_code);
 void sched_start(void);
+int sched_init_idle_tasks(void);
+uint64_t sched_wait_generation(void);
+uint64_t sched_block_retry_gen(uint64_t sp, uint64_t generation);
 uint64_t sched_yield_from_frame(uint64_t sp);
 uint64_t sched_block_retry(uint64_t sp);
 task_t *sched_current(void);

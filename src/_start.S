@@ -26,6 +26,8 @@
 //   br  x1
 // без перезагрузки x1 после последнего PUTCH.
 
+#include "smp_defs.h"
+
 .section .boot.head, "ax"
 .global _start
 .global exception_vectors
@@ -139,16 +141,16 @@ el1_boot:
     ldr x0, =high_entry
     br  x0
 
-// PSCI starts secondaries here with the CPU affinity value in x0. Each CPU
-// uses a private boot stack, installs the kernel mapping, and initializes
-// its local interrupt interface before parking with interrupts masked.
+// PSCI starts secondaries here with the dense logical CPU ID in x0 (the
+// MPIDR affinity is passed separately as the PSCI target). Each CPU uses a
+// private boot stack selected by logical ID and installs the kernel mapping.
 .section .boot.text, "ax"
 .align 4
 .global smp_secondary_entry
 smp_secondary_entry:
     msr daifset, #0xF
     msr spsel, #1
-    cmp x0, #4
+    cmp x0, #SMP_MAX_CPUS
     b.hs smp_secondary_park
 
     mov  x19, x0
@@ -215,7 +217,7 @@ boot_stack_top:
 .align 12
 .global smp_secondary_stacks
 smp_secondary_stacks:
-    .skip 4096 * 4
+    .skip 4096 * SMP_MAX_CPUS
 
 // ============================================================
 // Boot data: page tables.
@@ -243,11 +245,6 @@ boot_l1:
     .rept 508
     .quad 0
     .endr
-
-.align 2
-.global smp_boot_status
-smp_boot_status:
-    .word 0, 0, 0, 0
 
 // ============================================================
 // Main kernel: .text (VMA = high).
@@ -344,5 +341,24 @@ vec_serror:
 
 jump_to_frame:
     mov sp, x0
+    RESTORE_FULL_FRAME
+    eret
+
+// ============================================================
+// sched_switch_to(next_sp, lock_state, reap_list)
+//
+// Called by the scheduler after the incoming task has been marked current.
+// SP is switched to the incoming task's exception frame *before* sched_lock
+// is released, so the outgoing task cannot start running on another CPU
+// while this CPU is still using its kernel stack. The tail runs on the
+// incoming stack and releases the lock / destroys deferred zombies.
+// ============================================================
+.global sched_switch_to
+.extern sched_switch_tail
+sched_switch_to:
+    mov sp, x0
+    mov x0, x1
+    mov x1, x2
+    bl  sched_switch_tail
     RESTORE_FULL_FRAME
     eret

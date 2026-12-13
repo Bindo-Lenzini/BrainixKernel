@@ -85,6 +85,13 @@ typedef struct task {
     uint64_t      heap_end;
     uint64_t      parent_id;
     uint64_t      exit_code;
+    // Non-zero while the task is executing a syscall. Kept per task (not per
+    // CPU) so blocking syscalls and per-CPU idle tasks cannot inherit it.
+    volatile int  in_syscall;
+    // Set by the CPU that actually switched away from this task. Until then
+    // the task may still be using its kernel stack, so another CPU must not
+    // reap/free it (SMP exit/free race).
+    volatile int  switched_out;
     task_fd_t     fds[TASK_MAX_FDS];
     struct cred  *cred;
 } task_t;

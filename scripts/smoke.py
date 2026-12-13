@@ -20,7 +20,7 @@ CONSOLE_SERVER_READY = b"BRAINIX_CONSOLE_SERVER_READY"
 USER_SHELL_READY = b"Brainix user-shell v0.4"
 GUEST_SECURITY_OK = b"BRAINIX_GUEST_SECURITY_OK"
 GUEST_SECURITY_FAIL = b"BRAINIX_GUEST_SECURITY_FAIL"
-SMP_BOOT_OK = b"BRAINIX_SMP_BOOT_OK: online=4 parked=3"
+SMP_BOOT_OK = b"BRAINIX_SMP_BOOT_OK: online=4 sched=1"
 
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when

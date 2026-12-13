@@ -7,37 +7,56 @@
 #include "task.h"
 #include "mmu.h"
 #include "spinlock.h"
+#include "cpu.h"
 #include "smp.h"
+
+#ifndef SCHED_HOST_TEST
+extern void uart_puts(const char *s);
+extern void uart_putu(uint64_t v);
+extern void uart_puthex(uint64_t v);
+static void sched_bad_stack(const char *where, const task_t *t, uint64_t sp) {
+    uart_puts("\n[sched bad stack] "); uart_puts(where);
+    uart_puts(" task="); uart_puts(t ? t->name : "?");
+    uart_puts(" id="); uart_putu(t ? t->id : 0);
+    uart_puts(" sp="); uart_puthex(sp);
+    uart_puts(" kbase="); uart_puthex(t ? t->kstack_base : 0);
+    uart_puts(" current=");
+    uart_puthex((uint64_t)(uintptr_t)(t ? t->sp_saved : 0));
+    uart_puts("\n[halted]\n");
+    for (;;) __asm__ volatile("wfe");
+}
+#define SCHED_CHECK_STACK(where, t, sp) do { \
+    uint64_t __sp = (sp); \
+    uint64_t __base = (t) ? (t)->kstack_base : 0; \
+    if (!(t) || !__base || __sp < __base || \
+        __sp > __base + TASK_STACK_SIZE - 0x120) \
+        sched_bad_stack(where, (t), __sp); \
+} while (0)
+#else
+#define SCHED_CHECK_STACK(where, t, sp) ((void)0)
+#endif
 
 static spinlock_t sched_lock = SPINLOCK_INIT;
 
 
 static task_t *g_head = 0;
-static task_t *g_current[SMP_MAX_CPUS];
 static uint64_t g_reaper_id;
-extern volatile int g_in_syscall[SMP_MAX_CPUS];
+// Incremented whenever blocked tasks may have become runnable. A task that is
+// about to block compares its snapshot with this value: if an event arrived
+// between the failed syscall and the block, the syscall is retried instead of
+// sleeping through a lost wakeup (possible now that events come from APs).
+static uint64_t g_wake_generation;
 
 #ifdef SCHED_HOST_TEST
-static _Thread_local uint32_t g_test_cpu_id;
-
 void sched_test_set_cpu_id(uint32_t cpu_id) {
-    g_test_cpu_id = cpu_id;
+    cpu_test_set_id(cpu_id);
 }
 #endif
-
-static inline int get_cpu_id(void) {
-#ifdef SCHED_HOST_TEST
-    return (int)g_test_cpu_id;
-#else
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    return (int)(mpidr & 0xFF);
-#endif
-}
 
 static int task_is_current_unlocked(const task_t *task) {
-    for (uint32_t i = 0; i < SMP_MAX_CPUS; i++) {
-        if (g_current[i] == task) return 1;
+    for (uint32_t i = 0; i < cpu_count(); i++) {
+        cpu_local_t *cpu = cpu_by_id(i);
+        if (cpu && cpu->current == task) return 1;
     }
     return 0;
 }
@@ -60,6 +79,9 @@ void sched_add(task_t *t) {
         g_head = t;
         t->next = t;
         spinlock_unlock_irqrestore(&sched_lock, irq_state);
+#ifndef SCHED_HOST_TEST
+        smp_reschedule_others();
+#endif
         return;
     }
 
@@ -68,6 +90,9 @@ void sched_add(task_t *t) {
     p->next = t;
     t->next = g_head;
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
+#ifndef SCHED_HOST_TEST
+    smp_reschedule_others();
+#endif
 }
 
 static int sched_remove_unlocked(task_t *t) {
@@ -135,11 +160,11 @@ void sched_reparent_children(uint64_t parent_id) {
 }
 
 void sched_mark_current_dead(uint64_t exit_code) {
-    int cpu_id = get_cpu_id();
-    if (cpu_id < 0 || cpu_id >= SMP_MAX_CPUS) return;
+    cpu_local_t *cpu = cpu_local();
+    if (!cpu || cpu->id >= cpu_count()) return;
 
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
-    task_t *current = g_current[cpu_id];
+    task_t *current = cpu->current;
     if (current && current->state != TASK_DEAD &&
         current->state != TASK_REAPED) {
         current->exit_code = exit_code;
@@ -161,9 +186,10 @@ int sched_wait_child(uint64_t parent_id, int64_t child_id,
         do {
             if (p->parent_id == parent_id &&
                 (child_id == -1 || (uint64_t)child_id == p->id)) {
-                if (p->state == TASK_DEAD &&
+                if (p->state == TASK_DEAD && p->switched_out &&
                     !task_is_current_unlocked(p) &&
                     sched_remove_unlocked(p)) {
+                    p->state = TASK_REAPED;
                     *out_exit_code = p->exit_code;
                     sched_reparent_children_unlocked(p->id);
                     reaped = p;
@@ -192,10 +218,12 @@ static task_t *reap_dead_orphans_unlocked(task_t *exclude) {
     task_t *p = g_head;
     for (uint64_t i = 0; i < count && g_head; i++) {
         task_t *next = p->next;
-        if (p != exclude && !task_is_current_unlocked(p) &&
+        if (p != exclude && p->switched_out &&
+            !task_is_current_unlocked(p) &&
             p->state == TASK_DEAD && p->parent_id == 0) {
             sched_reparent_children_unlocked(p->id);
             if (sched_remove_unlocked(p)) {
+                p->state = TASK_REAPED;
                 p->next = reap_list;
                 reap_list = p;
             }
@@ -214,29 +242,79 @@ static void destroy_reaped_tasks(task_t *reap_list) {
     }
 }
 
-static task_t *pick_next(task_t *current) {
-    if (!g_head) return 0;
+#ifndef SCHED_HOST_TEST
+// sched_switch_to() moves SP to the incoming task's frame and only then calls
+// this tail, so the outgoing task can never be scheduled on another CPU while
+// this CPU is still unwinding on its kernel stack. IRQs stay masked from the
+// scheduler lock until the restored frame is eret'ed.
+extern void sched_switch_to(uint64_t next_sp, uint64_t lock_state,
+                            task_t *reap_list) __attribute__((noreturn));
 
-    task_t *start = current ? current->next : g_head;
-    task_t *p = start;
-    do {
-        if (p->state == TASK_READY && !task_is_current_unlocked(p)) return p;
-        p = p->next;
-    } while (p != start);
+void sched_switch_tail(uint64_t lock_state, task_t *reap_list) {
+    (void)lock_state;
+    spinlock_unlock(&sched_lock);
+    destroy_reaped_tasks(reap_list);
+}
+#endif
 
-    return current && current->state == TASK_RUNNING ? current : 0;
+// Pick the next runnable task. The per-CPU idle task is the fallback and is
+// never part of the global run queue. DEAD/REAPED frames are never returned
+// to an exception handler (H-1): the idle task takes over instead.
+static task_t *pick_next_unlocked(task_t *current) {
+    cpu_local_t *cpu = cpu_local();
+    task_t *idle = cpu ? cpu->idle : 0;
+    task_t *start = g_head;
+    if (g_head && current && current != idle) start = current->next;
+
+    if (g_head) {
+        task_t *p = start;
+        do {
+            if (p->state == TASK_READY && !task_is_current_unlocked(p))
+                return p;
+            p = p->next;
+        } while (p != start);
+    }
+
+    if (current && current->state == TASK_RUNNING) return current;
+
+    if (idle && idle->state != TASK_DEAD && idle->state != TASK_REAPED &&
+        !task_is_current_unlocked(idle)) {
+        return idle;
+    }
+    return 0;
 }
 
 uint64_t sched_yield_from_frame(uint64_t sp) {
-    int cpu_id = get_cpu_id();
-    if (cpu_id < 0 || cpu_id >= SMP_MAX_CPUS) return sp;
+    cpu_local_t *cpu = cpu_local();
+    if (!cpu || cpu->id >= cpu_count()) return sp;
+    // Timer IRQs can arrive before sched_start() has installed the first
+    // task frame. Until the CPU explicitly enters the scheduler, keep
+    // returning the interrupted frame (no idle preemption during boot).
+    if (!cpu->sched_active) return sp;
 
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
-    task_t *prev = g_current[cpu_id];
+    task_t *prev = cpu->current;
     task_t *reap_list = 0;
-    if (cpu_id < SMP_MAX_CPUS && g_in_syscall[cpu_id])
+
+    // Finalize the task we switched away from on this CPU's previous
+    // scheduler entry. We are now running on a different kernel stack, so the
+    // old stack is no longer in use and the task may be destroyed.
+    task_t *retired = cpu->retired;
+    if (retired) {
+        cpu->retired = 0;
+        retired->switched_out = 1;
+        if (retired->parent_id == 0) {
+            sched_reparent_children_unlocked(retired->id);
+            if (sched_remove_unlocked(retired)) {
+                retired->state = TASK_REAPED;
+                retired->next = reap_list;
+                reap_list = retired;
+            }
+        }
+    } else if (prev && prev->in_syscall) {
         reap_list = reap_dead_orphans_unlocked(prev);
-    task_t *next = pick_next(prev);
+    }
+    task_t *next = pick_next_unlocked(prev);
     if (!next) {
         spinlock_unlock_irqrestore(&sched_lock, irq_state);
         destroy_reaped_tasks(reap_list);
@@ -249,12 +327,19 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
         return sp;
     }
 
+    task_t *retire = 0;
     if (prev) {
-        prev->sp_saved = sp;
-        if (prev->state == TASK_RUNNING) prev->state = TASK_READY;
+        if (prev->state == TASK_DEAD || prev->state == TASK_REAPED) {
+            retire = prev;
+        } else {
+            SCHED_CHECK_STACK("save", prev, sp);
+            prev->sp_saved = sp;
+            if (prev->state == TASK_RUNNING) prev->state = TASK_READY;
+        }
     }
-    g_current[cpu_id] = next;
+    cpu->current = next;
     next->state = TASK_RUNNING;
+    if (retire) cpu->retired = retire;
 
 
     // Переключение TTBR0 с ASID. Без TLB flush: записи предыдущей
@@ -266,22 +351,48 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
     }
 
     uint64_t next_sp = next->sp_saved;
+    SCHED_CHECK_STACK("restore", next, next_sp);
+#ifndef SCHED_HOST_TEST
+    // The outgoing task must not be runnable on another CPU while this CPU is
+    // still executing on its kernel stack. Switch SP first and release the
+    // lock from the incoming stack: the tail never returns here.
+    sched_switch_to(next_sp, irq_state, reap_list);
+    __builtin_unreachable();
+#else
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
     destroy_reaped_tasks(reap_list);
     return next_sp;
+#endif
+}
+
+uint64_t sched_wait_generation(void) {
+    return __atomic_load_n(&g_wake_generation, __ATOMIC_ACQUIRE);
 }
 
 uint64_t sched_block_retry(uint64_t sp) {
-    int cpu_id = get_cpu_id();
-    if (cpu_id < 0 || cpu_id >= SMP_MAX_CPUS || !sp) return sp;
+    return sched_block_retry_gen(sp, sched_wait_generation());
+}
+
+uint64_t sched_block_retry_gen(uint64_t sp, uint64_t generation) {
+    cpu_local_t *cpu = cpu_local();
+    if (!cpu || cpu->id >= cpu_count() || !sp) return sp;
 
     uint64_t *frame = (uint64_t *)sp;
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
-    task_t *current = g_current[cpu_id];
+    task_t *current = cpu->current;
     if (!current || current->state != TASK_RUNNING) {
         spinlock_unlock_irqrestore(&sched_lock, irq_state);
         return sp;
     }
+
+    // An event may have been delivered after the syscall returned EAGAIN but
+    // before this task blocked. Re-run the syscall instead of missing it.
+    if (__atomic_load_n(&g_wake_generation, __ATOMIC_ACQUIRE) != generation) {
+        frame[0x100 / 8] -= 4;
+        spinlock_unlock_irqrestore(&sched_lock, irq_state);
+        return sp;
+    }
+
     frame[0x100 / 8] -= 4;
     current->state = TASK_BLOCKED;
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
@@ -297,36 +408,69 @@ uint64_t sched_block_retry(uint64_t sp) {
 }
 
 void sched_wake_blocked(void) {
+    int woke = 0;
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
-    if (!g_head) {
-        spinlock_unlock_irqrestore(&sched_lock, irq_state);
-        return;
+    __atomic_add_fetch(&g_wake_generation, 1, __ATOMIC_RELEASE);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (p->state == TASK_BLOCKED) {
+                p->state = TASK_READY;
+                woke = 1;
+            }
+            p = p->next;
+        } while (p != g_head);
     }
-    task_t *p = g_head;
-    do {
-        if (p->state == TASK_BLOCKED) p->state = TASK_READY;
-        p = p->next;
-    } while (p != g_head);
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    if (woke) smp_reschedule_others();
+#else
+    (void)woke;
+#endif
 }
 
+#ifndef SCHED_HOST_TEST
+static void sched_idle_main(void) {
+    for (;;) __asm__ volatile("wfi" ::: "memory");
+}
+
+int sched_init_idle_tasks(void) {
+    for (uint32_t i = 0; i < cpu_count(); i++) {
+        cpu_local_t *cpu = cpu_by_id(i);
+        if (!cpu || cpu->idle) continue;
+
+        task_t *idle = task_create("idle", sched_idle_main);
+        if (!idle) return 0;
+        idle->ttbr0_pa = 0;
+        idle->asid = 0;
+        cpu->idle = idle;
+    }
+    return 1;
+}
+#else
+int sched_init_idle_tasks(void) { return 1; }
+#endif
+
 void sched_start(void) {
-    int cpu_id = get_cpu_id();
-    if (cpu_id < 0 || cpu_id >= SMP_MAX_CPUS) return;
+    cpu_local_t *cpu = cpu_local();
+    if (!cpu || cpu->id >= cpu_count()) return;
 
     // Keep timer IRQs from switching away before the first task frame is restored.
 #ifndef SCHED_HOST_TEST
     __asm__ volatile("msr daifset, #2\n\tisb" ::: "memory");
 #endif
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
-    task_t *next = pick_next(g_current[cpu_id]);
+    task_t *next = pick_next_unlocked(cpu->current);
     if (!next) {
         spinlock_unlock_irqrestore(&sched_lock, irq_state);
         return;
     }
-    g_current[cpu_id] = next;
+    cpu->current = next;
     next->state = TASK_RUNNING;
+    cpu->sched_active = 1;
     uint64_t next_sp = next->sp_saved;
+    SCHED_CHECK_STACK("start", next, next_sp);
     uint64_t ttbr0_pa = next->ttbr0_pa;
     uint16_t asid = next->asid;
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
@@ -336,8 +480,8 @@ void sched_start(void) {
 }
 
 task_t *sched_current(void) {
-    int cpu_id = get_cpu_id();
-    return cpu_id >= 0 && cpu_id < SMP_MAX_CPUS ? g_current[cpu_id] : 0;
+    cpu_local_t *cpu = cpu_local();
+    return cpu ? cpu->current : 0;
 }
 
 task_t *sched_first(void) { return g_head; }

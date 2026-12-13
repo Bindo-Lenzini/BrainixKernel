@@ -10,25 +10,10 @@
 #include "uaccess.h"
 #include "mmu.h"
 #include "ksh.h"
-
-// Флаг: мы внутри syscall_dispatch. Устанавливается в
-// exception_sync_handler на время обработки SVC, чтобы timer IRQ
-// не переключал задачу через sched_yield_from_frame
-// (иначе вложенные frames путаются).
-volatile int g_in_syscall[4] = {0}; // Поддержка до 4 ядер
+#include "cpu.h"
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
-
-static inline int get_cpu_id(void) {
-#ifdef SCHED_HOST_TEST
-    return 0;
-#else
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    return (int)(mpidr & 0xFF);
-#endif
-}
 
 // ============================================================
 // Форматирование диагностики.
@@ -113,6 +98,24 @@ static void fault_report(const char *kind, int is_write,
 // Main handler.
 // ============================================================
 
+// An exception taken from EL0 must land on the current task's own kernel
+// stack. A mismatch means the scheduler resumed a task with another task's
+// frame: report the first occurrence instead of letting it corrupt state.
+static void check_exception_stack(uint64_t sp) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->kstack_base) return;
+    uint64_t base = cur->kstack_base;
+    if (sp >= base && sp + 0x120 <= base + TASK_STACK_SIZE) return;
+
+    uart_puts("\n[sched bad exception stack] task=");
+    uart_puts(cur->name);
+    uart_puts(" id="); uart_puthex(cur->id);
+    uart_puts(" sp="); uart_puthex(sp);
+    uart_puts(" kbase="); uart_puthex(base);
+    uart_puts("\n[halted]\n");
+    for (;;) __asm__ volatile("wfe");
+}
+
 uint64_t exception_sync_handler(uint64_t sp) {
     uint64_t esr, elr, spsr, far = 0;
     __asm__ volatile("mrs %0, esr_el1"  : "=r"(esr));
@@ -122,13 +125,18 @@ uint64_t exception_sync_handler(uint64_t sp) {
 
     uint32_t ec = (uint32_t)((esr >> 26) & 0x3F);
     int from_el0 = ((spsr & 0xF) == 0);
+    if (from_el0) check_exception_stack(sp);
 
     // ---------- SVC (syscall) ----------
     if (ec == 0x15) {
         if (from_el0) {
-            g_in_syscall[get_cpu_id()] = 1;
+            // in_syscall is per task: a blocking syscall may leave this flag
+            // set while the task is switched out, but that no longer affects
+            // the task (or idle task) that runs next.
+            task_t *cur = sched_current();
+            if (cur) cur->in_syscall = 1;
             uint64_t r = syscall_dispatch(sp);
-            g_in_syscall[get_cpu_id()] = 0;
+            if (cur && sched_current() == cur) cur->in_syscall = 0;
             return r;
         }
         // SVC из EL1 (kernel_yield).
@@ -136,8 +144,9 @@ uint64_t exception_sync_handler(uint64_t sp) {
     }
 
     // ---------- Data Abort из EL1 во время uaccess — recovery ----------
-    if (ec == 0x25 && !from_el0 && __uaccess_active) {
-        if (far >= __uaccess_start && far < __uaccess_end) {
+    uaccess_state_t *us = uaccess_state();
+    if (ec == 0x25 && !from_el0 && us->active) {
+        if (far >= us->start && far < us->end) {
             if ((esr & 0x3F) == 0x0F && ((esr >> 6) & 1)) {
                 task_t *cur = sched_current();
                 if (cur && cur->ttbr0_pa &&
@@ -145,9 +154,9 @@ uint64_t exception_sync_handler(uint64_t sp) {
                     return sp;
                 }
             }
-            __uaccess_active = 0;
+            us->active = 0;
             uint64_t *f = (uint64_t *)sp;
-            f[0x100 / 8] = __uaccess_recovery_elr;
+            f[0x100 / 8] = us->recovery_elr;
             return sp;
         }
     }
@@ -188,9 +197,22 @@ uint64_t exception_sync_handler(uint64_t sp) {
 
     // ---------- Fault из ядра — panic ----------
     {
-        char buf[256];
+        char buf[640];
         int n = 0;
-        n += fmt_str(buf + n, "\n[kernel fault] EC="); n += fmt_hex(buf + n, ec);
+        uint64_t *f = (uint64_t *)sp;
+        task_t *cur = sched_current();
+        n += fmt_str(buf + n, "\n[kernel fault] cpu="); n += fmt_hex(buf + n, cpu_id());
+        if (cur) {
+            n += fmt_str(buf + n, " task="); n += fmt_str(buf + n, cur->name);
+            n += fmt_str(buf + n, " state="); n += fmt_hex(buf + n, (uint64_t)cur->state);
+            n += fmt_str(buf + n, " kbase="); n += fmt_hex(buf + n, cur->kstack_base);
+        }
+        n += fmt_str(buf + n, " cpuptr="); n += fmt_hex(buf + n, (uint64_t)(uintptr_t)cpu_local());
+        n += fmt_str(buf + n, " sp="); n += fmt_hex(buf + n, sp);
+        n += fmt_str(buf + n, " x20="); n += fmt_hex(buf + n, f[0xA0 / 8]);
+        n += fmt_str(buf + n, " x21="); n += fmt_hex(buf + n, f[0xA8 / 8]);
+        n += fmt_str(buf + n, " x22="); n += fmt_hex(buf + n, f[0xB0 / 8]);
+        n += fmt_str(buf + n, " EC="); n += fmt_hex(buf + n, ec);
         n += fmt_str(buf + n, " ESR="); n += fmt_hex(buf + n, esr);
         n += fmt_str(buf + n, " ELR="); n += fmt_hex(buf + n, elr);
         n += fmt_str(buf + n, " FAR="); n += fmt_hex(buf + n, far);

@@ -44,9 +44,8 @@
 #include "uaccess.h"
 #include "ipc.h"
 #include "smp.h"
+#include "cpu.h"
 #include "spinlock.h"
-
-extern volatile int g_in_syscall[SMP_MAX_CPUS];
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
@@ -589,19 +588,19 @@ static void desktop_double_click(int idx) {
 
 static uint32_t tick_count = 0;
 
-static inline uint32_t current_cpu_index(void) {
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    return (uint32_t)(mpidr & 0xFFu);
-}
-
 uint64_t irq_handler(uint64_t sp) {
     uint32_t iar = *GICC_IAR;
     uint32_t irq = iar & 0x3FF;
     if (irq >= GIC_IAR_SPURIOUS_MIN) return sp;
-    uint32_t cpu_id = current_cpu_index();
-    int in_syscall = cpu_id < SMP_MAX_CPUS && g_in_syscall[cpu_id];
+    uint32_t cpu = cpu_id();
+    task_t *current = sched_current();
+    int in_syscall = current && current->in_syscall;
     int do_switch = 0;
+
+    // SGIs are per-CPU IPIs: currently reschedule requests from other cores.
+    if (irq < 16) {
+        if (irq == SMP_SGI_RESCHEDULE && !in_syscall) do_switch = 1;
+    }
 
     if (irq == UART_IRQ) {
         uart_drain_rx();
@@ -612,20 +611,20 @@ uint64_t irq_handler(uint64_t sp) {
 
     if (irq == TIMER_IRQ) {
         timer_set(timer_hz / 60);
-        if (cpu_id == 0) {
+        if (cpu == 0) {
             uart_drain_rx();
             tick_count++;
         }
         // UI callbacks can perform disk I/O, so defer them during syscalls.
-        if (cpu_id == 0 && !in_syscall) {
+        if (cpu == 0 && !in_syscall) {
             kbd_poll();
             mouse_poll();
         }
-        if (cpu_id == 0) net_poll();
+        if (cpu == 0) net_poll();
         // vnc_poll();
 
 
-        if (cpu_id == 0 && g_ui_ready && !in_syscall) {
+        if (cpu == 0 && g_ui_ready && !in_syscall) {
             if (mouse_left_pressed()) {
                 int cx = g_mouse_x, cy = g_mouse_y;
                 int sm_item = startmenu_hit(cx, cy);
@@ -762,7 +761,7 @@ uint64_t irq_handler(uint64_t sp) {
         }
         // Переключаем задачу только если мы НЕ в syscall.
         // Иначе frame-вложенность сломается (см. exception.c).
-        if (cpu_id < SMP_MAX_CPUS && !in_syscall) {
+        if (!in_syscall) {
             do_switch = 1;
         }
     }
@@ -887,14 +886,14 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 7] DTB at "); uart_puthex(dtb); uart_puts("\n");
     dtb_set(PA_TO_KVA(dtb));
+    uint64_t cpu_hw_ids[DTB_MAX_CPUS];
+    int cpu_hw_count = dtb_get_cpu_ids(cpu_hw_ids, DTB_MAX_CPUS);
+    cpu_init(cpu_hw_ids, cpu_hw_count);
+    uart_puts("[step 1] logical CPUs: ");
+    uart_putu((uint64_t)cpu_count());
+    uart_puts(", boot CPU=0\n");
     uart_puts("[step 2] init GICv2 distributor\n");
     gic_init();
-    int online_cpus = smp_start_secondary_cpus();
-    uart_puts("BRAINIX_SMP_BOOT_OK: online=");
-    uart_putu((uint64_t)online_cpus);
-    uart_puts(" parked=");
-    uart_putu((uint64_t)(online_cpus > 0 ? online_cpus - 1 : 0));
-    uart_puts("\n");
     ram_bank_t banks[DTB_MAX_RAM_BANKS];
     int nb = dtb_get_ram_banks(banks, DTB_MAX_RAM_BANKS);
     uart_puts("  RAM banks: "); uart_putu((uint64_t)nb); uart_puts("\n");
@@ -905,6 +904,9 @@ void kernel_main(uint64_t dtb) {
     uart_puts("\n  free pages:  "); uart_putu(physmem_free_pages()); uart_puts("\n");
 
     uart_puts("[step 5] init heap\n"); heap_init();
+
+    uart_puts("[step 5] init per-CPU idle tasks\n");
+    if (!sched_init_idle_tasks()) panic("idle task init failed");
 
     uart_puts("[step 18] init initrd\n");
     int nfiles = initrd_init();
@@ -1132,6 +1134,14 @@ void kernel_main(uint64_t dtb) {
     uart_puts("[step 11] starting scheduler\n");
     uart_puts("  >> ICMP ping test active <<\n");
     uart_puts("BRAINIX_BOOT_OK: kernel initialization complete\n");
+
+    // All global boot state (physmem, heap, initrd, drivers, run queue and
+    // idle tasks) is ready. Release the APs directly into the scheduler.
+    int online_cpus = smp_start_secondary_cpus();
+    uart_puts("BRAINIX_SMP_BOOT_OK: online=");
+    uart_putu((uint64_t)online_cpus);
+    uart_puts(" sched=1\n");
+    smp_release_secondaries();
 
     uart_puts("[vnc] Connecting to 10.0.2.2:5901...\n");
     // vnc_connect((const uint8_t[]){10,0,2,2}, 5901);

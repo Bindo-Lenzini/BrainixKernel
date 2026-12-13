@@ -76,6 +76,8 @@ static task_t *alloc_task(const char *name,
     t->heap_end   = 0;
     t->parent_id  = 0;
     t->exit_code  = 0;
+    t->in_syscall = 0;
+    t->switched_out = 0;
     fds_init(t->fds);
 
     uint64_t kstack_top = (uint64_t)(kstack_kva + kpages * PAGE_SIZE);
