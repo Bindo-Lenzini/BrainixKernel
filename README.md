@@ -659,7 +659,7 @@ precedence over the calendar.
 
 | Stage | Milestone | Target window | Status |
 | --- | --- | --- | --- |
-| 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026–early January 2027 | **In progress** — lock-order/task-lifecycle/wakeup audit complete; host fuzzing clean (smp-wake-race, sched-stress, libFuzzer 5M runs, 254 host-test PASS). AP scheduling still gated on confirming the residual console-wakeup hang under real QEMU smoke |
+| 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026 | Completed
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | Planned |
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | Planned |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | Planned |
