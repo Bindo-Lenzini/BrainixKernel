@@ -194,7 +194,12 @@ static uint64_t sys_write(int fd, const void *user_buf, size_t len) {
             }
             return sent;
         } else {
-            for (size_t i = 0; i < len; i++) uart_putc((char)kbuf[i]);
+            // Write the whole message as one atomic UART transaction. The
+            // console-server marker (BRAINIX_CONSOLE_SERVER_READY) and any other
+            // fd 1/2 write must never interleave with a concurrent kernel
+            // uart_puts or dev_log, or the exact marker substring the smoke test
+            // greps for would be corrupted.
+            uart_write((const char *)kbuf, len);
         }
         return len;
     }
