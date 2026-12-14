@@ -1089,6 +1089,12 @@ static uint64_t sys_ipc_recv_vfs(int fd, void *user_message,
     }
     current->fds[new_fd].vfs_proxy = 1;
     current->fds[new_fd].file_rights = transfer_rights;
+    // The fd was adopted as a plain IPC endpoint (minting an IPC_END token),
+    // but it is now a VFS proxy: re-mint the descriptor token as VFS_NODE so
+    // task_fd_cap_ok (type VFS_NODE) authorizes the proxy's channel rights.
+    // A mint failure leaves cap_idx < 0, which falls back to descriptor rights
+    // (backward compat, no CSpace gate), so the fd remains usable.
+    task_fd_mint_token(current, new_fd);
     sched_wake_blocked();
     return (uint64_t)result;
 }
