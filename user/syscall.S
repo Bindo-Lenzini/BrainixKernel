@@ -28,6 +28,11 @@
 .global ipc_recv_file
 .global ipc_send_vfs
 .global ipc_recv_vfs
+.global sbuf_create
+.global sbuf_map
+.global sbuf_unmap
+.global sbuf_access
+.global sbuf_destroy
 .global ipc_map
 .global dup2
 .global socket
@@ -239,5 +244,31 @@ getgroups:
 
 setgroups:
     mov x8, #28
+    svc #0
+    ret
+
+// Shared zero-copy buffer syscalls (Stage 6).
+sbuf_create:
+    mov x8, #55
+    svc #0
+    ret
+
+sbuf_map:
+    mov x8, #56
+    svc #0
+    ret
+
+sbuf_unmap:
+    mov x8, #57
+    svc #0
+    ret
+
+sbuf_access:
+    mov x8, #58
+    svc #0
+    ret
+
+sbuf_destroy:
+    mov x8, #59
     svc #0
     ret

@@ -13,6 +13,7 @@
 #include "service.h"
 #include "spinlock.h"
 #include "cryptovault.h"
+#include "sbuf.h"
 
 static spinlock_t g_service_lock = SPINLOCK_INIT;
 
@@ -93,6 +94,9 @@ int svc_inst_on_exit(svc_inst_t *s, uint64_t task_id, cspace_t *cs) {
     // Wipe every Crypto Vault key the dying task owned, so a restarted service
     // starts clean and no key material outlives its owner.
     crypto_vault_purge_cspace(cs);
+    // Tear down any shared zero-copy buffers the dying task owned, so no
+    // mapped buffer outlives the service that held it.
+    sbuf_purge_cspace(cs);
     s->state = SVC_STOPPED;
     s->task_id = 0;
     int pending = 0;

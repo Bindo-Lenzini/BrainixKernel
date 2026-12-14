@@ -22,6 +22,7 @@
 #include "heap.h"
 #include "ipc.h"
 #include "cryptovault.h"
+#include "sbuf.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -1837,7 +1838,8 @@ static uint64_t sys_cap_revoke(uint64_t idx) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
     // Capture the capability's type/object before revoking it, so a
-    // CAP_TYPE_CRYPTO_KEY revoke can wipe exactly the key slot it owned.
+    // CAP_TYPE_CRYPTO_KEY revoke can wipe exactly the key slot it owned and a
+    // CAP_TYPE_SBUF revoke can tear down the buffer's mappings.
     cap_t c;
     if (cap_lookup(cur->cspace, (uint32_t)idx, &c) != 0) return (uint64_t)-1;
     int rc = cap_revoke(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE);
@@ -1845,6 +1847,8 @@ static uint64_t sys_cap_revoke(uint64_t idx) {
     if (c.type == CAP_TYPE_CRYPTO_KEY)
         crypto_vault_purge_slot(cur->cspace, (uint32_t)c.object_ptr,
                                 (uint32_t)idx, c.generation);
+    if (c.type == CAP_TYPE_SBUF)
+        sbuf_purge_slot(cur->cspace, c.object_ptr);
     return 0;
 }
 
@@ -1858,6 +1862,8 @@ static uint64_t sys_cap_delete(uint64_t idx) {
     if (c.type == CAP_TYPE_CRYPTO_KEY)
         crypto_vault_purge_slot(cur->cspace, (uint32_t)c.object_ptr,
                                 (uint32_t)idx, c.generation);
+    if (c.type == CAP_TYPE_SBUF)
+        sbuf_purge_slot(cur->cspace, c.object_ptr);
     return 0;
 }
 
@@ -1988,6 +1994,60 @@ static uint64_t sys_crypto_destroy(uint32_t index, uint64_t gen) {
                                                               : (uint64_t)-1;
 }
 
+// ---------------------------------------------------------------------------
+// Shared zero-copy buffer syscalls. Each operation is gated on a live
+// CAP_TYPE_SBUF capability in the calling task's CSpace (see sbuf.h). Mapping
+// hands the task a window of the pinned buffer in its own address space, so
+// user-space reads/writes go directly to the buffer with no kernel copy.
+// ---------------------------------------------------------------------------
+
+static uint64_t sys_sbuf_create(uint64_t len, uint64_t rights,
+                                uint32_t *out_cap_idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !out_cap_idx) return (uint64_t)-1;
+    uint32_t cap_idx = 0;
+    int rc = sbuf_create(cur->cspace, len, (uint32_t)rights, &cap_idx);
+    if (rc != SBUF_OK) return (uint64_t)-1;
+    if (copy_to_user(out_cap_idx, &cap_idx, sizeof(cap_idx)) < 0) {
+        sbuf_destroy(cur->cspace, cap_idx);   // roll back the minted buffer
+        return (uint64_t)-1;
+    }
+    return 0;
+}
+
+static uint64_t sys_sbuf_map(uint64_t cap_idx, uint64_t va, uint64_t offset,
+                             uint64_t len, uint64_t access_right) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !cur->ttbr0_pa) return (uint64_t)-1;
+    uint64_t out_va = 0;
+    int rc = sbuf_map(cur->cspace, (uint32_t)cap_idx, va, offset, len,
+                      (uint32_t)access_right, cur->ttbr0_pa, cur->asid,
+                      &out_va);
+    return rc == SBUF_OK ? 0 : (uint64_t)-1;
+}
+
+static uint64_t sys_sbuf_unmap(uint64_t va) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    return sbuf_unmap(cur->cspace, va) == SBUF_OK ? 0 : (uint64_t)-1;
+}
+
+static uint64_t sys_sbuf_access(uint64_t cap_idx, uint64_t offset,
+                                uint64_t len, uint64_t access_right) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    int64_t base = sbuf_access(cur->cspace, (uint32_t)cap_idx, offset, len,
+                               (uint32_t)access_right);
+    return base < 0 ? (uint64_t)-1 : (uint64_t)base;
+}
+
+static uint64_t sys_sbuf_destroy(uint64_t cap_idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    return sbuf_destroy(cur->cspace, (uint32_t)cap_idx) == SBUF_OK ? 0
+                                                                   : (uint64_t)-1;
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -2090,6 +2150,11 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_CRYPTO_ENCRYPT) ret = sys_crypto_encdec(SYS_CRYPTO_ENCRYPT, (uint32_t)a0, a1, (const uint8_t *)a2, (const uint8_t *)a3, a4, (uint8_t *)f[5]);
     if (nr == SYS_CRYPTO_DECRYPT) ret = sys_crypto_encdec(SYS_CRYPTO_DECRYPT, (uint32_t)a0, a1, (const uint8_t *)a2, (const uint8_t *)a3, a4, (uint8_t *)f[5]);
     if (nr == SYS_CRYPTO_DESTROY) ret = sys_crypto_destroy((uint32_t)a0, a1);
+    if (nr == SYS_SBUF_CREATE) ret = sys_sbuf_create(a0, a1, (uint32_t *)a2);
+    if (nr == SYS_SBUF_MAP) ret = sys_sbuf_map(a0, a1, a2, a3, a4);
+    if (nr == SYS_SBUF_UNMAP) ret = sys_sbuf_unmap(a0);
+    if (nr == SYS_SBUF_ACCESS) ret = sys_sbuf_access(a0, a1, a2, a3);
+    if (nr == SYS_SBUF_DESTROY) ret = sys_sbuf_destroy(a0);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

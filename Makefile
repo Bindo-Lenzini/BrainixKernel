@@ -128,6 +128,7 @@ C_SOURCES := \
     $(SRC_DIR)/sha256.c \
     $(SRC_DIR)/sha256_selftest.c \
     $(SRC_DIR)/cryptovault.c \
+    $(SRC_DIR)/sbuf.c \
     $(SRC_DIR)/random.c \
     $(SRC_DIR)/icmp.c
 
@@ -153,7 +154,7 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/io.o \
     $(BUILD_DIR)/user/vfs_client.o
 
-USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget
+USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
@@ -379,7 +380,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test \
            $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test \
            $(BUILD_DIR)/cap_descriptor_test \
-           $(BUILD_DIR)/cryptovault_test
+           $(BUILD_DIR)/cryptovault_test \
+           $(BUILD_DIR)/sbuf_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -398,6 +400,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/svc_reincarnate_test
 	$(BUILD_DIR)/cap_descriptor_test
 	$(BUILD_DIR)/cryptovault_test
+	$(BUILD_DIR)/sbuf_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
@@ -477,26 +480,28 @@ cap-resource-fuzz: $(BUILD_DIR)/cap_resource_test_libfuzzer
 $(BUILD_DIR)/svc_reincarnate_test: tests/svc_reincarnate_test.c \
                                 $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
                                 $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c \
+                                $(SRC_DIR)/sbuf.c \
                                 include/service.h include/cap.h \
                                 include/spinlock.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
-	    -DSERVICE_HOST_TEST \
+	    -DSERVICE_HOST_TEST -DSBUF_HOST_TEST -DMMU_HOST_TEST \
 	    -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -Iinclude \
 	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
-	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c -o $@
+	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c $(SRC_DIR)/sbuf.c -o $@
 
 $(BUILD_DIR)/svc_reincarnate_test_libfuzzer: tests/svc_reincarnate_test.c \
                                 $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
                                 $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c \
+                                $(SRC_DIR)/sbuf.c \
                                 include/service.h include/cap.h \
                                 include/spinlock.h | $(BUILD_DIR)
 	$(CC) -std=c11 -Wall -Wextra -pthread \
-	    -DSERVICE_HOST_TEST \
+	    -DSERVICE_HOST_TEST -DSBUF_HOST_TEST -DMMU_HOST_TEST \
 	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
 	    -Iinclude \
 	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
-	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c -o $@
+	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c $(SRC_DIR)/sbuf.c -o $@
 
 svc-reincarnate-stress: $(BUILD_DIR)/svc_reincarnate_test
 	$(BUILD_DIR)/svc_reincarnate_test
@@ -572,6 +577,39 @@ crypto-vault-stress: $(BUILD_DIR)/cryptovault_test
 
 crypto-vault-fuzz: $(BUILD_DIR)/cryptovault_test_libfuzzer
 	$(BUILD_DIR)/cryptovault_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
+
+# Shared zero-copy buffer harness (src/sbuf.c + src/cap.c). Standalone mode runs
+# deterministic regressions for the CAP_TYPE_SBUF gate (bounds/overflow/rights/
+# type), the ref-counted buffer lifetime (free only at the last reference), the
+# revoke/teardown hooks (destroy / purge-slot / purge-cspace unmap every mapping
+# and drop refs so no mapped buffer outlives its owner), the no-derive property
+# of an SBUF capability, cross-CSpace owner isolation, and a multi-threaded
+# concurrent create/map/unmap/destroy stress; built with -DSBUF_HOST_TEST
+# -DMMU_HOST_TEST -DSTANDALONE and run by `make sbuf-stress`.
+$(BUILD_DIR)/sbuf_test: tests/sbuf_test.c $(SRC_DIR)/sbuf.c $(SRC_DIR)/cap.c \
+                        src/sbuf.h include/cap.h include/spinlock.h \
+                        src/mmu.h src/physmem.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -DSBUF_HOST_TEST -DMMU_HOST_TEST \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude -Isrc \
+	    tests/sbuf_test.c $(SRC_DIR)/sbuf.c $(SRC_DIR)/cap.c -o $@
+
+sbuf-stress: $(BUILD_DIR)/sbuf_test
+	$(BUILD_DIR)/sbuf_test
+
+$(BUILD_DIR)/sbuf_test_libfuzzer: tests/sbuf_test.c $(SRC_DIR)/sbuf.c \
+                                $(SRC_DIR)/cap.c src/sbuf.h include/cap.h \
+                                include/spinlock.h src/mmu.h src/physmem.h \
+                                | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -DSBUF_HOST_TEST -DMMU_HOST_TEST \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude -Isrc \
+	    tests/sbuf_test.c $(SRC_DIR)/sbuf.c $(SRC_DIR)/cap.c -o $@
+
+sbuf-fuzz: $(BUILD_DIR)/sbuf_test_libfuzzer
+	$(BUILD_DIR)/sbuf_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation

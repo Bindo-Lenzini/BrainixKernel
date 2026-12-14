@@ -58,6 +58,11 @@
 #define SYS_CRYPTO_ENCRYPT 52
 #define SYS_CRYPTO_DECRYPT 53
 #define SYS_CRYPTO_DESTROY 54
+#define SYS_SBUF_CREATE    55
+#define SYS_SBUF_MAP       56
+#define SYS_SBUF_UNMAP     57
+#define SYS_SBUF_ACCESS    58
+#define SYS_SBUF_DESTROY   59
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

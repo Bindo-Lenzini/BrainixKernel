@@ -14,6 +14,7 @@
 #include "bkfs.h"
 #include "sched.h"
 #include "cryptovault.h"
+#include "sbuf.h"
 
 #define FRAME_SIZE 0x120
 
@@ -290,6 +291,9 @@ void task_destroy(task_t *t) {
         // Wipe any Crypto Vault keys this task owns before the CSpace is torn
         // down, so a dying task's key material never survives it.
         crypto_vault_purge_cspace(t->cspace);
+        // Tear down any shared zero-copy buffers this task owns (unmap its
+        // mappings and drop refs), so no mapped buffer outlives its owner.
+        sbuf_purge_cspace(t->cspace);
         cspace_destroy(t->cspace);
         kfree(t->cspace);
         t->cspace = 0;

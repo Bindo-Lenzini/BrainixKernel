@@ -107,6 +107,14 @@ long ipc_send_vfs(int fd, const void *message, unsigned long len,
                   int transfer_fd, unsigned int transfer_rights);
 long ipc_recv_vfs(int fd, void *message, unsigned long capacity,
                   int *received_fd, unsigned int *received_rights);
+long sbuf_create(unsigned long len, unsigned int rights,
+                 unsigned int *out_cap_idx);
+long sbuf_map(unsigned int cap_idx, void *va, unsigned long offset,
+              unsigned long len, unsigned int access_right);
+long sbuf_unmap(void *va);
+long sbuf_access(unsigned int cap_idx, unsigned long offset,
+                 unsigned long len, unsigned int access_right);
+long sbuf_destroy(unsigned int cap_idx);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);
