@@ -40,6 +40,7 @@
 .global dev_irq_count
 .global service_gen
 .global cap_find
+.global dev_log
 .global ipc_map
 .global dup2
 .global socket
@@ -312,5 +313,10 @@ service_gen:
 
 cap_find:
     mov x8, #66
+    svc #0
+    ret
+
+dev_log:
+    mov x8, #67
     svc #0
     ret

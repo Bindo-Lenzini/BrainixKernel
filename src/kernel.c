@@ -1319,14 +1319,6 @@ void kernel_main(uint64_t dtb) {
                     "uartd", uartd_file->data, uartd_file->size);
                 if (!uartd_task) {
                     uart_puts("  [uartd] task_create_from_elf failed\n");
-                } else if (task_install_ipc_endpoint(
-                               uartd_task, console_ipc, 1,
-                               IPC_RIGHT_SEND) < 0) {
-                    // uartd logs via the console service (fd 1 is gated on a
-                    // console SEND right), so install a client console endpoint.
-                    uart_puts("  [uartd] console endpoint install failed\n");
-                    task_destroy(uartd_task);
-                    uartd_task = 0;
                 } else {
                     svc_authority_t uartd_auth;
                     uartd_auth.cap_count = 1;
@@ -1334,14 +1326,11 @@ void kernel_main(uint64_t dtb) {
                     uartd_auth.caps[0].object_ptr = 0x09000000ULL; // PL011 UART
                     uartd_auth.caps[0].range_len = 0x1000;         // 4 KiB window
                     uartd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
-                    // Bind the console channel (client endpoint 1, SEND right) so
-                    // a restarted instance can log to the UART exactly like the
-                    // first one — the supervisor re-installs this on reincarnation.
-                    uartd_auth.ipc_count = 1;
-                    uartd_auth.ipc[0].ipc_idx = console_ipc;
-                    uartd_auth.ipc[0].endpoint = 1;
-                    uartd_auth.ipc[0].rights = IPC_RIGHT_SEND;
-                    uartd_auth.ipc[0].fd = -1;
+                    // No IPC bindings: the driver logs directly to the UART via
+                    // SYS_DEV_LOG (gated on the MMIO capability), so it needs no
+                    // console channel. This also keeps reincarnation simple — the
+                    // supervisor only re-mints the MMIO cap.
+                    uartd_auth.ipc_count = 0;
                     // Mint the bounded authority into the *first* instance
                     // directly (the supervisor mints exactly this template on
                     // every restart, so first start and reincarnation grant the

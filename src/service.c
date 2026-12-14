@@ -139,6 +139,8 @@ void svc_inst_restarted(svc_inst_t *s, uint64_t new_task_id) {
 #include "sched.h"
 #include "ipc.h"
 
+extern void uart_puts(const char *s);
+
 typedef struct {
     char        name[SVC_NAME_MAX];
     const void *elf;
@@ -254,7 +256,11 @@ void service_on_task_exit(struct task *task, uint64_t exit_code) {
     // every other task that exits.
     for (int i = 0; i < g_service_count; i++) {
         if (g_services[i].inst.task_id == task->id) {
-            svc_inst_on_exit(&g_services[i].inst, task->id, task->cspace);
+            int pending = svc_inst_on_exit(&g_services[i].inst, task->id,
+                                           task->cspace);
+            uart_puts("[svc] exit ");
+            uart_puts(g_services[i].name);
+            uart_puts(pending ? " pending_restart\n" : " no_restart\n");
             return;
         }
     }
@@ -326,6 +332,9 @@ void service_poll(void) {
         // Record the instance before making it runnable so an immediate crash
         // is still attributed to this service (and budgeted).
         svc_inst_restarted(&svc->inst, t->id);
+        uart_puts("[svc] restart ");
+        uart_puts(svc->name);
+        uart_puts("\n");
         sched_add(t);
     }
 }

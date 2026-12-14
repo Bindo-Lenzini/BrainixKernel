@@ -2115,6 +2115,34 @@ static uint64_t sys_dev_irq_register(uint64_t cap_idx) {
     return 0;
 }
 
+// True if `cur` holds a live CAP_TYPE_MMIO capability whose bounded range
+// covers the UART device (the gate shared by SYS_DEV_IRQ_REGISTER and
+// SYS_DEV_LOG: only the task the kernel granted the UART to may observe its
+// interrupts or log as the device driver).
+static int task_holds_uart_mmio(const task_t *cur) {
+    if (!cur || !cur->cspace) return 0;
+    int idx = cap_find_by_type(cur->cspace, CAP_TYPE_MMIO);
+    if (idx < 0) return 0;
+    cap_t c;
+    if (cap_lookup(cur->cspace, (uint32_t)idx, &c) != 0) return 0;
+    if (c.type != CAP_TYPE_MMIO) return 0;
+    return !(c.object_ptr > DEV_UART_PA || DEV_UART_PA >= c.object_ptr + c.range_len);
+}
+
+// Write `len` bytes of a driver log message directly to the UART (bypassing the
+// user console service, whose queue may be full while an unrelated task floods
+// it). Gated on the caller holding the UART MMIO capability, so only the
+// authorized device driver can write the serial log this way.
+static uint64_t sys_dev_log(uint64_t user_buf, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !user_buf || len == 0 || len > 256) return (uint64_t)-1;
+    if (!task_holds_uart_mmio(cur)) return (uint64_t)-1;
+    char kbuf[256];
+    if (copy_from_user(kbuf, (const void *)user_buf, len) < 0) return (uint64_t)-1;
+    for (uint64_t i = 0; i < len; i++) uart_putc(kbuf[i]);
+    return len;
+}
+
 static uint64_t sys_dev_irq_count(void) {
     task_t *cur = sched_current();
     if (!cur) return 0;
@@ -2248,6 +2276,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_DEV_IRQ_COUNT) ret = sys_dev_irq_count();
     if (nr == SYS_SERVICE_GEN) ret = sys_service_gen();
     if (nr == SYS_CAP_FIND) ret = sys_cap_find(a0);
+    if (nr == SYS_DEV_LOG) ret = sys_dev_log(a0, a1);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

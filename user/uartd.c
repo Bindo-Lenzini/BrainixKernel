@@ -31,23 +31,59 @@
 #define UART_FR_OFF  0x18
 #define UART_MIS_OFF 0x40
 
+// Log a fixed string directly to the UART through SYS_DEV_LOG (gated on the
+// UART MMIO capability). The driver logs this way rather than via the user
+// console service so a marker is never dropped by a full console-out queue
+// while an unrelated task floods the console (e.g. the smoke `test`/`smpstress`).
+static void dlog(const char *s) {
+    unsigned long n = 0;
+    while (s[n] && n < 256) n++;
+    dev_log(s, n);
+}
+
+// Log a line: prefix + decimal value + " fr=0x" + hex value.
+static void dlog_irq(const char *prefix, unsigned long long val,
+                     unsigned int fr) {
+    char buf[96];
+    int n = 0;
+    for (int i = 0; prefix[i] && i < 40; i++) buf[n++] = prefix[i];
+    char tmp[24];
+    int t = 0;
+    unsigned long long v = val;
+    if (v == 0) tmp[t++] = '0';
+    while (v && t < 20) { tmp[t++] = (char)('0' + v % 10); v /= 10; }
+    while (t > 0) buf[n++] = tmp[--t];
+    buf[n++] = ' '; buf[n++] = 'f'; buf[n++] = 'r'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';
+    t = 0;
+    v = fr;
+    if (v == 0) tmp[t++] = '0';
+    while (v && t < 16) {
+        unsigned d = (unsigned)(v & 0xF);
+        tmp[t++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        v >>= 4;
+    }
+    while (t > 0) buf[n++] = tmp[--t];
+    buf[n++] = '\n';
+    dev_log(buf, (unsigned long)n);
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     uint64_t gen = service_gen();   // 0 = unmanaged, 1 = first start, >=2 = restart
 
     int cap = (int)cap_find(CAP_TYPE_MMIO);
     if (cap < 0) {
-        puts("[uartd] no CAP_TYPE_MMIO capability");
+        dlog("[uartd] no CAP_TYPE_MMIO capability\n");
         exit(1);
     }
 
     if (dev_map((unsigned)cap, UART_VA, 0, UART_WINDOW,
                 CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
-        puts("[uartd] dev_map (MMIO capability gate) failed");
+        dlog("[uartd] dev_map (MMIO capability gate) failed\n");
         exit(1);
     }
     if (dev_irq_register((unsigned)cap) != 0) {
-        puts("[uartd] dev_irq_register failed");
+        dlog("[uartd] dev_irq_register failed\n");
         exit(1);
     }
 
@@ -57,13 +93,13 @@ int main(int argc, char **argv) {
     if (gen <= 1) {
         // First instance: prove isolation by faulting once on the first UART
         // interrupt. The kernel must survive and the supervisor must restart.
-        puts("BRAINIX_DEVDRIVER_RUNNING");
+        dlog("BRAINIX_DEVDRIVER_RUNNING\n");
         for (;;) {
             if (dev_irq_count() > 0) {
-                puts("BRAINIX_DEVDRIVER_CRASHED");
+                dlog("BRAINIX_DEVDRIVER_CRASHED\n");
                 volatile int *bad = (int *)0x1000;   // unmapped user address
                 *bad = 1;                            // -> EL0 data abort
-                puts("[uartd] fault did not fault?!");
+                dlog("[uartd] fault did not fault?!\n");
                 exit(2);
             }
             yield();
@@ -72,7 +108,7 @@ int main(int argc, char **argv) {
 
     // Restarted instance: run normally, observing the device through the
     // capability-gated mapping.
-    puts("BRAINIX_DEVDRIVER_RESTARTED");
+    dlog("BRAINIX_DEVDRIVER_RESTARTED\n");
     uint64_t last = (uint64_t)dev_irq_count();
     for (;;) {
         uint64_t n = (uint64_t)dev_irq_count();
@@ -80,8 +116,7 @@ int main(int argc, char **argv) {
             uint32_t frv = *fr;   // touch the device through the mapping
             (void)*mis;
             last = n;
-            printf("[uartd] uart irq count=%llu fr=0x%x\n",
-                   (unsigned long long)n, (unsigned)frv);
+            dlog_irq("[uartd] uart irq count=", n, frv);
         }
         yield();
     }

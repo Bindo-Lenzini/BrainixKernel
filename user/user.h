@@ -123,6 +123,7 @@ long dev_irq_register(unsigned int cap_idx);
 long dev_irq_count(void);
 long service_gen(void);
 long cap_find(unsigned int type);
+long dev_log(const void *buf, unsigned long len);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);
