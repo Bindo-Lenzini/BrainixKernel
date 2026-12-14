@@ -136,12 +136,13 @@ int wm_is_minimized_any(wnd_type_t type) {
 void wm_set_size(int idx, int w, int h) {
     if (idx < 0 || idx >= g_count) return;
     if (g_wnd[idx].maximized) return;
-    if (w < MIN_W) w = MIN_W;
-    if (h < MIN_H) h = MIN_H;
-    int max_w = 1280 - g_wnd[idx].x;
-    int max_h = 800  - g_wnd[idx].y - 2;
+    int max_w = (int)fb_width()  - g_wnd[idx].x;
+    int max_h = (int)fb_height() - g_wnd[idx].y - 2;
     if (w > max_w) w = max_w;
     if (h > max_h) h = max_h;
+    if (w < MIN_W) w = MIN_W;
+    if (h < MIN_H) h = MIN_H;
+    if (h < TITLEBAR_H + 40) h = TITLEBAR_H + 40;
     g_wnd[idx].w = w;
     g_wnd[idx].h = h;
 }
@@ -157,9 +158,9 @@ void wm_maximize_toggle(int idx) {
     if (!w->maximized) {
         w->saved_x = w->x; w->saved_y = w->y;
         w->saved_w = w->w; w->saved_h = w->h;
-        w->x = 0; w->y = 52;
-        w->w = 1280;
-        w->h = 800 - 52 - 64 - 12 - 8;
+        w->x = 0; w->y = WM_TOPBAR_H;
+        w->w = (int)fb_width();
+        w->h = (int)fb_height() - WM_TOPBAR_H - WM_DOCK_H - 12 - 8;
         w->maximized = 1;
     } else {
         w->x = w->saved_x; w->y = w->saved_y;
@@ -170,18 +171,35 @@ void wm_maximize_toggle(int idx) {
 
 // ============================================================
 // Мягкая тень окна: 6 слоёв с плавным затуханием.
-// Рисуется как расширяющиеся прямоугольники от внутреннего
-// (самый тёмный, ближе к окну) к внешнему (самый светлый).
+// Каждый слой — кольцо в 2 px по краю окна, внутренняя часть
+// (её всё равно закрашивает само окно) не трогается.
 // ============================================================
 static void draw_soft_shadow(int x, int y, int w, int h, int focused) {
+    static const uint8_t depth[6] = { 20, 35, 55, 80, 110, 140 };
     // Unfocused окно — тень слабее (визуально «выше в воздухе» focused).
     uint32_t base = focused ? 255 : 200;
-    fb_darken_rect(x + 12, y + 12, w, h, 255 - (20 * base) / 255);
-    fb_darken_rect(x + 10, y + 10, w, h, 255 - (35 * base) / 255);
-    fb_darken_rect(x + 8,  y + 8,  w, h, 255 - (55 * base) / 255);
-    fb_darken_rect(x + 6,  y + 6,  w, h, 255 - (80 * base) / 255);
-    fb_darken_rect(x + 4,  y + 4,  w, h, 255 - (110 * base) / 255);
-    fb_darken_rect(x + 2,  y + 2,  w, h, 255 - (140 * base) / 255);
+
+    for (int i = 0; i < 6; i++) {
+        int off = 12 - i * 2;
+        uint32_t f = (uint32_t)(255 - (int)((depth[i] * base) / 255));
+        fb_darken_rect(x + off, y + off, w, 2, f);
+        fb_darken_rect(x + off, y + off + h - 2, w, 2, f);
+        fb_darken_rect(x + off, y + off + 2, 2, h - 4, f);
+        fb_darken_rect(x + off + w - 2, y + off + 2, 2, h - 4, f);
+    }
+}
+
+static void draw_resize_handle(wnd_t *w) {
+    if (w->maximized) return;
+    int hx = w->x + w->w - RESIZE_SIZE;
+    int hy = w->y + w->h - RESIZE_SIZE;
+    uint32_t hcol = w->focused ? CLR_HANDLE : 0xFF6A7A8A;
+    for (int i = 0; i < 3; i++) {
+        int off = 2 + i * 4;
+        for (int j = 0; j < 4; j++)
+            fb_putpixel(hx + RESIZE_SIZE - 1 - off - j,
+                        hy + RESIZE_SIZE - 1 - j, hcol);
+    }
 }
 
 static void draw_window_frame(wnd_t *w) {
@@ -209,7 +227,10 @@ static void draw_window_frame(wnd_t *w) {
                               bw, bh - TITLEBAR_H,
                               TITLE_R, CLR_BODY);
 
-    fb_draw_string_aa(w->x + 12, w->y + 6, w->title, CLR_TITLE_FG, 0);
+    int title_w = w->w - 24 - 3 * 16;
+    if (title_w < FB_GLYPH_W) title_w = FB_GLYPH_W;
+    fb_draw_string_aa_clip(w->x + 12, w->y + 6, w->title,
+                           CLR_TITLE_FG, 0, title_w);
 
     int by_ = w->y + 10;
     int cx_close = w->x + w->w - 20;
@@ -247,40 +268,7 @@ void wm_draw_all(wm_draw_content_fn draw_content) {
         int cw = w->w - 8;
         int ch = w->h - TITLEBAR_H - 8;
         if (draw_content) draw_content(w->type, cx, cy, cw, ch);
-        if (!w->maximized) {
-            int hx = w->x + w->w - RESIZE_SIZE;
-            int hy = w->y + w->h - RESIZE_SIZE;
-            uint32_t hcol = w->focused ? CLR_HANDLE : 0xFF6A7A8A;
-            for (int i = 0; i < 3; i++) {
-                int off = 2 + i * 4;
-                for (int j = 0; j < 4; j++)
-                    fb_putpixel(hx + RESIZE_SIZE - 1 - off - j,
-                                hy + RESIZE_SIZE - 1 - j, hcol);
-            }
-        }
-    }
-}
-
-void wm_draw_window_only(int idx, wm_draw_content_fn draw_content) {
-    if (idx < 0 || idx >= g_count) return;
-    wnd_t *w = &g_wnd[idx];
-    if (!w->visible) return;
-    draw_window_frame(w);
-    int cx = w->x + 4;
-    int cy = w->y + TITLEBAR_H + 4;
-    int cw = w->w - 8;
-    int ch = w->h - TITLEBAR_H - 8;
-    if (draw_content) draw_content(w->type, cx, cy, cw, ch);
-    if (!w->maximized) {
-        int hx = w->x + w->w - RESIZE_SIZE;
-        int hy = w->y + w->h - RESIZE_SIZE;
-        uint32_t hcol = w->focused ? CLR_HANDLE : 0xFF6A7A8A;
-        for (int i = 0; i < 3; i++) {
-            int off = 2 + i * 4;
-            for (int j = 0; j < 4; j++)
-                fb_putpixel(hx + RESIZE_SIZE - 1 - off - j,
-                            hy + RESIZE_SIZE - 1 - j, hcol);
-        }
+        draw_resize_handle(w);
     }
 }
 

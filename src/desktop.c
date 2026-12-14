@@ -70,18 +70,18 @@ static void draw_icon_at(int idx, int ix, int iy) {
 
     // Подпись с тенью + AA-фон
     const char *lbl = g_labels[idx];
-    int lw = str_len(lbl) * 8;
+    int lw = str_len(lbl) * FB_GLYPH_W;
     int lx = ix + (ICON_CELL - lw) / 2;
-    int ly = iy + ICON_CELL - 22;
+    int ly = iy + ICON_CELL - 20;
 
     // Тёмный полупрозрачный пилюль-фон
-    fb_blend_round_rect_aa(lx - 6, ly - 4, lw + 12, 22, 8,
+    fb_blend_round_rect_aa(lx - 6, ly - 3, lw + 12, FB_SMALL_H + 6, 8,
                            sel ? 0xFF4A90E2 : 0xFF000000,
                            sel ? 200 : 120);
 
     // Тень текста (смещённая)
-    fb_draw_string_aa(lx + 1, ly + 1, lbl, 0xFF000000, 0);
-    fb_draw_string_aa(lx, ly, lbl, 0xFFFFFFFF, 0);
+    fb_draw_string_small_aa(lx + 1, ly + 1, lbl, 0xFF000000, 0);
+    fb_draw_string_small_aa(lx, ly, lbl, 0xFFFFFFFF, 0);
 }
 
 void desktop_draw(void) {

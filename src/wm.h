@@ -7,6 +7,8 @@
 #define WM_TITLEBAR_H      28
 #define WM_FRAME_PAD       4
 #define WM_CONTENT_BOTTOM  8
+#define WM_TOPBAR_H        52
+#define WM_DOCK_H          64
 
 #define WM_MAX 8
 
@@ -56,7 +58,6 @@ int  wm_is_minimized_any(wnd_type_t type);
 
 typedef void (*wm_draw_content_fn)(wnd_type_t type, int cx, int cy, int cw, int ch);
 void wm_draw_all(wm_draw_content_fn draw_content);
-void wm_draw_window_only(int idx, wm_draw_content_fn draw_content);
 
 void wm_set_title(int idx, const char *title);
 

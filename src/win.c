@@ -32,8 +32,8 @@ extern void     request_full_redraw(void);
 #define CLR_PROMPT    0xFF7AB8FF
 #define CLR_INPUT_BG  0xFF15243A
 #define CLR_CURSOR    0xFF7AB8FF
-#define LINE_H        14
-#define FONT_W        8
+#define LINE_H        FB_LINE_H
+#define FONT_W        FB_GLYPH_W
 #define PROMPT_W      (4 * FONT_W)
 
 static void str_copy(char *dst, const char *src, int max) {
@@ -106,7 +106,8 @@ void win_draw_content(win_t *w, int cx, int cy, int cw, int ch) {
 
     int ty = cy + 4;
     for (int i = start; i < w->history_count; i++) {
-        fb_draw_string_aa(cx + 8, ty, w->history[i], CLR_FG, CLR_BODY);
+        fb_draw_string_aa_clip(cx + 8, ty, w->history[i], CLR_FG, CLR_BODY,
+                               cw - 16);
         ty += LINE_H;
     }
 
@@ -117,7 +118,8 @@ void win_draw_content(win_t *w, int cx, int cy, int cw, int ch) {
     fb_draw_string_aa(cx + 12, text_y, "ksh$", CLR_PROMPT, CLR_INPUT_BG);
 
     int text_x = cx + 12 + PROMPT_W;
-    fb_draw_string_aa(text_x, text_y, w->input, CLR_FG, CLR_INPUT_BG);
+    fb_draw_string_aa_clip(text_x, text_y, w->input, CLR_FG, CLR_INPUT_BG,
+                           cw - 16 - PROMPT_W);
 
     if (w->cursor_visible) {
         int col = 0;

@@ -6,8 +6,8 @@
 #include <stdint.h>
 #include "fb.h"
 #include "gpu.h"
-#include "font8x8.h"
 #include "font8x16_aa.h"
+#include "font8x14_aa.h"
 
 static uint32_t *g_base        = 0;
 static uint32_t  g_w_phys      = 0;
@@ -16,14 +16,7 @@ static uint32_t  g_stride_phys = 0;
 static uint32_t  g_w_log       = 0;
 static uint32_t  g_h_log       = 0;
 
-static int       g_con_ready   = 0;
-static int       g_con_enabled = 1;
-static int       g_con_x = 0;
-static int       g_con_y = 0;
-static uint32_t  g_con_fg = 0xFFE0E0E0;
-static uint32_t  g_con_bg = 0xFF101828;
-
-#define LINE_H 10
+static int       g_ready       = 0;
 
 #define FB_MAX_DIRTY_RECTS 32
 typedef struct { int x0, y0, x1, y1; } fb_rect_t;
@@ -34,6 +27,11 @@ static int       g_dirty  = 0;
 
 static int g_clip_on = 0;
 static int g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
+
+#define FB_CLIP_STACK 8
+typedef struct { int on, x0, y0, x1, y1; } fb_clip_saved_t;
+static fb_clip_saved_t g_clip_stack[FB_CLIP_STACK];
+static int g_clip_sp = 0;
 
 static inline int imin_i(int a, int b) { return a < b ? a : b; }
 static inline int imax_i(int a, int b) { return a > b ? a : b; }
@@ -50,7 +48,42 @@ void fb_set_clip(int x, int y, int w, int h) {
     g_clip_x1 = (x1 < x) ? x : x1;
     g_clip_y1 = (y1 < y) ? y : y1;
 }
-void fb_reset_clip(void) { g_clip_on = 0; }
+void fb_reset_clip(void) { g_clip_on = 0; g_clip_sp = 0; }
+
+void fb_push_clip(int x, int y, int w, int h) {
+    if (g_clip_sp >= FB_CLIP_STACK) return;
+
+    int64_t x1i = (int64_t)x + w, y1i = (int64_t)y + h;
+    int x1 = (x1i > (int64_t)g_w_log) ? (int)g_w_log : (int)x1i;
+    int y1 = (y1i > (int64_t)g_h_log) ? (int)g_h_log : (int)y1i;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 < x) x1 = x;
+    if (y1 < y) y1 = y;
+    if (g_clip_on) {
+        if (x  < g_clip_x0) x  = g_clip_x0;
+        if (y  < g_clip_y0) y  = g_clip_y0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+    }
+
+    fb_clip_saved_t *s = &g_clip_stack[g_clip_sp++];
+    s->on = g_clip_on;
+    s->x0 = g_clip_x0; s->y0 = g_clip_y0;
+    s->x1 = g_clip_x1; s->y1 = g_clip_y1;
+
+    g_clip_on = 1;
+    g_clip_x0 = x; g_clip_y0 = y;
+    g_clip_x1 = x1; g_clip_y1 = y1;
+}
+
+void fb_pop_clip(void) {
+    if (g_clip_sp <= 0) { fb_reset_clip(); return; }
+    fb_clip_saved_t *s = &g_clip_stack[--g_clip_sp];
+    g_clip_on = s->on;
+    g_clip_x0 = s->x0; g_clip_y0 = s->y0;
+    g_clip_x1 = s->x1; g_clip_y1 = s->y1;
+}
 
 static int clip_phys(int *x0, int *y0, int *x1, int *y1) {
     if (*x0 < 0) *x0 = 0;
@@ -139,7 +172,7 @@ void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
     if (!base || w_phys < FB_SCALE || h_phys < FB_SCALE ||
         stride_phys < w_phys || w_phys > 8192 || h_phys > 8192) {
         g_base = 0;
-        g_con_ready = 0;
+        g_ready = 0;
         return;
     }
     g_base        = base;
@@ -148,11 +181,11 @@ void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
     g_stride_phys = stride_phys;
     g_w_log       = w_phys / FB_SCALE;
     g_h_log       = h_phys / FB_SCALE;
-    g_con_x = 0; g_con_y = 0;
-    g_con_ready = 1; g_con_enabled = 1;
+    g_ready = 1;
     g_dirty = 0;
     g_nrects = 0;
     g_clip_on = 0;
+    g_clip_sp = 0;
 }
 
 uint32_t fb_width(void)  { return g_w_log; }
@@ -232,26 +265,6 @@ void fb_darken_rect(int x, int y, int w, int h, uint32_t factor) {
     g_dirty = 1;
 }
 
-void fb_draw_char(int x, int y, char c, uint32_t fg, uint32_t bg) {
-    if (!g_base) return;
-    unsigned ch = (unsigned char)c;
-    if (ch < 0x20 || ch > 0x7F) ch = '?';
-    const uint8_t *glyph = font8x8_basic[ch - 0x20];
-    for (int row = 0; row < 8; row++) {
-        uint8_t bits = glyph[row];
-        for (int col = 0; col < 8; col++)
-            fb_putpixel(x + col, y + row, (bits & (1u << col)) ? fg : bg);
-    }
-}
-
-void fb_draw_string(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
-    while (*s) {
-        if (*s == '\n') { x = 0; y += LINE_H; s++; continue; }
-        fb_draw_char(x, y, *s, fg, bg);
-        x += 8; s++;
-    }
-}
-
 int font_index(uint32_t cp) {
     if (cp >= 0x20 && cp <= 0x7F) return (int)(cp - 0x20);
     if (cp >= 0x0410 && cp <= 0x044F) {
@@ -265,20 +278,23 @@ int font_index(uint32_t cp) {
     return -1;
 }
 
-void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
-    fb_mark_dirty(x, y, 8, 16);
+static void draw_glyph_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg,
+                          const uint8_t *glyphs, int stride,
+                          int rows, int height)
+{
+    fb_mark_dirty(x, y, FB_GLYPH_W, height);
     if (!g_base) return;
     int idx = font_index(cp);
     if (idx < 0) return;
-    const uint8_t (*glyph)[16] = font8x16_aa[idx];
+    const uint8_t *glyph = glyphs + (uint64_t)idx * (uint64_t)stride;
 
     // 64-bit: x * FB_SCALE must not overflow int for out-of-range x.
     int64_t px0 = (int64_t)x * FB_SCALE;
     int64_t py0 = (int64_t)y * FB_SCALE;
 
-    for (int row = 0; row < 32; row++) {
+    for (int row = 0; row < rows; row++) {
         for (int col = 0; col < 16; col++) {
-            uint32_t a = glyph[row][col];
+            uint32_t a = glyph[row * 16 + col];
             int64_t px = px0 + col;
             int64_t py = py0 + row;
             if (px < 0 || py < 0) continue;
@@ -301,6 +317,16 @@ void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
         }
     }
     g_dirty = 1;
+}
+
+void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
+    draw_glyph_aa(x, y, cp, fg, bg, &font8x16_aa[0][0][0], 32 * 16,
+                  32, FB_GLYPH_H);
+}
+
+void fb_draw_cp_small_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
+    draw_glyph_aa(x, y, cp, fg, bg, &font8x14_aa[0][0][0], 28 * 16,
+                  28, FB_SMALL_H);
 }
 
 void fb_draw_char_aa(int x, int y, char c, uint32_t fg, uint32_t bg) {
@@ -349,17 +375,86 @@ static int u8_decode(const char *s, uint32_t *out) {
     return 1;
 }
 
-void fb_draw_string_aa(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
-    int cx = x;
-    while (*s) {
-        if (*s == '\n') { cx = x; y += 16; s++; continue; }
+static int u8_count(const char *s) {
+    int n = 0;
+    const char *p = s;
+    while (*p) {
         uint32_t cp;
-        int n = u8_decode(s, &cp);
-        if (n <= 0) { s++; continue; }
-        fb_draw_cp_aa(cx, y, cp, fg, bg);
-        cx += 8;
-        s += n;
+        int k = u8_decode(p, &cp);
+        if (k <= 0) k = 1;
+        p += k;
+        n++;
     }
+    return n;
+}
+
+int fb_text_width(const char *s) {
+    if (!s) return 0;
+    return u8_count(s) * FB_GLYPH_W;
+}
+
+static void draw_string_core(int x, int y, const char *s, uint32_t fg,
+                             uint32_t bg, int height, int max_chars, int small)
+{
+    if (!s || max_chars == 0) return;
+    int truncated = 0;
+    if (max_chars > 0) {
+        int total = u8_count(s);
+        if (total > max_chars) { max_chars -= 3; truncated = 1; }
+        if (max_chars < 1) { max_chars = 1; truncated = 1; }
+    }
+
+    int cx = x;
+    int drawn = 0;
+    const char *p = s;
+    while (*p && (max_chars < 0 || drawn < max_chars)) {
+        if (*p == '\n') { cx = x; y += height; p++; continue; }
+        uint32_t cp;
+        int n = u8_decode(p, &cp);
+        if (n <= 0) { p++; continue; }
+        if (small) fb_draw_cp_small_aa(cx, y, cp, fg, bg);
+        else       fb_draw_cp_aa(cx, y, cp, fg, bg);
+        cx += FB_GLYPH_W;
+        p += n;
+        drawn++;
+    }
+
+    if (truncated) {
+        for (int i = 0; i < 3; i++) {
+            if (small) fb_draw_cp_small_aa(cx, y, '.', fg, bg);
+            else       fb_draw_cp_aa(cx, y, '.', fg, bg);
+            cx += FB_GLYPH_W;
+        }
+    }
+}
+
+void fb_draw_string_aa(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
+    draw_string_core(x, y, s, fg, bg, FB_LINE_H, -1, 0);
+}
+
+void fb_draw_string_small_aa(int x, int y, const char *s,
+                             uint32_t fg, uint32_t bg) {
+    draw_string_core(x, y, s, fg, bg, FB_SMALL_LINE_H, -1, 1);
+}
+
+static int chars_for_width(const char *s, int max_w) {
+    int total = u8_count(s);
+    if (max_w <= 0) return 0;
+    if ((int64_t)total * FB_GLYPH_W <= max_w) return total;
+    int keep = max_w / FB_GLYPH_W;
+    return keep < 4 ? 1 : keep;
+}
+
+void fb_draw_string_aa_clip(int x, int y, const char *s,
+                            uint32_t fg, uint32_t bg, int max_w) {
+    draw_string_core(x, y, s, fg, bg, FB_LINE_H,
+                     chars_for_width(s, max_w), 0);
+}
+
+void fb_draw_string_small_aa_clip(int x, int y, const char *s,
+                                  uint32_t fg, uint32_t bg, int max_w) {
+    draw_string_core(x, y, s, fg, bg, FB_SMALL_LINE_H,
+                     chars_for_width(s, max_w), 1);
 }
 
 // ============================================================
@@ -648,11 +743,19 @@ void fb_blit_argb(int x, int y, int w, int h, const uint32_t *pixels) {
     }
     if (x0 >= x1 || y0 >= y1) return;
     for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            uint32_t src = pixels[(uint64_t)(py - y) * w + (px - x)];
-            if (((src >> 24) & 0xFF) == 0) continue;
-            uint32_t dst = fb_getpixel(px, py);
-            fb_putpixel(px, py, blend_argb(src, dst));
+        const uint32_t *src_row = pixels + (uint64_t)(py - y) * w + (x0 - x);
+        int fy0 = py * FB_SCALE;
+        for (int j = 0; j < FB_SCALE; j++) {
+            uint32_t *dst = g_base + (uint32_t)(fy0 + j) * g_stride_phys
+                            + x0 * FB_SCALE;
+            for (int i = 0; i < x1 - x0; i++) {
+                uint32_t src = src_row[i];
+                uint32_t c;
+                if (((src >> 24) & 0xFF) == 0) c = dst[0];
+                else                           c = blend_argb(src, dst[0]);
+                for (int k = 0; k < FB_SCALE; k++) dst[k] = c;
+                dst += FB_SCALE;
+            }
         }
     }
     g_dirty = 1;
@@ -675,13 +778,19 @@ void fb_blit_argb_scaled(int x, int y, int dw, int dh,
     }
     if (x0 >= x1 || y0 >= y1) return;
     for (int py = y0; py < y1; py++) {
-        int sy = (py - y) * sh / dh;
-        for (int px = x0; px < x1; px++) {
-            int sx = (px - x) * sw / dw;
-            uint32_t src = pixels[(uint64_t)sy * sw + sx];
-            if (((src >> 24) & 0xFF) == 0) continue;
-            uint32_t dst = fb_getpixel(px, py);
-            fb_putpixel(px, py, blend_argb(src, dst));
+        const uint32_t *src_row = pixels + (uint64_t)((py - y) * sh / dh) * sw;
+        int fy0 = py * FB_SCALE;
+        for (int j = 0; j < FB_SCALE; j++) {
+            uint32_t *dst = g_base + (uint32_t)(fy0 + j) * g_stride_phys
+                            + x0 * FB_SCALE;
+            for (int i = x0; i < x1; i++) {
+                uint32_t src = src_row[(i - x) * sw / dw];
+                uint32_t c;
+                if (((src >> 24) & 0xFF) == 0) c = dst[0];
+                else                           c = blend_argb(src, dst[0]);
+                for (int k = 0; k < FB_SCALE; k++) dst[k] = c;
+                dst += FB_SCALE;
+            }
         }
     }
     g_dirty = 1;
@@ -720,33 +829,6 @@ void fb_blit_rgb(int x, int y, int w, int h, const uint32_t *pixels) {
     g_dirty = 1;
 }
 
-int fb_console_is_ready(void) { return g_con_ready && g_con_enabled; }
-void fb_console_clear(void) {
-    if (!g_con_ready) return;
-    fb_fill_rect(0, 0, (int)g_w_log, (int)g_h_log, g_con_bg);
-    g_con_x = 0; g_con_y = 0;
-}
-static void wipe_rest_of_line(void) {
-    if (g_con_y + 8 > (int)g_h_log || g_con_x >= (int)g_w_log) return;
-    fb_fill_rect(g_con_x, g_con_y, (int)g_w_log - g_con_x, 8, g_con_bg);
-}
-static void next_line(void) {
-    g_con_x = 0;
-    g_con_y += LINE_H;
-    if (g_con_y + 8 > (int)g_h_log) { fb_console_clear(); return; }
-    fb_fill_rect(0, g_con_y, (int)g_w_log, 8, g_con_bg);
-}
-void fb_console_putc(char c) {
-    if (!g_con_ready || !g_con_enabled) return;
-    if (c == '\r') { wipe_rest_of_line(); g_con_x = 0; return; }
-    if (c == '\n') { wipe_rest_of_line(); next_line(); return; }
-    if ((unsigned char)c < 0x20) return;
-    if (g_con_x + 8 > (int)g_w_log) next_line();
-    fb_draw_char(g_con_x, g_con_y, c, g_con_fg, g_con_bg);
-    g_con_x += 8;
-}
-
-
 void fb_get_pixels(int x, int y, int w, int h, uint32_t *out) {
     if (!g_base || !out || w <= 0 || h <= 0) return;
     int px = x * FB_SCALE;
@@ -776,16 +858,12 @@ void fb_put_pixels(int x, int y, int w, int h, const uint32_t *in) {
 }
 
 void fb_flush(void) {
-    if (!g_con_ready) return;
-    g_con_enabled = 0;
-    int ok = gpu_flush();
-    g_con_enabled = 1;
-    if (ok) { g_dirty = 0; g_nrects = 0; }
+    if (!g_ready) return;
+    if (gpu_flush()) { g_dirty = 0; g_nrects = 0; }
 }
 void fb_flush_dirty(void) {
-    if (!g_con_ready || !g_dirty || g_nrects == 0) return;
+    if (!g_ready || !g_dirty || g_nrects == 0) return;
 
-    g_con_enabled = 0;
     int ok = 1;
     for (int i = 0; i < g_nrects; i++) {
         fb_rect_t *r = &g_rects[i];
@@ -798,7 +876,6 @@ void fb_flush_dirty(void) {
             break;
         }
     }
-    g_con_enabled = 1;
 
     if (!ok) return;
 

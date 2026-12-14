@@ -228,24 +228,24 @@ static void draw_type_icon(int x, int y, pers_src_t src, int preset_idx) {
     if (src == PERS_PRESET) {
         uint32_t top = 0xFF4A90E2, bot = 0xFF2A4A75;
         wallpaper_preset_colors(preset_idx, &top, &bot);
-        // Мини-градиент 12×12
-        for (int j = 0; j < 12; j++) {
-            uint32_t t = (uint32_t)j * 255 / 11;
+        // Мини-градиент 16×16
+        for (int j = 0; j < 16; j++) {
+            uint32_t t = (uint32_t)j * 255 / 15;
             uint32_t inv = 255 - t;
             uint32_t r = (((top >> 16) & 0xFF) * inv + ((bot >> 16) & 0xFF) * t) / 255;
             uint32_t g = (((top >> 8)  & 0xFF) * inv + ((bot >> 8)  & 0xFF) * t) / 255;
             uint32_t b = (( top        & 0xFF) * inv + ( bot        & 0xFF) * t) / 255;
             uint32_t c = 0xFF000000u | (r << 16) | (g << 8) | b;
-            fb_fill_rect(x, y + j, 12, 1, c);
+            fb_fill_rect(x, y + j, 16, 1, c);
         }
     } else if (src == PERS_INITRD) {
         // Зелёная "P"
-        fb_fill_rect(x, y, 12, 12, 0xFF1A4A22);
-        fb_draw_char(x + 2, y + 2, 'P', 0xFFB0FFB0, 0xFF1A4A22);
+        fb_fill_rect(x, y, 16, 16, 0xFF1A4A22);
+        fb_draw_cp_small_aa(x + 1, y + 1, 'P', 0xFFB0FFB0, 0xFF1A4A22);
     } else if (src == PERS_MEDIA) {
         // Жёлтый диск
-        fb_fill_rect(x, y, 12, 12, 0xFF4A3A0A);
-        fb_draw_char(x + 2, y + 2, 'M', 0xFFFFE080, 0xFF4A3A0A);
+        fb_fill_rect(x, y, 16, 16, 0xFF4A3A0A);
+        fb_draw_cp_small_aa(x + 1, y + 1, 'M', 0xFFFFE080, 0xFF4A3A0A);
     }
 }
 
@@ -276,18 +276,12 @@ static void draw_list(pers_t *p, int x, int y, int w, int h) {
         pers_item_t *it = &p->items[idx];
         uint32_t fg = is_sel ? CLR_SELECT_FG : CLR_FG;
 
-        draw_type_icon(x + 6, ry + 5, it->src, it->preset_idx);
+        draw_type_icon(x + 6, ry + 3, it->src, it->preset_idx);
 
         // Имя, обрезаем до ширины
-        int max_chars = (w - 26) / 8;
-        char buf[64];
-        int n = 0;
-        while (it->name[n] && n < max_chars && n < 63) {
-            buf[n] = it->name[n];
-            n++;
-        }
-        buf[n] = 0;
-        fb_draw_string(x + 22, ry + 7, buf, fg, is_sel ? CLR_SELECT : CLR_LIST_BG);
+        fb_draw_string_small_aa_clip(x + 28, ry + 4, it->name, fg,
+                                     is_sel ? CLR_SELECT : CLR_LIST_BG,
+                                     w - 28 - 8);
     }
 
     // Скроллбар справа (если нужен)
@@ -349,7 +343,8 @@ static void draw_preview_area(pers_t *p, int x, int y, int w, int h) {
     fb_fill_rect(x + w - 2, y, 2, h, CLR_PREVIEW_BORDER);
 
     if (p->selected < 0 || p->selected >= p->count) {
-        fb_draw_string(x + 12, y + 12, "no selection", CLR_FG_DIM, CLR_PREVIEW_BG);
+        fb_draw_string_small_aa(x + 12, y + 12, "no selection",
+                                CLR_FG_DIM, CLR_PREVIEW_BG);
         return;
     }
 
@@ -366,34 +361,41 @@ static void draw_preview_area(pers_t *p, int x, int y, int w, int h) {
         fb_fill_gradient_v(inner_x, inner_y, inner_w, inner_h, top, bot);
 
         // Имя пресета внизу
-        int nl = str_len(it->name);
-        int nx = inner_x + (inner_w - nl * 8) / 2;
+        int nl = fb_text_width(it->name);
+        int nx = inner_x + (inner_w - nl) / 2;
         int ny = inner_y + inner_h - 22;
-        fb_fill_rect(nx - 6, ny - 4, nl * 8 + 12, 20, 0x80000000);
-        fb_draw_string_aa(nx, ny, it->name, 0xFFFFFFFF, 0);
+        fb_fill_rect(nx - 6, ny - 2, nl + 12, FB_SMALL_H + 6, 0x80000000);
+        fb_draw_string_small_aa(nx, ny, it->name, 0xFFFFFFFF, 0);
         return;
     }
 
     if (p->preview_for != p->selected || !p->preview.ok) {
         // Превью не загружено
-        fb_draw_string(x + 12, y + 12, "loading preview...", CLR_FG_DIM, CLR_PREVIEW_BG);
+        fb_draw_string_small_aa(x + 12, y + 12, "loading preview...",
+                                CLR_FG_DIM, CLR_PREVIEW_BG);
         // Всё равно покажем имя
-        fb_draw_string(x + 12, y + 28, it->name, CLR_FG, CLR_PREVIEW_BG);
+        fb_draw_string_small_aa(x + 12, y + 30, it->name, CLR_FG, CLR_PREVIEW_BG);
         return;
     }
 
     blit_cover(inner_x, inner_y, inner_w, inner_h, &p->preview);
 
     // Имя файла внизу полупрозрачно
-    int nl = str_len(it->name);
-    int nx = inner_x + (inner_w - nl * 8) / 2;
+    int nl = fb_text_width(it->name);
+    int nx = inner_x + (inner_w - nl) / 2;
     int ny = inner_y + inner_h - 22;
-    fb_fill_rect(nx - 6, ny - 4, nl * 8 + 12, 20, 0x80000000);
-    fb_draw_string_aa(nx, ny, it->name, 0xFFFFFFFF, 0);
+    fb_fill_rect(nx - 6, ny - 2, nl + 12, FB_SMALL_H + 6, 0x80000000);
+    fb_draw_string_small_aa(nx, ny, it->name, 0xFFFFFFFF, 0);
 }
 
 static void draw_status(pers_t *p, int x, int y, int w, int h) {
     fb_fill_rect(x, y, w, h, CLR_STATUS);
+
+    // Кнопка "Set as wallpaper"
+    int btn_w = 190;
+    int btn_h = 22;
+    int bx = x + w - btn_w - 8;
+    int by = y + (h - btn_h) / 2;
 
     // "current: <name>"
     char buf[96];
@@ -403,23 +405,22 @@ static void draw_status(pers_t *p, int x, int y, int w, int h) {
     const char *cur = wallpaper_current_name();
     for (int j = 0; cur && cur[j] && i < 80; j++) buf[i++] = cur[j];
     buf[i] = 0;
-    fb_draw_string(x + 8, y + 9, buf, CLR_STATUS_FG, CLR_STATUS);
 
-    // Кнопка "Set as wallpaper"
-    int btn_w = 190;
-    int btn_h = 22;
-    int bx = x + w - btn_w - 8;
-    int by = y + (h - btn_h) / 2;
+    int text_y = y + (h - FB_SMALL_H) / 2;
+    fb_draw_string_small_aa_clip(x + 8, text_y, buf, CLR_STATUS_FG,
+                                 CLR_STATUS, bx - 8 - (x + 8) - 70);
+
     fb_fill_round_rect_aa(bx, by, btn_w, btn_h, 6, CLR_BTN);
     const char *label = "Set as wallpaper";
-    int lw = str_len(label) * 8;
-    fb_draw_string(bx + (btn_w - lw) / 2, by + 6, label, CLR_BTN_TEXT, CLR_BTN);
+    int lw = fb_text_width(label);
+    fb_draw_string_small_aa(bx + (btn_w - lw) / 2, by + (btn_h - FB_SMALL_H) / 2,
+                            label, CLR_BTN_TEXT, CLR_BTN);
 
     // Статус справа от кнопки (перед ней)
     if (p->status_msg == 1) {
-        fb_draw_string(bx - 80, y + 9, "applied", CLR_OK, CLR_STATUS);
+        fb_draw_string_small_aa(bx - 76, text_y, "applied", CLR_OK, CLR_STATUS);
     } else if (p->status_msg == 2) {
-        fb_draw_string(bx - 70, y + 9, "error", CLR_ERR, CLR_STATUS);
+        fb_draw_string_small_aa(bx - 66, text_y, "error", CLR_ERR, CLR_STATUS);
     }
 }
 

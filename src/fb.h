@@ -8,6 +8,14 @@
 // Фреймбуфер реально 2560×1600, но весь UI работает в 1280×800.
 #define FB_SCALE 2
 
+// Шаг глифа одинаковый у обоих кеглей — вся вёрстка считает ширину как
+// «символы × FB_GLYPH_W».
+#define FB_GLYPH_W   8
+#define FB_GLYPH_H   16
+#define FB_SMALL_H   14
+#define FB_LINE_H    FB_GLYPH_H
+#define FB_SMALL_LINE_H (FB_SMALL_H + 2)
+
 void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
              uint32_t stride_phys);
 
@@ -24,12 +32,19 @@ void fb_blend_rect(int x, int y, int w, int h, uint32_t color, uint32_t alpha);
 void fb_blend_round_rect_aa(int x, int y, int w, int h, int r,
                             uint32_t color, uint32_t alpha);
 
-void fb_draw_char(int x, int y, char c, uint32_t fg, uint32_t bg);
-void fb_draw_string(int x, int y, const char *s, uint32_t fg, uint32_t bg);
-
 void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg);
 void fb_draw_char_aa(int x, int y, char c, uint32_t fg, uint32_t bg);
 void fb_draw_string_aa(int x, int y, const char *s, uint32_t fg, uint32_t bg);
+
+void fb_draw_cp_small_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg);
+void fb_draw_string_small_aa(int x, int y, const char *s,
+                             uint32_t fg, uint32_t bg);
+
+int  fb_text_width(const char *s);
+void fb_draw_string_aa_clip(int x, int y, const char *s,
+                            uint32_t fg, uint32_t bg, int max_w);
+void fb_draw_string_small_aa_clip(int x, int y, const char *s,
+                                  uint32_t fg, uint32_t bg, int max_w);
 
 void fb_draw_line_aa(int x0, int y0, int x1, int y1,
                      uint32_t color, uint32_t alpha);
@@ -49,13 +64,11 @@ void fb_fill_round_rect_aa(int x, int y, int w, int h, int r, uint32_t color);
 void fb_fill_round_rect_top_aa(int x, int y, int w, int h, int r, uint32_t color);
 void fb_fill_round_rect_bot_aa(int x, int y, int w, int h, int r, uint32_t color);
 
-void fb_console_putc(char c);
-void fb_console_clear(void);
-int  fb_console_is_ready(void);
-
 void fb_mark_dirty(int x, int y, int w, int h);
 void fb_set_clip(int x, int y, int w, int h);
 void fb_reset_clip(void);
+void fb_push_clip(int x, int y, int w, int h);
+void fb_pop_clip(void);
 void fb_flush(void);
 void fb_flush_dirty(void);
 void fb_get_pixels(int x, int y, int w, int h, uint32_t *out);

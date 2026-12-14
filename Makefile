@@ -97,7 +97,6 @@ C_SOURCES := \
     $(SRC_DIR)/pci.c \
     $(SRC_DIR)/gpu.c \
     $(SRC_DIR)/fb.c \
-    $(SRC_DIR)/font8x8.c \
     $(SRC_DIR)/kbd.c \
     $(SRC_DIR)/mouse.c \
     $(SRC_DIR)/win.c \
@@ -134,6 +133,7 @@ C_SOURCES := \
 
 GEN_C := \
     $(BUILD_DIR)/font8x16_aa.c \
+    $(BUILD_DIR)/font8x14_aa.c \
     $(BUILD_DIR)/initrd_data.c
 
 ASM_OBJS := \
@@ -203,7 +203,12 @@ endef
 $(foreach p,$(USER_PROGS),$(eval $(call build_user_prog,$(p))))
 
 $(BUILD_DIR)/font8x16_aa.c: $(SCRIPTS)/mkfont.py | $(BUILD_DIR)
-	$(PYTHON) $(SCRIPTS)/mkfont.py auto $@
+	$(PYTHON) $(SCRIPTS)/mkfont.py $@ --name font8x16_aa \
+	    --header font8x16_aa.h --cell-h 32 --size 24 --baseline 24
+
+$(BUILD_DIR)/font8x14_aa.c: $(SCRIPTS)/mkfont.py | $(BUILD_DIR)
+	$(PYTHON) $(SCRIPTS)/mkfont.py $@ --name font8x14_aa \
+	    --header font8x14_aa.h --cell-h 28 --size 21 --baseline 21
 
 INITRD_ELFS := $(foreach p,$(USER_PROGS),$(INITRD_DIR)/$(p).elf)
 
@@ -369,6 +374,13 @@ $(BUILD_DIR)/virtio_gpu_test: tests/virtio_gpu_test.c \
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
 	    tests/virtio_gpu_test.c -o $@
 
+$(BUILD_DIR)/fb_test: tests/fb_test.c $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h \
+                      $(BUILD_DIR)/font8x16_aa.c $(BUILD_DIR)/font8x14_aa.c \
+                      $(SRC_DIR)/gpu.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
+	    tests/fb_test.c $(SRC_DIR)/fb.c $(BUILD_DIR)/font8x16_aa.c \
+	    $(BUILD_DIR)/font8x14_aa.c -o $@
+
 -include $(C_OBJS:.o=.d) $(GEN_OBJS:.o=.d)
 
 host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test \
@@ -381,7 +393,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test \
            $(BUILD_DIR)/cap_descriptor_test \
            $(BUILD_DIR)/cryptovault_test \
-           $(BUILD_DIR)/sbuf_test
+           $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/fb_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -401,6 +413,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cap_descriptor_test
 	$(BUILD_DIR)/cryptovault_test
 	$(BUILD_DIR)/sbuf_test
+	$(BUILD_DIR)/fb_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress

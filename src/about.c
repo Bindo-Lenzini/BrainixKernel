@@ -25,15 +25,6 @@
 
 static int str_len(const char *s) { int n = 0; while (s[n]) n++; return n; }
 
-static int u8_len(const char *s) {
-    int n = 0;
-    while (*s) {
-        if (((uint8_t)*s & 0xC0) != 0x80) n++;
-        s++;
-    }
-    return n;
-}
-
 static void u64_to_str(uint64_t v, char *out, int max) {
     char tmp[24]; int t = 0;
     if (v == 0) tmp[t++] = '0';
@@ -180,12 +171,13 @@ static void hr(int x, int y, int w) {
     fb_blend_rect(x, y, w, 1, CLR_SEP, 220);
 }
 static void section(int x, int y, const char *text) {
-    fb_draw_string_aa(x, y, text, CLR_FG_DIM, CLR_BG);
+    fb_draw_string_small_aa(x, y + 3, text, CLR_FG_DIM, CLR_BG);
 }
 static void row(int x, int y, int w, const char *label, const char *value) {
-    fb_draw_string_aa(x, y, label, CLR_FG_DIM, CLR_BG);
-    int vpx = u8_len(value) * 8;
-    fb_draw_string_aa(x + w - vpx, y, value, CLR_FG, CLR_BG);
+    int vpx = fb_text_width(value);
+    int lw = w - vpx - FB_GLYPH_W;
+    fb_draw_string_small_aa_clip(x, y + 4, label, CLR_FG_DIM, CLR_BG, lw);
+    fb_draw_string_small_aa(x + w - vpx, y + 4, value, CLR_FG, CLR_BG);
 }
 
 // ============================================================
@@ -278,7 +270,7 @@ void about_draw_content(int cx, int cy, int cw, int ch) {
         for (int j = 0; pct_s[j]; j++) pbuf[i++] = pct_s[j];
         pbuf[i++] = '%';
         pbuf[i] = 0;
-        int tw = u8_len(pbuf) * 8;
+        int tw = fb_text_width(pbuf);
         fb_draw_string_aa(donut_cx - tw / 2, donut_cy - 8, pbuf, CLR_FG, CLR_BG);
     }
 
@@ -343,6 +335,6 @@ void about_draw_content(int cx, int cy, int cw, int ch) {
     fb_fill_round_rect_aa(bx, by, BTN_W, BTN_H, 8, CLR_BTN);
     fb_blend_rect(bx + 4, by + 1, BTN_W - 8, 1, 0xFFFFFFFF, 60);
     const char *label = "System Report";
-    int lw = u8_len(label) * 8;
+    int lw = fb_text_width(label);
     fb_draw_string_aa(bx + (BTN_W - lw) / 2, by + 6, label, CLR_FG, CLR_BTN);
 }

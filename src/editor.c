@@ -115,8 +115,8 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
     int status_h = 22;
     int sb_w = 10;
     int tx = cx + 8, ty = cy + 4;
-    int cols = (cw - 16 - sb_w - 4) / 8;
-    int rows = (ch - status_h - 6) / 12;
+    int cols = (cw - 16 - sb_w - 4) / FB_GLYPH_W;
+    int rows = (ch - status_h - 6) / FB_LINE_H;
     if (rows < 1) rows = 1;
     if (cols < 1) cols = 1;
     e->visible_rows = rows;
@@ -129,13 +129,19 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
 
     int cur_line = editor_line_of(e, e->cursor);
     uint32_t cur_line_start = editor_line_start(e, cur_line);
-    int cur_col = (int)(e->cursor - cur_line_start);
+    int cur_col = 0;
+    for (uint32_t p = cur_line_start; p < e->cursor && p < e->len; ) {
+        uint32_t nxt = u8_next(e->buf, e->len, p);
+        if (nxt <= p) break;
+        p = nxt;
+        cur_col++;
+    }
 
     for (int r = 0; r < rows; r++) {
         int line = e->scroll_line + r;
         if (line >= total_lines) break;
         uint32_t start = editor_line_start(e, line);
-        int ry = ty + r * 12;
+        int ry = ty + r * FB_LINE_H;
 
         uint32_t pos = start;
         int col = 0;
@@ -151,7 +157,8 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
             int under_cursor = (e->cursor >= pos && e->cursor < next);
             if (under_cursor && e->cursor_visible) {
                 // Рисуем блок курсора
-                fb_fill_rect(tx + col * 8, ry, 8, 12, CLR_CURSOR);
+                fb_fill_rect(tx + col * FB_GLYPH_W, ry,
+                             FB_GLYPH_W, FB_LINE_H, CLR_CURSOR);
             }
 
             // Рисуем символ (UTF-8 декодируется в fb_draw_string_aa)
@@ -160,9 +167,9 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
                 tmp[k - pos] = e->buf[k];
 
             if (under_cursor && e->cursor_visible) {
-                fb_draw_string_aa(tx + col * 8, ry - 2, tmp, CLR_BODY, 0);
+                fb_draw_string_aa(tx + col * FB_GLYPH_W, ry, tmp, CLR_BODY, 0);
             } else {
-                fb_draw_string_aa(tx + col * 8, ry - 2, tmp, CLR_FG, CLR_BODY);
+                fb_draw_string_aa(tx + col * FB_GLYPH_W, ry, tmp, CLR_FG, CLR_BODY);
             }
             col++;
             pos = next;
@@ -173,7 +180,8 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
             uint32_t line_end = start;
             while (line_end < e->len && e->buf[line_end] != '\n') line_end++;
             if (e->cursor == line_end && cur_col < cols) {
-                fb_fill_rect(tx + col * 8, ry, 8, 12, CLR_CURSOR);
+                fb_fill_rect(tx + col * FB_GLYPH_W, ry,
+                             FB_GLYPH_W, FB_LINE_H, CLR_CURSOR);
             }
         }
     }
@@ -181,9 +189,9 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
     if (e->cursor == e->len && e->cursor_visible) {
         int cur_row = cur_line - e->scroll_line;
         if (cur_row >= 0 && cur_row < rows) {
-            int px = tx + cur_col * 8;
-            int py = ty + cur_row * 12;
-            fb_fill_rect(px, py, 8, 12, CLR_CURSOR);
+            int px = tx + cur_col * FB_GLYPH_W;
+            int py = ty + cur_row * FB_LINE_H;
+            fb_fill_rect(px, py, FB_GLYPH_W, FB_LINE_H, CLR_CURSOR);
         }
     }
 
@@ -212,7 +220,18 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
     for (int j = 0; e->name[j] && i < 60; j++) title[i++] = e->name[j];
     if (e->dirty) { title[i++] = ' '; title[i++] = '*'; }
     title[i] = 0;
-    fb_draw_string(cx + 8, sy + 7, title, CLR_STATUSFG, CLR_STATUS);
+
+    const char *right = 0;
+    uint32_t rcol = CLR_STATUSFG;
+    if (e->status_msg == 1) { right = "saved"; rcol = CLR_OK; }
+    if (e->status_msg == 2) { right = "error"; rcol = CLR_ERR; }
+
+    int text_y = sy + (status_h - FB_SMALL_H) / 2;
+    int right_w = right ? fb_text_width(right) + 8 : 0;
+    int line_w = cw - 16 - sb_w - 4 - right_w;
+    int name_w = fb_text_width(title);
+    fb_draw_string_small_aa_clip(cx + 8, text_y, title, CLR_STATUSFG,
+                                 CLR_STATUS, line_w);
 
     {
         char inf[32];
@@ -231,17 +250,18 @@ void editor_draw_content(editor_t *e, int cx, int cy, int cw, int ch) {
         while (ttl) { tmp[t++] = (char)('0' + (ttl % 10)); ttl /= 10; }
         while (t > 0) inf[p++] = tmp[--t];
         inf[p] = 0;
-        fb_draw_string(cx + 8 + (i + 1) * 8, sy + 7, inf, CLR_STATUSFG, CLR_STATUS);
+
+        int info_x = cx + 8 + name_w + FB_GLYPH_W;
+        int info_w = cx + cw - sb_w - 12 - right_w - info_x;
+        if (info_w >= FB_GLYPH_W)
+            fb_draw_string_small_aa_clip(info_x, text_y, inf, CLR_STATUSFG,
+                                         CLR_STATUS, info_w);
     }
 
-    const char *right = 0;
-    uint32_t rcol = CLR_STATUSFG;
-    if (e->status_msg == 1) { right = "saved"; rcol = CLR_OK; }
-    if (e->status_msg == 2) { right = "error"; rcol = CLR_ERR; }
     if (right) {
         int rlen = str_len(right);
-        int rx = cx + cw - 8 - rlen * 8 - sb_w - 4;
-        fb_draw_string(rx, sy + 7, right, rcol, CLR_STATUS);
+        int rx = cx + cw - 8 - rlen * FB_GLYPH_W - sb_w - 4;
+        fb_draw_string_small_aa(rx, text_y, right, rcol, CLR_STATUS);
     }
 }
 

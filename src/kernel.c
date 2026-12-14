@@ -293,18 +293,15 @@ int ksh_request_personalize(void) { g_pers_request = 1; return 1; }
 // ---- Dock ----
 #define DOCK_H        64
 #define DOCK_W        280
-#define DOCK_X        ((1280 - DOCK_W) / 2)
-#define DOCK_Y        (800 - DOCK_H - 12)
 #define ICON_CELL     48
 #define ICON_PAD      16
 #define ICON_GAP      14
 
-static const int g_cell_x[4] = {
-    DOCK_X + ICON_PAD + (ICON_CELL + ICON_GAP) * 0,
-    DOCK_X + ICON_PAD + (ICON_CELL + ICON_GAP) * 1,
-    DOCK_X + ICON_PAD + (ICON_CELL + ICON_GAP) * 2,
-    DOCK_X + ICON_PAD + (ICON_CELL + ICON_GAP) * 3,
-};
+static int dock_x(void) { return ((int)fb_width() - DOCK_W) / 2; }
+static int dock_y(void) { return (int)fb_height() - DOCK_H - 12; }
+static int dock_cell_x(int i) {
+    return dock_x() + ICON_PAD + (ICON_CELL + ICON_GAP) * i;
+}
 
 static const uint8_t cursor_pattern[MOUSE_H][MOUSE_W] = {
     {1,1,0,0,0,0,0,0,0,0,0,0},
@@ -350,11 +347,14 @@ static void cursor_show(void) {
 
 
 static void draw_content(wnd_type_t type, int cx, int cy, int cw, int ch) {
+    if (cw <= 0 || ch <= 0) return;
+    fb_push_clip(cx, cy, cw, ch);
     if (type == WND_KSH)              win_draw_content(&g_term, cx, cy, cw, ch);
     else if (type == WND_EDITOR)      editor_draw_content(&g_edit, cx, cy, cw, ch);
     else if (type == WND_FILES)       files_draw_content(&g_files, cx, cy, cw, ch);
     else if (type == WND_PERSONALIZE) pers_draw_content(&g_pers, cx, cy, cw, ch);
     else if (type == WND_ABOUT)       about_draw_content(cx, cy, cw, ch);
+    fb_pop_clip();
 }
 
 static void draw_desktop(void);
@@ -395,10 +395,11 @@ static void redraw_focused_content(void) {
 static void ui_handle_mouse(void) {
     int rx = mouse_x();
     int ry = mouse_y();
-    int nx = (int)((int64_t)rx * 1280 / 32767);
-    int ny = (int)((int64_t)ry * 800 / 32767);
-    if (nx < 0) nx = 0; if (nx > 1280 - MOUSE_W) nx = 1280 - MOUSE_W;
-    if (ny < 0) ny = 0; if (ny > 800 - MOUSE_H) ny = 800 - MOUSE_H;
+    int scr_w = (int)fb_width(), scr_h = (int)fb_height();
+    int nx = (int)((int64_t)rx * scr_w / 32767);
+    int ny = (int)((int64_t)ry * scr_h / 32767);
+    if (nx < 0) nx = 0; if (nx > scr_w - MOUSE_W) nx = scr_w - MOUSE_W;
+    if (ny < 0) ny = 0; if (ny > scr_h - MOUSE_H) ny = scr_h - MOUSE_H;
     if (nx == g_mouse_x && ny == g_mouse_y) return;
 
     if (g_resize_active && g_resize_win_id >= 0) {
@@ -437,8 +438,8 @@ static void ui_handle_mouse(void) {
             int new_y = ny - g_drag_off_y;
             if (new_x < 0) new_x = 0;
             if (new_y < 0) new_y = 0;
-            if (new_x > 1280 - w->w) new_x = 1280 - w->w;
-            if (new_y > 800  - w->h) new_y = 800  - w->h;
+            if (new_x > (int)fb_width()  - w->w) new_x = (int)fb_width()  - w->w;
+            if (new_y > (int)fb_height() - w->h) new_y = (int)fb_height() - w->h;
             if (new_x != w->x || new_y != w->y) {
                 w->x = new_x; w->y = new_y;
                 int x0 = ox < new_x ? ox : new_x;
@@ -468,8 +469,8 @@ static void ui_handle_mouse(void) {
         startmenu_bounds(&mx, &my, &mw, &mh);
         redraw_damage(mx - 4, my - 4, mx + mw + 4, my + mh + 4);
     } else if (hover_now != hover_prev) {
-        redraw_damage(DOCK_X - 10, DOCK_Y - 10,
-                      DOCK_X + DOCK_W + 10, DOCK_Y + DOCK_H + 12);
+        redraw_damage(dock_x() - 10, dock_y() - 10,
+                      dock_x() + DOCK_W + 10, dock_y() + DOCK_H + 12);
     } else {
         cursor_show();
     }
@@ -616,9 +617,10 @@ static void open_ksh_with_sysinfo(void) {
 }
 
 static int dock_hit(int x, int y) {
-    if (y < DOCK_Y || y >= DOCK_Y + DOCK_H) return -1;
+    int dy = dock_y();
+    if (y < dy || y >= dy + DOCK_H) return -1;
     for (int i = 0; i < 4; i++) {
-        int cx = g_cell_x[i];
+        int cx = dock_cell_x(i);
         if (x >= cx && x < cx + ICON_CELL) return i;
     }
     return -1;
@@ -966,25 +968,27 @@ static void draw_dock_cell(int x, int y, int selected, int hover, int which) {
 }
 
 static void draw_top_bar(void) {
-    backdrop_draw_frosted_rect(0, 0, 1280, 52, 0xFF1A2D48, 170);
-    fb_blend_rect(0, 0, 1280, 1, 0xFFFFFFFF, 60);
+    int w = (int)fb_width();
+    backdrop_draw_frosted_rect(0, 0, w, WM_TOPBAR_H, 0xFF1A2D48, 170);
+    fb_blend_rect(0, 0, w, 1, 0xFFFFFFFF, 60);
     fb_draw_string_aa(16, 18, "BrainixKernel", 0xFFF0F0F0, 0);
     fb_draw_string_aa(156, 18, "OS", 0xFF7AB8FF, 0);
     fb_draw_string_aa(200, 18, "v" BRAINIX_VERSION, 0xFFAAAAAA, 0);
     {
         char buf[16];
         rtc_format_full_utc3(buf, sizeof(buf));
-        fb_draw_string_aa(1104, 18, buf, 0xFFE0E0E0, 0);
+        fb_draw_string_aa(w - 176, 18, buf, 0xFFE0E0E0, 0);
     }
-    fb_blend_rect(0, 51, 1280, 1, 0x00000000, 80);
+    fb_blend_rect(0, WM_TOPBAR_H - 1, w, 1, 0x00000000, 80);
 }
 
 static void draw_dock(void) {
-    fb_darken_rect(DOCK_X - 6, DOCK_Y - 2, DOCK_W + 12, DOCK_H + 10, 200);
-    fb_darken_rect(DOCK_X - 3, DOCK_Y - 1, DOCK_W + 6, DOCK_H + 6, 170);
-    backdrop_draw_frosted(DOCK_X, DOCK_Y, DOCK_W, DOCK_H, 16,
+    int dx = dock_x(), dy = dock_y();
+    fb_darken_rect(dx - 6, dy - 2, DOCK_W + 12, DOCK_H + 10, 200);
+    fb_darken_rect(dx - 3, dy - 1, DOCK_W + 6, DOCK_H + 6, 170);
+    backdrop_draw_frosted(dx, dy, DOCK_W, DOCK_H, 16,
                           0xFF0A1828, 190);
-    fb_blend_round_rect_aa(DOCK_X + 4, DOCK_Y + 1, DOCK_W - 8, 1, 1,
+    fb_blend_round_rect_aa(dx + 4, dy + 1, DOCK_W - 8, 1, 1,
                            0xFFFFFFFF, 90);
 
     int hover = dock_hit(g_mouse_x, g_mouse_y);
@@ -999,16 +1003,17 @@ static void draw_dock(void) {
 
     int y_offset[4] = { 0, 0, 0, 0 };
     if (hover >= 0 && hover < 4) y_offset[hover] = -6;
-    int base_y = DOCK_Y + 8;
+    int base_y = dy + 8;
 
-    draw_dock_cell(g_cell_x[0], base_y + y_offset[0], startmenu_is_open(), hover == 0, 0);
-    draw_dock_cell(g_cell_x[1], base_y + y_offset[1], ksh_sel,   hover == 1, 1);
-    draw_dock_cell(g_cell_x[2], base_y + y_offset[2], files_sel, hover == 2, 2);
-    draw_dock_cell(g_cell_x[3], base_y + y_offset[3], edit_sel,  hover == 3, 3);
+    draw_dock_cell(dock_cell_x(0), base_y + y_offset[0], startmenu_is_open(), hover == 0, 0);
+    draw_dock_cell(dock_cell_x(1), base_y + y_offset[1], ksh_sel,   hover == 1, 1);
+    draw_dock_cell(dock_cell_x(2), base_y + y_offset[2], files_sel, hover == 2, 2);
+    draw_dock_cell(dock_cell_x(3), base_y + y_offset[3], edit_sel,  hover == 3, 3);
 
-    if (ksh_min) { int cx = g_cell_x[1] + ICON_CELL / 2; fb_fill_circle_aa(cx, DOCK_Y + DOCK_H - 5, 3, 0xFFFFBD2E); }
-    if (files_min) { int cx = g_cell_x[2] + ICON_CELL / 2; fb_fill_circle_aa(cx, DOCK_Y + DOCK_H - 5, 3, 0xFFFFBD2E); }
-    if (edit_min) { int cx = g_cell_x[3] + ICON_CELL / 2; fb_fill_circle_aa(cx, DOCK_Y + DOCK_H - 5, 3, 0xFFFFBD2E); }
+    int dot_y = dy + DOCK_H - 5;
+    if (ksh_min)   fb_fill_circle_aa(dock_cell_x(1) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (files_min) fb_fill_circle_aa(dock_cell_x(2) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (edit_min)  fb_fill_circle_aa(dock_cell_x(3) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
 }
 
 static void draw_desktop(void) {

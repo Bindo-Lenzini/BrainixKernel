@@ -86,8 +86,9 @@ void files_draw_content(files_t *f, int cx, int cy, int cw, int ch) {
 
     // Header
     fb_fill_rect(cx, cy, cw, 22, CLR_HEADER);
-    fb_draw_string(cx + 8, cy + 7, "Name", CLR_HEADER_FG, CLR_HEADER);
-    fb_draw_string(cx + cw - 88, cy + 7, "Size", CLR_HEADER_FG, CLR_HEADER);
+    fb_draw_string_small_aa(cx + 8, cy + 4, "Name", CLR_HEADER_FG, CLR_HEADER);
+    fb_draw_string_small_aa(cx + cw - 8 - fb_text_width("Size"), cy + 4,
+                            "Size", CLR_HEADER_FG, CLR_HEADER);
 
     int row_h = 16;
     int top = cy + 26;
@@ -95,6 +96,9 @@ void files_draw_content(files_t *f, int cx, int cy, int cw, int ch) {
 
     int sb_w = 10;
     int list_w = cw - sb_w - 4;
+    int size_w = 8 * FB_GLYPH_W;
+    int name_w = list_w - 16 - size_w - 8;
+    if (name_w < FB_GLYPH_W) name_w = FB_GLYPH_W;
 
     int first = 0;
     if (f->selected >= avail_rows) first = f->selected - avail_rows + 1;
@@ -112,17 +116,19 @@ void files_draw_content(files_t *f, int cx, int cy, int cw, int ch) {
 
         if (is_sel) fb_fill_rect(cx + 2, y, list_w - 4, row_h, bg);
 
-        fb_draw_string(cx + 8, y + 4, f->names[idx], fg, bg);
+        fb_draw_string_small_aa_clip(cx + 8, y + 1, f->names[idx], fg, bg,
+                                     name_w);
 
         char szbuf[16];
         fmt_size(f->sizes[idx], szbuf, sizeof(szbuf));
-        int sw = str_len(szbuf) * 8;
-        fb_draw_string(cx + list_w - 8 - sw, y + 4, szbuf,
-                       is_sel ? CLR_SELECT_FG : CLR_FG_DIM, bg);
+        int sw = str_len(szbuf) * FB_GLYPH_W;
+        fb_draw_string_small_aa(cx + list_w - 8 - sw, y + 1, szbuf,
+                                is_sel ? CLR_SELECT_FG : CLR_FG_DIM, bg);
     }
 
     if (f->count == 0) {
-        fb_draw_string(cx + 8, top + 4, "(no files)", CLR_FG_DIM, CLR_BODY);
+        fb_draw_string_small_aa(cx + 8, top + 1, "(no files)",
+                                CLR_FG_DIM, CLR_BODY);
     }
 
     // ---- Скроллбар ----
@@ -159,16 +165,21 @@ void files_draw_content(files_t *f, int cx, int cy, int cw, int ch) {
     const char *tail = " items    [Del] remove   [Enter] open";
     for (int j = 0; tail[j] && i < 120; j++) line[i++] = tail[j];
     line[i] = 0;
-    fb_draw_string(cx + 8, sy + 6, line, CLR_STATUS_FG, CLR_STATUS);
 
     const char *right = 0;
     uint32_t rcol = CLR_STATUS_FG;
     if (f->status_msg == 1) { right = "deleted"; rcol = CLR_OK; }
     if (f->status_msg == 2) { right = "error";   rcol = CLR_ERR; }
+
+    int text_y = sy + (20 - FB_SMALL_H) / 2;
+    int right_w = right ? fb_text_width(right) + 8 : 0;
+    fb_draw_string_small_aa_clip(cx + 8, text_y, line, CLR_STATUS_FG,
+                                 CLR_STATUS, cw - 16 - sb_w - 4 - right_w);
+
     if (right) {
         int rlen = str_len(right);
-        int rx = cx + cw - 8 - rlen * 8 - sb_w - 4;
-        fb_draw_string(rx, sy + 6, right, rcol, CLR_STATUS);
+        int rx = cx + cw - 8 - rlen * FB_GLYPH_W - sb_w - 4;
+        fb_draw_string_small_aa(rx, text_y, right, rcol, CLR_STATUS);
     }
 }
 
