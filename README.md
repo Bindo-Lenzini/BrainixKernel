@@ -24,7 +24,7 @@ feature is complete or fully validated.
 | --- | --- |
 | Six-stage roadmap | **Target: through February 2027** — approximate planning window, not a release commitment |
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
-| Capability security | Partial foundations exist; a complete per-task CSpace and revocation model remain unfinished |
+| Capability security | Foundations exist: per-task CSpaces, attenuation, cascade revocation, device-resource (MMIO/DMA) capabilities, and the service reincarnation supervisor. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven by the `uartd` pilot; the complete revocation/CSpace model and remaining driver ports are in progress |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -111,8 +111,12 @@ compliance, complete functionality, or comprehensive testing.
   (`tlbi *1is`) on every runtime path.
 
 The console service routes terminal input to the shell and shell output to the
-UART through IPC. PL011 register access, interrupt handling, and the UART
-receive buffer remain in the kernel; this is not yet a user-space UART driver.
+UART through IPC. The kernel still owns the UART receive buffer and drains the
+PL011 in its IRQ path (so the console is never dependent on a user driver), but
+the `uartd` pilot is now a user-space PL011 driver: it maps the UART MMIO window
+through a bounded `CAP_TYPE_MMIO` capability, registers for the UART IRQ, and is
+fault-isolated and reincarnated by the supervisor with the same bounded
+authority (see the 2026-12-15 changelog entry).
 Console IPC descriptors follow least authority: the input service can only
 send, the output service can only receive, and the shell can send and receive.
 None of these descriptors can map the shared page or delegate endpoints.
@@ -219,6 +223,31 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-15 — EL0 driver framework + uartd pilot (capability-routed MMIO/IRQ)
+
+- Add the user-space driver framework a device driver in EL0 needs:
+  `SYS_DEV_MAP`/`SYS_DEV_UNMAP` (61/62) map a bounded `CAP_TYPE_MMIO` window
+  into the driver's address space with device-memory attributes via
+  `mmu_map_user_device` (no physical-allocator W^X tracking for non-RAM device
+  pages); `SYS_DEV_IRQ_REGISTER`/`SYS_DEV_IRQ_COUNT` (63/64) let a driver that
+  holds the device MMIO capability register as the device IRQ handler, with the
+  kernel bumping its per-task counter from the IRQ path (spinlock-guarded so an
+  interrupt never touches a dying task); `SYS_SERVICE_GEN` (65) distinguishes a
+  first start from a supervisor restart; `SYS_CAP_FIND` (66) discovers the
+  device capability; `SYS_DEV_LOG` (67) writes a driver log line straight to the
+  UART, gated on the UART MMIO capability (so a marker is never dropped by a
+  full console-out queue).
+- Port the PL011 UART to an EL0 supervised driver (`uartd`): it maps the UART
+  window through its MMIO capability, registers for the UART IRQ, and is a
+  managed service with bounded authority (one `CAP_TYPE_MMIO` window, READ|WRITE).
+- Validate the pilot in the smoke harness (`-smp 4`): the first `uartd`
+  instance runs, faults once on the first UART interrupt (the kernel survives —
+  fault isolation), and the Reincarnation Supervisor restarts it with exactly
+  the same bounded MMIO authority (`[svc] exit uartd pending_restart` →
+  `[svc] restart uartd` → `BRAINIX_DEVDRIVER_RESTARTED`), after which the
+  restarted driver observes device interrupts through its capability-gated
+  mapping. `SMOKE_OK` now asserts the full run/crash/restart cycle.
 
 ### 2026-12-14 — IPC/VFS descriptor capability binding (cascade revocation)
 
@@ -811,7 +840,7 @@ precedence over the calendar.
 | --- | --- | --- | --- |
 | 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026 | Completed
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **Completed** — per-task CSpace, capability tokens, attenuation, cascade revocation, and routing IPC/VFS/syscall authorization through the CSpace implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 391 host-test PASS) |
-| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); wiring the console/VFS service endpoints through the CSpace remains |
+| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); the EL0 driver framework (capability-routed MMIO map `SYS_DEV_MAP`, IRQ delivery `SYS_DEV_IRQ_REGISTER`, `SYS_DEV_LOG`) is proven by the `uartd` pilot (fault-isolated + reincarnated with bounded MMIO authority); the virtio-net/blk/gpu ports remain |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **In progress** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs, 391 host-test PASS; IPC/VFS descriptor rights are now routed through the CSpace (Stage 5) |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | **Completed** — isolated kernel key store (ChaCha20 + HMAC-SHA256) gated on per-task `CAP_TYPE_CRYPTO_KEY` capabilities, cascade-purged on revoke/service death; implemented, audited, host-fuzzed (crypto-vault-stress 98 checks, libFuzzer 5M+ runs, 531 host-test PASS) |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
