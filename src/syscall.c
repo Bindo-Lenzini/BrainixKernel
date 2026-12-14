@@ -59,6 +59,35 @@ static task_fd_t *fd_used(int fd) {
     return f;
 }
 
+// Stage 5: descriptor capability gate. A bound descriptor (an IPC endpoint or
+// VFS descriptor with a CSpace token) is usable only while its token is live and
+// grants `cap_right`. Fds without a token (cap_idx < 0) fall back to their
+// descriptor rights (backward compat, no CSpace gate). The check is additive:
+// a correctly minted token grants exactly the fd's mapped rights, so it only
+// denies once the token is revoked (service teardown / cascade), which is the
+// point: revoking a service's CSpace invalidates its descriptors immediately.
+static int task_fd_cap_ok(task_t *task, int fd, uint32_t cap_right) {
+    if (!task || !task->cspace || fd < 0 || fd >= TASK_MAX_FDS)
+        return 0;
+    task_fd_t *d = &task->fds[fd];
+    if (!d->used) return 0;
+    if (d->cap_idx < 0) return 1;   // no token -> descriptor rights only
+
+    cap_type_t type;
+    uint64_t resource_id;
+    if (d->vfs_proxy || d->src == TFD_BKFS || d->src == TFD_INITRD) {
+        type = CAP_TYPE_VFS_NODE;
+        resource_id = (uint64_t)fd;
+    } else if (d->src == TFD_IPC) {
+        type = CAP_TYPE_IPC_END;
+        resource_id = ((uint64_t)(uint32_t)d->ipc_idx << 8) | d->ipc_endpoint;
+    } else {
+        return 1;   // not a descriptor-capability resource
+    }
+    return cap_descriptor_authorized(task->cspace, (uint32_t)d->cap_idx,
+                                     d->cap_gen, type, resource_id, cap_right);
+}
+
 static void fd_clear_slot(task_fd_t *f) {
     f->used       = 0;
     f->src        = TFD_UNUSED;
@@ -74,6 +103,8 @@ static void fd_clear_slot(task_fd_t *f) {
     f->ipc_rights = 0;
     f->file_rights = 0;
     f->vfs_proxy = 0;
+    f->cap_idx = -1;
+    f->cap_gen = 0;
 }
 
 static int copy_user_string(char *dst, const char *user_string,
@@ -167,6 +198,7 @@ static uint64_t sys_write(int fd, const void *user_buf, size_t len) {
     if (f->src == TFD_BKFS) {
         task_t *cur = sched_current();
         if (!(f->file_rights & FD_RIGHT_WRITE) ||
+            !task_fd_cap_ok(cur, fd, CAP_RIGHT_WRITE) ||
             !bkfs_access_allowed(cur, f->bkfs_inode, CRED_W)) {
             return (uint64_t)-1;
         }
@@ -270,7 +302,9 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
     if (!f) return (uint64_t)-1;
 
     if (f->src == TFD_INITRD) {
-        if (!(f->file_rights & FD_RIGHT_READ)) return (uint64_t)-1;
+        task_t *cur = sched_current();
+        if (!(f->file_rights & FD_RIGHT_READ) ||
+            !task_fd_cap_ok(cur, fd, CAP_RIGHT_READ)) return (uint64_t)-1;
         const initrd_file_t *file = (const initrd_file_t *)f->file;
         if (len > KIO_BUF) len = KIO_BUF;
         uint8_t kbuf[KIO_BUF];
@@ -286,6 +320,7 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
     if (f->src == TFD_BKFS) {
         task_t *cur = sched_current();
         if (!(f->file_rights & FD_RIGHT_READ) ||
+            !task_fd_cap_ok(cur, fd, CAP_RIGHT_READ) ||
             !bkfs_access_allowed(cur, f->bkfs_inode, CRED_R)) {
             return (uint64_t)-1;
         }
@@ -379,6 +414,9 @@ static uint64_t sys_open(const char *user_name, int flags) {
             f->file_rights =
                 (access_mode != BKFS_O_WRONLY ? FD_RIGHT_READ : 0) |
                 (writable ? FD_RIGHT_WRITE : 0) | FD_RIGHT_DELEGATE;
+            // Stage 5: bind the VFS fd to a CSpace capability token so a service
+            // teardown (CSpace revoke) invalidates the descriptor immediately.
+            task_fd_mint_token(cur, fd);
             return (uint64_t)fd;
         }
     }
@@ -394,6 +432,7 @@ static uint64_t sys_open(const char *user_name, int flags) {
         f->bkfs_inode = -1;
         f->pipe_idx   = -1;
         f->file_rights = FD_RIGHT_READ | FD_RIGHT_DELEGATE;
+        task_fd_mint_token(cur, fd);
         return (uint64_t)fd;
     }
 
@@ -403,7 +442,8 @@ static uint64_t sys_open(const char *user_name, int flags) {
 static uint64_t sys_close(int fd) {
     task_fd_t *f = fd_used(fd);
     if (!f) return (uint64_t)-1;
-    task_fd_release(f);
+    task_t *cur = sched_current();
+    task_fd_release(f, cur ? cur->cspace : 0);
     return 0;
 }
 
@@ -426,6 +466,10 @@ static uint64_t sys_fd_restrict(int fd, uint64_t rights) {
         return (uint64_t)-1;
     }
     descriptor->file_rights = (uint8_t)rights;
+    // Stage 5: re-mint the descriptor token so it grants exactly the restricted
+    // rights (a restrict narrows the capability too, not just the fd rights).
+    task_t *cur = sched_current();
+    if (cur) task_fd_mint_token(cur, fd);
     return 0;
 }
 
@@ -465,6 +509,9 @@ static uint64_t sys_vfs_fd(int fd, int mark) {
     }
     descriptor->vfs_proxy = 1;
     descriptor->file_rights = (uint8_t)mark;
+    // Stage 5: mint a VFS_NODE capability token for the proxy descriptor, so a
+    // service teardown (which revokes the CSpace) invalidates the VFS fd.
+    if (current) task_fd_mint_token(current, fd);
     return (uint64_t)mark;
 }
 
@@ -475,7 +522,8 @@ static uint32_t vfs_proxy_u32(const uint8_t *bytes) {
            ((uint32_t)bytes[3] << 24);
 }
 
-static int vfs_proxy_request_allowed(const task_fd_t *descriptor,
+static int vfs_proxy_request_allowed(task_t *task, int fd,
+                                    const task_fd_t *descriptor,
                                     const uint8_t *message, uint64_t len) {
     if (!descriptor->vfs_proxy) return 1;
     if (len < VFS_IO_HEADER_SIZE) return 0;
@@ -487,11 +535,13 @@ static int vfs_proxy_request_allowed(const task_fd_t *descriptor,
 
     if (operation == VFS_OP_READ) {
         return (descriptor->file_rights & FD_RIGHT_READ) != 0 &&
-               len == VFS_IO_HEADER_SIZE;
+               len == VFS_IO_HEADER_SIZE &&
+               task_fd_cap_ok(task, fd, CAP_RIGHT_READ);
     }
     if (operation == VFS_OP_WRITE) {
         return (descriptor->file_rights & FD_RIGHT_WRITE) != 0 &&
-               len == VFS_IO_HEADER_SIZE + length;
+               len == VFS_IO_HEADER_SIZE + length &&
+               task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE);
     }
     return 0;
 }
@@ -573,6 +623,8 @@ static uint64_t sys_ipc_pair(int *user_fds, uint64_t first_rights,
     first->ipc_rights = (uint8_t)first_rights;
     first->file_rights = 0;
     first->vfs_proxy = 0;
+    first->cap_idx = -1;
+    first->cap_gen = 0;
 
     int second_fd = fd_alloc_slot();
     if (second_fd < 0) {
@@ -589,13 +641,22 @@ static uint64_t sys_ipc_pair(int *user_fds, uint64_t first_rights,
     second->ipc_rights = (uint8_t)second_rights;
     second->file_rights = 0;
     second->vfs_proxy = 0;
+    second->cap_idx = -1;
+    second->cap_gen = 0;
 
     ipc_ref(idx, 0);
     ipc_ref(idx, 1);
+    // Stage 5: bind both endpoints to CSpace capability tokens.
+    task_t *cur = sched_current();
+    if (cur) {
+        task_fd_mint_token(cur, first_fd);
+        task_fd_mint_token(cur, second_fd);
+    }
     int user_pair[2] = {first_fd, second_fd};
     if (copy_to_user(user_fds, user_pair, sizeof(user_pair)) < 0) {
-        task_fd_release(first);
-        task_fd_release(second);
+        cspace_t *cs = cur ? cur->cspace : 0;
+        task_fd_release(first, cs);
+        task_fd_release(second, cs);
         return (uint64_t)-1;
     }
     return 0;
@@ -603,16 +664,18 @@ static uint64_t sys_ipc_pair(int *user_fds, uint64_t first_rights,
 
 static uint64_t sys_ipc_send(int fd, const void *user_message, uint64_t len) {
     task_fd_t *descriptor = fd_used(fd);
+    task_t *cur = sched_current();
     if (!descriptor || descriptor->src != TFD_IPC ||
         !(descriptor->ipc_rights & IPC_RIGHT_SEND) || !user_message ||
-        len == 0 || len > IPC_MESSAGE_MAX) {
+        len == 0 || len > IPC_MESSAGE_MAX ||
+        !task_fd_cap_ok(cur, fd, CAP_RIGHT_WRITE)) {
         return (uint64_t)-1;
     }
 
     uint8_t message[IPC_MESSAGE_MAX];
     if (copy_from_user(message, user_message, len) < 0)
         return (uint64_t)-1;
-    if (!vfs_proxy_request_allowed(descriptor, message, len))
+    if (!vfs_proxy_request_allowed(cur, fd, descriptor, message, len))
         return (uint64_t)-1;
     int result = ipc_send(descriptor->ipc_idx, descriptor->ipc_endpoint,
                           message, (uint32_t)len);
@@ -625,6 +688,7 @@ static uint64_t sys_ipc_send_endpoint(int fd, const void *user_message,
                                       uint64_t transfer_rights) {
     task_fd_t *descriptor = fd_used(fd);
     task_fd_t *transfer = fd_used(transfer_fd);
+    task_t *cur = sched_current();
     if (!descriptor || descriptor->src != TFD_IPC ||
         descriptor->vfs_proxy || !transfer ||
         transfer->src != TFD_IPC ||
@@ -633,7 +697,9 @@ static uint64_t sys_ipc_send_endpoint(int fd, const void *user_message,
         !(transfer->ipc_rights & IPC_RIGHT_DELEGATE) || !user_message ||
         transfer_rights == 0 || (transfer_rights & ~IPC_RIGHT_ALL) != 0 ||
         (transfer_rights & ~transfer->ipc_rights) != 0 || len == 0 ||
-        len > IPC_MESSAGE_MAX) {
+        len > IPC_MESSAGE_MAX ||
+        !task_fd_cap_ok(cur, fd, CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE) ||
+        !task_fd_cap_ok(cur, transfer_fd, CAP_RIGHT_DELEGATE)) {
         return (uint64_t)-1;
     }
 
@@ -652,10 +718,12 @@ static uint64_t sys_ipc_send_endpoint(int fd, const void *user_message,
 
 static uint64_t sys_ipc_recv(int fd, void *user_message, uint64_t capacity) {
     task_fd_t *descriptor = fd_used(fd);
+    task_t *cur = sched_current();
     if (!descriptor || descriptor->src != TFD_IPC ||
         !user_message ||
         !(descriptor->ipc_rights & IPC_RIGHT_RECEIVE) ||
-        capacity == 0 || capacity > IPC_MESSAGE_MAX) {
+        capacity == 0 || capacity > IPC_MESSAGE_MAX ||
+        !task_fd_cap_ok(cur, fd, CAP_RIGHT_READ)) {
         return (uint64_t)-1;
     }
 
@@ -686,7 +754,7 @@ static uint64_t sys_ipc_recv_endpoint(int fd, void *user_message,
         !(descriptor->ipc_rights & IPC_RIGHT_RECEIVE) ||
         !user_received_fd || !user_received_rights ||
         capacity == 0 || capacity > IPC_MESSAGE_MAX ||
-        !current) {
+        !current || !task_fd_cap_ok(current, fd, CAP_RIGHT_READ)) {
         return (uint64_t)-1;
     }
 
@@ -756,6 +824,7 @@ static uint64_t sys_ipc_send_file(int fd, const void *user_message,
                                   uint64_t transfer_rights) {
     task_fd_t *descriptor = fd_used(fd);
     task_fd_t *transfer = fd_used(transfer_fd);
+    task_t *cur = sched_current();
     if (!descriptor || descriptor->src != TFD_IPC ||
         descriptor->vfs_proxy ||
         !(descriptor->ipc_rights & IPC_RIGHT_SEND) ||
@@ -768,7 +837,9 @@ static uint64_t sys_ipc_send_file(int fd, const void *user_message,
         (transfer_rights & ~transfer->file_rights) != 0 ||
         (transfer->src == TFD_INITRD &&
          (transfer_rights & FD_RIGHT_WRITE) != 0) ||
-        len == 0 || len > IPC_MESSAGE_MAX) {
+        len == 0 || len > IPC_MESSAGE_MAX ||
+        !task_fd_cap_ok(cur, fd, CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE) ||
+        !task_fd_cap_ok(cur, transfer_fd, CAP_RIGHT_DELEGATE)) {
         return (uint64_t)-1;
     }
 
@@ -803,7 +874,8 @@ static uint64_t sys_ipc_recv_file(int fd, void *user_message,
         descriptor->vfs_proxy ||
         !(descriptor->ipc_rights & IPC_RIGHT_RECEIVE) || !user_message ||
         !user_received_fd || !user_received_rights || !current ||
-        capacity == 0 || capacity > IPC_MESSAGE_MAX) {
+        capacity == 0 || capacity > IPC_MESSAGE_MAX ||
+        !task_fd_cap_ok(current, fd, CAP_RIGHT_READ)) {
         return (uint64_t)-1;
     }
 
@@ -893,6 +965,11 @@ static uint64_t sys_ipc_recv_file(int fd, void *user_message,
         received->ipc_endpoint = 0;
         received->ipc_rights = 0;
         received->file_rights = transfer_rights;
+        received->vfs_proxy = 0;
+        received->cap_idx = -1;
+        received->cap_gen = 0;
+        // Stage 5: bind the received VFS fd to a CSpace capability token.
+        task_fd_mint_token(current, new_fd);
     }
     sched_wake_blocked();
     return (uint64_t)result;
@@ -903,6 +980,7 @@ static uint64_t sys_ipc_send_vfs(int fd, const void *user_message,
                                  uint64_t transfer_rights) {
     task_fd_t *descriptor = fd_used(fd);
     task_fd_t *transfer = fd_used(transfer_fd);
+    task_t *cur = sched_current();
     if (!descriptor || descriptor->src != TFD_IPC ||
         descriptor->vfs_proxy ||
         !(descriptor->ipc_rights & IPC_RIGHT_SEND) ||
@@ -912,7 +990,9 @@ static uint64_t sys_ipc_send_vfs(int fd, const void *user_message,
         !user_message || len == 0 || len > IPC_MESSAGE_MAX ||
         transfer_rights == 0 ||
         (transfer_rights & ~VFS_PROXY_RIGHTS) != 0 ||
-        (transfer_rights & ~transfer->file_rights) != 0) {
+        (transfer_rights & ~transfer->file_rights) != 0 ||
+        !task_fd_cap_ok(cur, fd, CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE) ||
+        !task_fd_cap_ok(cur, transfer_fd, CAP_RIGHT_DELEGATE)) {
         return (uint64_t)-1;
     }
 
@@ -1018,7 +1098,8 @@ static uint64_t sys_ipc_map(int fd, uint64_t user_va) {
     if (!descriptor || descriptor->src != TFD_IPC ||
         descriptor->vfs_proxy ||
         !(descriptor->ipc_rights & IPC_RIGHT_MAP) ||
-        !cur || !cur->ttbr0_pa) {
+        !cur || !cur->ttbr0_pa ||
+        !task_fd_cap_ok(cur, fd, CAP_RIGHT_READ)) {
         return (uint64_t)-1;
     }
 
@@ -1055,8 +1136,17 @@ static uint64_t sys_dup2(int oldfd, int newfd) {
     task_fd_t *fnew = fd_slot(newfd);
     task_fd_t copy = *fold;
     if (!task_fd_retain(&copy)) return (uint64_t)-1;
-    task_fd_release(fnew);
+    task_t *cur = sched_current();
+    task_fd_release(fnew, cur ? cur->cspace : 0);
     *fnew = copy;
+    // Stage 5: the dup'd descriptor shares the resource but needs an independent
+    // capability token, so closing one fd cannot revoke the token the other uses.
+    // Clear the copied token index first (it aliases the source fd's token, and
+    // task_fd_mint_token would otherwise revoke it), then mint a fresh one. If
+    // minting fails, fall back to the descriptor rights (no CSpace gate).
+    fnew->cap_idx = -1;
+    fnew->cap_gen = 0;
+    if (cur) task_fd_mint_token(cur, newfd);
 
     return (uint64_t)newfd;
 }

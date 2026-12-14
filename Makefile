@@ -156,7 +156,7 @@ USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
         cap-resource-stress cap-resource-fuzz svc-reincarnate-stress \
-        svc-reincarnate-fuzz
+        svc-reincarnate-fuzz cap-descriptor-stress cap-descriptor-fuzz
 
 all: $(KERNEL_BIN)
 
@@ -374,7 +374,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/heap_test \
            $(BUILD_DIR)/net_input_test $(BUILD_DIR)/virtio_blk_test \
            $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test \
-           $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test
+           $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test \
+           $(BUILD_DIR)/cap_descriptor_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -391,6 +392,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cap_cspace_test
 	$(BUILD_DIR)/cap_resource_test
 	$(BUILD_DIR)/svc_reincarnate_test
+	$(BUILD_DIR)/cap_descriptor_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
@@ -492,6 +494,37 @@ svc-reincarnate-stress: $(BUILD_DIR)/svc_reincarnate_test
 
 svc-reincarnate-fuzz: $(BUILD_DIR)/svc_reincarnate_test_libfuzzer
 	$(BUILD_DIR)/svc_reincarnate_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
+
+# Descriptor-capability harness (src/cap.c: cap_mint_descriptor /
+# cap_descriptor_authorized / cap_revoke_descriptors). Standalone mode runs
+# deterministic regressions for mint validation (type/rights/resource), the
+# authorization gate (right/type/resource/stale-generation/dead-slot/out-of-
+# range), cascade revoke by resource, whole-CSpace revoke (service teardown),
+# the leaf property of descriptor tokens (no DERIVE, no subtree to cascade),
+# and a multi-threaded concurrent stress; built with -DSTANDALONE and run by
+# `make cap-descriptor-stress`. The default libFuzzer target churns descriptor
+# tokens and compares the gate against an independent reference model built
+# from cap_lookup (ASan/UBSan) and is run by `make cap-descriptor-fuzz`.
+$(BUILD_DIR)/cap_descriptor_test: tests/cap_descriptor_test.c $(SRC_DIR)/cap.c \
+                                include/cap.h include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/cap_descriptor_test.c $(SRC_DIR)/cap.c -o $@
+
+$(BUILD_DIR)/cap_descriptor_test_libfuzzer: tests/cap_descriptor_test.c \
+                                $(SRC_DIR)/cap.c include/cap.h \
+                                include/spinlock.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/cap_descriptor_test.c $(SRC_DIR)/cap.c -o $@
+
+cap-descriptor-stress: $(BUILD_DIR)/cap_descriptor_test
+	$(BUILD_DIR)/cap_descriptor_test
+
+cap-descriptor-fuzz: $(BUILD_DIR)/cap_descriptor_test_libfuzzer
+	$(BUILD_DIR)/cap_descriptor_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation

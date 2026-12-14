@@ -211,6 +211,56 @@ int cap_mint_template(cspace_t *cs, const svc_cap_entry_t *tpl, int count) {
     return 0;
 }
 
+int cap_mint_descriptor(cspace_t *cs, cap_type_t type, uint64_t resource_id,
+                        uint32_t rights, uint32_t *out_index) {
+    if (type != CAP_TYPE_IPC_END && type != CAP_TYPE_VFS_NODE) return -1;
+    if (rights == 0 || (rights & ~CAP_DESC_RIGHT_ALL) != 0) return -1;
+    // resource_id 0 is reserved (no resource); reject it so a token can never be
+    // confused with "no token".
+    if (resource_id == 0) return -1;
+    return cspace_insert_ranged(cs, type, resource_id, 0, rights, out_index);
+}
+
+int cap_descriptor_authorized(cspace_t *cs, uint32_t cap_idx,
+                              uint64_t generation, cap_type_t type,
+                              uint64_t resource_id, uint32_t right) {
+    if (!cs || cap_idx >= CSPACE_SIZE || right == 0) return 0;
+    if (type != CAP_TYPE_IPC_END && type != CAP_TYPE_VFS_NODE) return 0;
+
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    int ok = slot_live(cs, cap_idx) &&
+             cs->caps[cap_idx].generation == generation &&
+             cs->caps[cap_idx].type == type &&
+             cs->caps[cap_idx].object_ptr == resource_id &&
+             (cs->caps[cap_idx].rights & right) == right;
+    spinlock_unlock_irqrestore(&cs->lock, st);
+    return ok;
+}
+
+int cap_revoke_descriptors(cspace_t *cs, cap_type_t type, uint64_t resource_id) {
+    if (!cs || (type != CAP_TYPE_IPC_END && type != CAP_TYPE_VFS_NODE))
+        return 0;
+
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    int n = 0;
+    for (int i = 0; i < CSPACE_SIZE; i++) {
+        if (!slot_live(cs, (uint32_t)i)) continue;
+        if (cs->caps[i].type != type || cs->caps[i].object_ptr != resource_id)
+            continue;
+        // Descriptor tokens are minted without DERIVE, so they have no derived
+        // children; unlink from the parent (if any) so the tree does not dangle,
+        // then free the slot (slot_free preserves the generation, so any handle
+        // to this token is now stale).
+        int32_t p = cs->caps[i].parent;
+        if (p != CAP_NO_SLOT) unlink_child(cs, (uint32_t)p, (uint32_t)i);
+        slot_free(&cs->caps[i]);
+        n++;
+    }
+    cs->used -= (uint32_t)n;
+    spinlock_unlock_irqrestore(&cs->lock, st);
+    return n;
+}
+
 uint64_t cap_resource_access(cspace_t *cs, uint32_t cap_idx,
                              uint64_t offset, uint64_t len,
                              uint32_t access_right) {

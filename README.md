@@ -219,6 +219,45 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-14 — IPC/VFS descriptor capability binding (cascade revocation)
+
+- Bind IPC endpoints and VFS descriptors to capability tokens in the owning
+  task's CSpace: every IPC endpoint (`task_install_ipc_endpoint`,
+  `task_adopt_ipc_endpoint_at`, `ipc_pair`) and VFS descriptor (`sys_open`,
+  `sys_vfs_fd`, the endpoint/file receive path) is minted a
+  `CAP_TYPE_IPC_END` or `CAP_TYPE_VFS_NODE` token by `task_fd_mint_token()`.
+- Add the descriptor gate (`cap_descriptor_authorized`): an IPC/VFS operation
+  requires its token to be live, the same generation that was minted, of the
+  matching type/resource, and to grant the required right. Because the token
+  generation is captured at mint and checked on every use, a descriptor whose
+  token was revoked and whose slot was reused is denied even if the new
+  occupant happens to match — no stale descriptor can be confused with a new
+  grant. A revoked token (single `cap_revoke`, resource-scoped
+  `cap_revoke_descriptors`, or a whole-CSpace `cap_revoke_all` on service
+  teardown) makes the bound descriptor fail closed immediately.
+- Gate every IPC/VFS operation through the token: IPC send/receive/map,
+  endpoint/file/VFS transfers, VFS proxy read/write requests, and BKFS/initrd
+  read/write all check the mapped capability right (SEND->WRITE,
+  RECEIVE/MAP->READ, DELEGATE->DELEGATE, FD_RIGHT_*->READ/WRITE/DELEGATE);
+  `sys_fd_restrict` re-mints the token so restricting the fd rights narrows the
+  capability too. Descriptor tokens carry no DERIVE (leaf), so they cannot be
+  used to escalate rights.
+- `fork` gives the child an independent token copy at the same slot index
+  (cleared during the fd clone so a retain-failure rollback cannot revoke a
+  token the child does not yet own), and `dup2` mints a fresh token per
+  duplicate so closing one fd cannot revoke the token the other uses.
+- Audit findings fixed: a `dup2` aliasing bug where the duplicate's token mint
+  revoked the source fd's token, a capability leak when an IPC fd transitioned
+  to a VFS proxy without revoking its old token, and a dangling-descriptor
+  confusion where a stale fd could be re-authorized if its token slot was
+  reused by a same-type/resource token (hardened with a generation check).
+  Rights bypass, UAF/dangling references, overflow/bounds, SMP races and
+  leaks are covered.
+- Host fuzzing: `cap-descriptor-stress` (deterministic regressions plus an
+  8-thread concurrent stress matched against a reference model) and libFuzzer
+  `cap-descriptor-fuzz` (5,000,000 runs, 0 crashes/leaks) pass; `make host-test`
+  passes 391 checks.
+
 ### 2026-12-14 — Service reincarnation supervisor (bounded authority + cascade revocation)
 
 - Add a service reincarnation supervisor: a service is registered with an
@@ -735,9 +774,9 @@ precedence over the calendar.
 | Stage | Milestone | Target window | Status |
 | --- | --- | --- | --- |
 | 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026 | Completed
-| 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **In progress** — per-task CSpace, capability tokens, attenuation, and cascade revocation implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 301 host-test PASS). Routing existing IPC/VFS/syscall authorization through the CSpace remains |
+| 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **Completed** — per-task CSpace, capability tokens, attenuation, cascade revocation, and routing IPC/VFS/syscall authorization through the CSpace implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 391 host-test PASS) |
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); wiring the console/VFS service endpoints through the CSpace remains |
-| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **In progress** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs, 391 host-test PASS; routing IPC/VFS descriptor rights through the CSpace remains |
+| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **In progress** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs, 391 host-test PASS; IPC/VFS descriptor rights are now routed through the CSpace (Stage 5) |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | Planned |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
 

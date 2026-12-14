@@ -190,4 +190,49 @@ int cap_mint_template(cspace_t *cs, const svc_cap_entry_t *tpl, int count);
 // revoked before the task is destroyed, so no stale capability outlives it.
 void cap_revoke_all(cspace_t *cs);
 
+// ---------------------------------------------------------------------------
+// Capability-token gating for IPC / VFS descriptor rights.
+//
+// An IPC endpoint or VFS descriptor is bound to a capability token in the
+// owning task's CSpace. The descriptor is usable only while the token is live
+// and grants the required right, so revoking the token (a single capability, a
+// cascade, or a whole CSpace on service teardown) invalidates the descriptor's
+// use even if the descriptor itself is still open.
+// ---------------------------------------------------------------------------
+
+// Rights a descriptor token may grant (READ/WRITE map to the IPC/VFS data
+// rights, DELEGATE to the transfer right). Descriptor tokens are minted without
+// DERIVE, so they are leaves in the inheritance tree.
+#define CAP_DESC_RIGHT_ALL (CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE)
+
+// Mint a descriptor capability token. `type` is CAP_TYPE_IPC_END or
+// CAP_TYPE_VFS_NODE; `resource_id` uniquely identifies the resource (for
+// CAP_TYPE_IPC_END, ((uint64_t)ipc_idx << 8) | endpoint; for CAP_TYPE_VFS_NODE,
+// the fd index); `rights` is a non-empty subset of CAP_DESC_RIGHT_ALL. The
+// token's object_ptr is set to resource_id so it can be matched on operations
+// and revoked on teardown. Returns 0 and stores the slot index, or -1 on
+// invalid input or slot exhaustion.
+int cap_mint_descriptor(cspace_t *cs, cap_type_t type, uint64_t resource_id,
+                        uint32_t rights, uint32_t *out_index);
+
+// Return 1 if the live capability at `cap_idx` has generation `generation`, is
+// of `type`, authorizes `resource_id` (object_ptr matches), and grants `right`.
+// Returns 0 for a dead slot, a generation mismatch (a handle into a slot that
+// was freed and reused), wrong type, wrong resource, missing right, or an
+// out-of-range index. This is the descriptor gate: an IPC/VFS operation on a
+// bound descriptor requires its token to be live AND to be the same generation
+// that was minted for it, so a stale descriptor (whose token was revoked and
+// the slot reused) is denied even if the new occupant happens to match the
+// type and resource id.
+int cap_descriptor_authorized(cspace_t *cs, uint32_t cap_idx,
+                              uint64_t generation, cap_type_t type,
+                              uint64_t resource_id, uint32_t right);
+
+// Cascade-revoke every live capability of `type` authorizing `resource_id`
+// (used to invalidate a task's IPC endpoints / VFS descriptors for a resource,
+// or on service teardown). Descriptor tokens have no derived children, so each
+// matching slot is unlinked from its parent and freed. Returns the number
+// revoked (0 if none).
+int cap_revoke_descriptors(cspace_t *cs, cap_type_t type, uint64_t resource_id);
+
 #endif // BRAINIX_CAP_H

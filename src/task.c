@@ -47,6 +47,8 @@ static void fds_init(task_fd_t *fds) {
         fds[i].ipc_rights = 0;
         fds[i].file_rights = 0;
         fds[i].vfs_proxy = 0;
+        fds[i].cap_idx = -1;
+        fds[i].cap_gen = 0;
     }
 }
 
@@ -140,6 +142,55 @@ static void task_set_ipc_descriptor(task_fd_t *descriptor, int ipc_idx,
     descriptor->ipc_rights = IPC_RIGHT_ALL;
     descriptor->file_rights = 0;
     descriptor->vfs_proxy = 0;
+    descriptor->cap_idx = -1;
+    descriptor->cap_gen = 0;
+}
+
+int task_fd_mint_token(task_t *task, int fd_idx) {
+    if (!task || !task->cspace || fd_idx < 0 || fd_idx >= TASK_MAX_FDS)
+        return -1;
+    task_fd_t *fd = &task->fds[fd_idx];
+    if (!fd->used) return -1;
+    // Revoke any existing token first: an fd that transitions from a plain IPC
+    // endpoint to a VFS proxy (or whose rights are restricted) must not leave a
+    // stale token behind.
+    if (fd->cap_idx >= 0) {
+        cap_revoke(task->cspace, (uint32_t)fd->cap_idx, 0);
+        fd->cap_idx = -1;
+        fd->cap_gen = 0;
+    }
+
+    cap_type_t type;
+    uint64_t resource_id;
+    uint32_t rights;
+    if (fd->vfs_proxy || fd->src == TFD_BKFS || fd->src == TFD_INITRD) {
+        // A VFS proxy is an IPC fd that forwards VFS requests, so it is a VFS
+        // descriptor, not an IPC endpoint; it must be checked before TFD_IPC.
+        type = CAP_TYPE_VFS_NODE;
+        resource_id = (uint64_t)fd_idx;
+        rights = cap_rights_from_file(fd->file_rights);
+    } else if (fd->src == TFD_IPC) {
+        type = CAP_TYPE_IPC_END;
+        resource_id = ((uint64_t)(uint32_t)fd->ipc_idx << 8) | fd->ipc_endpoint;
+        rights = cap_rights_from_ipc(fd->ipc_rights);
+    } else {
+        return -1;   // not a descriptor-capability resource
+    }
+    if (rights == 0) return -1;
+    uint32_t cap_idx = 0;
+    if (cap_mint_descriptor(task->cspace, type, resource_id, rights,
+                            &cap_idx) != 0)
+        return -1;
+    // Capture the token generation so a stale descriptor (token revoked and the
+    // slot reused) is denied even if the new occupant matches type/resource.
+    cap_t cap;
+    if (cap_lookup(task->cspace, cap_idx, &cap) != 0) {
+        cap_revoke(task->cspace, cap_idx, 0);
+        return -1;
+    }
+    fd->cap_idx = (int32_t)cap_idx;
+    fd->cap_gen = cap.generation;
+    return 0;
 }
 
 int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
@@ -150,6 +201,11 @@ int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
         if (task->fds[fd].used) continue;
         task_set_ipc_descriptor(&task->fds[fd], ipc_idx, endpoint);
         task->fds[fd].ipc_rights = rights;
+        // Stage 5: bind the endpoint to a CSpace capability token. The token
+        // grants exactly the mapped rights, so a live token is as permissive as
+        // the fd rights; revoking it (service teardown / cascade) invalidates
+        // the endpoint even if the fd is still open.
+        task_fd_mint_token(task, fd);
         ipc_ref(ipc_idx, endpoint);
         return fd;
     }
@@ -163,6 +219,8 @@ int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
         rights == 0 || (rights & ~IPC_RIGHT_ALL) != 0) return -1;
     task_set_ipc_descriptor(&task->fds[fd], ipc_idx, endpoint);
     task->fds[fd].ipc_rights = rights;
+    // Stage 5: bind the endpoint to a CSpace capability token (see above).
+    task_fd_mint_token(task, fd);
     return fd;
 }
 
@@ -177,8 +235,12 @@ int task_grant_device_cap(task_t *task, cap_type_t type, uint64_t base,
     return (int)out;
 }
 
-void task_fd_release(task_fd_t *fd) {
+void task_fd_release(task_fd_t *fd, cspace_t *cs) {
     if (!fd || !fd->used) return;
+    // Stage 5: revoke the descriptor capability token (if any). Passing a NULL
+    // CSpace skips the token revoke (the CSpace is being torn down anyway, which
+    // revokes every capability).
+    if (cs && fd->cap_idx >= 0) cap_revoke(cs, (uint32_t)fd->cap_idx, 0);
     if (fd->src == TFD_BKFS) bkfs_inode_release(fd->bkfs_inode);
     if (fd->src == TFD_PIPE_READ) pipe_close_read(fd->pipe_idx);
     if (fd->src == TFD_PIPE_WRITE) pipe_close_write(fd->pipe_idx);
@@ -202,12 +264,14 @@ void task_fd_release(task_fd_t *fd) {
     fd->ipc_rights = 0;
     fd->file_rights = 0;
     fd->vfs_proxy = 0;
+    fd->cap_idx = -1;
+    fd->cap_gen = 0;
 }
 
 void task_destroy(task_t *t) {
     if (!t) return;
 
-    for (int i = 0; i < TASK_MAX_FDS; i++) task_fd_release(&t->fds[i]);
+    for (int i = 0; i < TASK_MAX_FDS; i++) task_fd_release(&t->fds[i], t->cspace);
     if (t->ttbr0_pa) {
         mmu_destroy_user_as(t->ttbr0_pa, t->asid);
         mmu_release_asid(t->asid);
@@ -550,10 +614,16 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     for (int i = 0; i < TASK_MAX_FDS; i++) {
         if (parent->fds[i].used) {
             child->fds[i] = parent->fds[i];
+            // The descriptor capability token is copied with the CSpace below
+            // (cspace_copy preserves slot indices); clear it for now so the
+            // retain-failure rollback cannot revoke a token the child does not
+            // yet own.
+            child->fds[i].cap_idx = -1;
+            child->fds[i].cap_gen = 0;
             if (!task_fd_retain(&child->fds[i])) {
                 // Откат: освобождаем только то, что успели зарезервировать
                 for (int j = 0; j < i; j++) {
-                    if (child->fds[j].used) task_fd_release(&child->fds[j]);
+                    if (child->fds[j].used) task_fd_release(&child->fds[j], child->cspace);
                 }
                 cred_free(child->cred);
                 if (child->cspace) {
@@ -572,7 +642,7 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     if (parent->cspace &&
         cspace_copy(child->cspace, parent->cspace) != 0) {
         for (int j = 0; j < TASK_MAX_FDS; j++) {
-            if (child->fds[j].used) task_fd_release(&child->fds[j]);
+            if (child->fds[j].used) task_fd_release(&child->fds[j], child->cspace);
         }
         cred_free(child->cred);
         cspace_destroy(child->cspace);
@@ -580,6 +650,18 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
         for (uint64_t j = 0; j < kpages; j++) phys_free_page(kstack + j * PAGE_SIZE);
         kfree(child);
         return 0;
+    }
+
+    // 3c. После успешного копирования CSpace (которое сохраняет индексы и
+    //     поколения слотов) восстановите индексы и поколения capability-токенов
+    //     дескрипторов: у ребёнка теперь есть собственная независимая копия
+    //     токена на том же индексе, так что отзыв токена ребёнка не задевает
+    //     родителя.
+    for (int j = 0; j < TASK_MAX_FDS; j++) {
+        if (child->fds[j].used) {
+            child->fds[j].cap_idx = parent->fds[j].cap_idx;
+            child->fds[j].cap_gen = parent->fds[j].cap_gen;
+        }
     }
 
     // 4. Копирование kernel-стека (фрейма)

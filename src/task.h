@@ -59,6 +59,8 @@ typedef struct {
     uint8_t  ipc_rights;
     uint8_t  file_rights;
     uint8_t  vfs_proxy;
+    int32_t  cap_idx;   // CSpace descriptor capability token (Stage 5); -1 = none
+    uint64_t cap_gen;   // token generation (stale-detection after slot reuse)
 } task_fd_t;
 
 typedef enum {
@@ -119,7 +121,40 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
 task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
                        uint64_t parent_frame_sp);
 int task_fd_retain(task_fd_t *fd);
-void task_fd_release(task_fd_t *fd);
+// Map IPC descriptor rights to the capability rights a descriptor token grants.
+// SEND writes the channel, RECEIVE/MAP read it, DELEGATE transfers it. The
+// mapping is the same on mint and on the operation check, so a correctly minted
+// token is exactly as permissive as the fd's IPC rights (it only differentiates
+// when the token is revoked, denying the operation even if the fd rights grant
+// it).
+static inline uint32_t cap_rights_from_ipc(uint8_t ipc_rights) {
+    uint32_t r = 0;
+    if (ipc_rights & IPC_RIGHT_SEND)     r |= CAP_RIGHT_WRITE;
+    if (ipc_rights & IPC_RIGHT_RECEIVE)  r |= CAP_RIGHT_READ;
+    if (ipc_rights & IPC_RIGHT_MAP)      r |= CAP_RIGHT_READ;
+    if (ipc_rights & IPC_RIGHT_DELEGATE) r |= CAP_RIGHT_DELEGATE;
+    return r;
+}
+
+// Map file descriptor rights (FD_RIGHT_* / IPC_FILE_RIGHT_*) to capability
+// rights for a CAP_TYPE_VFS_NODE token.
+static inline uint32_t cap_rights_from_file(uint8_t file_rights) {
+    uint32_t r = 0;
+    if (file_rights & FD_RIGHT_READ)     r |= CAP_RIGHT_READ;
+    if (file_rights & FD_RIGHT_WRITE)    r |= CAP_RIGHT_WRITE;
+    if (file_rights & FD_RIGHT_DELEGATE) r |= CAP_RIGHT_DELEGATE;
+    return r;
+}
+
+// Mint a descriptor capability token for `task->fds[fd_idx]` (an IPC endpoint
+// or VFS descriptor) into the task's CSpace, and record its slot index in the
+// fd. On failure the fd's cap_idx is left at -1 (the descriptor then relies on
+// its descriptor rights, no CSpace gate). Returns 0 on success, -1 otherwise.
+int task_fd_mint_token(task_t *task, int fd_idx);
+
+// Release an fd and revoke its descriptor capability token in `cs` (may be NULL
+// if the token is revoked by cspace teardown instead). Resets the fd.
+void task_fd_release(task_fd_t *fd, cspace_t *cs);
 int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
                               uint8_t rights);
 int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
