@@ -39,11 +39,12 @@ static inline int imin_i(int a, int b) { return a < b ? a : b; }
 static inline int imax_i(int a, int b) { return a > b ? a : b; }
 
 void fb_set_clip(int x, int y, int w, int h) {
-    int x1 = x + w, y1 = y + h;
+    int64_t x1i = (int64_t)x + w, y1i = (int64_t)y + h;
+    int x1, y1;
+    if (x1i > (int64_t)g_w_log) x1 = (int)g_w_log; else x1 = (int)x1i;
+    if (y1i > (int64_t)g_h_log) y1 = (int)g_h_log; else y1 = (int)y1i;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
-    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
     g_clip_on = 1;
     g_clip_x0 = x; g_clip_y0 = y;
     g_clip_x1 = (x1 < x) ? x : x1;
@@ -80,11 +81,12 @@ static inline uint32_t mix_u32(uint32_t fg, uint32_t bg, uint32_t a) {
 void fb_mark_dirty(int x, int y, int w, int h) {
     if (!g_base || w <= 0 || h <= 0) return;
 
-    int x1 = x + w, y1 = y + h;
+    int64_t x1i = (int64_t)x + w, y1i = (int64_t)y + h;
+    int x1, y1;
+    if (x1i > (int64_t)g_w_log) x1 = (int)g_w_log; else x1 = (int)x1i;
+    if (y1i > (int64_t)g_h_log) y1 = (int)g_h_log; else y1 = (int)y1i;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    if (x1 > (int)g_w_log) x1 = (int)g_w_log;
-    if (y1 > (int)g_h_log) y1 = (int)g_h_log;
     if (g_clip_on) {
         if (x < g_clip_x0) x = g_clip_x0;
         if (y < g_clip_y0) y = g_clip_y0;
@@ -270,19 +272,20 @@ void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
     if (idx < 0) return;
     const uint8_t (*glyph)[16] = font8x16_aa[idx];
 
-    int px0 = x * FB_SCALE;
-    int py0 = y * FB_SCALE;
+    // 64-bit: x * FB_SCALE must not overflow int for out-of-range x.
+    int64_t px0 = (int64_t)x * FB_SCALE;
+    int64_t py0 = (int64_t)y * FB_SCALE;
 
     for (int row = 0; row < 32; row++) {
         for (int col = 0; col < 16; col++) {
             uint32_t a = glyph[row][col];
-            int px = px0 + col;
-            int py = py0 + row;
+            int64_t px = px0 + col;
+            int64_t py = py0 + row;
             if (px < 0 || py < 0) continue;
-            if ((uint32_t)px >= g_w_phys || (uint32_t)py >= g_h_phys) continue;
+            if (px >= (int64_t)g_w_phys || py >= (int64_t)g_h_phys) continue;
             if (g_clip_on &&
-                (px < g_clip_x0 * FB_SCALE || px >= g_clip_x1 * FB_SCALE ||
-                 py < g_clip_y0 * FB_SCALE || py >= g_clip_y1 * FB_SCALE)) continue;
+                (px < (int64_t)g_clip_x0 * FB_SCALE || px >= (int64_t)g_clip_x1 * FB_SCALE ||
+                 py < (int64_t)g_clip_y0 * FB_SCALE || py >= (int64_t)g_clip_y1 * FB_SCALE)) continue;
 
             uint32_t color;
             if (a == 0) {
