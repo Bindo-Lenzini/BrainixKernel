@@ -170,6 +170,14 @@ int task_fd_mint_token(task_t *task, int fd_idx) {
         type = CAP_TYPE_VFS_NODE;
         resource_id = (uint64_t)fd_idx;
         rights = cap_rights_from_file(fd->file_rights);
+        // A VFS proxy is an IPC channel: the client must be able to send a
+        // request (WRITE) and receive the reply (READ) regardless of the
+        // underlying file's access mode. The file's read/write access is
+        // enforced separately by vfs_proxy_request_allowed (which checks the
+        // FD_RIGHT_* operation), so granting WRITE|READ to the token does not
+        // let an O_RDONLY fd issue a write — the operation gate still denies it.
+        if (fd->vfs_proxy)
+            rights |= CAP_RIGHT_WRITE | CAP_RIGHT_READ;
     } else if (fd->src == TFD_IPC) {
         type = CAP_TYPE_IPC_END;
         resource_id = ((uint64_t)(uint32_t)fd->ipc_idx << 8) | fd->ipc_endpoint;
