@@ -1334,7 +1334,14 @@ void kernel_main(uint64_t dtb) {
                     uartd_auth.caps[0].object_ptr = 0x09000000ULL; // PL011 UART
                     uartd_auth.caps[0].range_len = 0x1000;         // 4 KiB window
                     uartd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
-                    uartd_auth.ipc_count = 0;
+                    // Bind the console channel (client endpoint 1, SEND right) so
+                    // a restarted instance can log to the UART exactly like the
+                    // first one — the supervisor re-installs this on reincarnation.
+                    uartd_auth.ipc_count = 1;
+                    uartd_auth.ipc[0].ipc_idx = console_ipc;
+                    uartd_auth.ipc[0].endpoint = 1;
+                    uartd_auth.ipc[0].rights = IPC_RIGHT_SEND;
+                    uartd_auth.ipc[0].fd = -1;
                     // Mint the bounded authority into the *first* instance
                     // directly (the supervisor mints exactly this template on
                     // every restart, so first start and reincarnation grant the
