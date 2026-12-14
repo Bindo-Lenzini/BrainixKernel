@@ -22,10 +22,9 @@ typedef struct {
     int fd;
     uint32_t width;
     uint32_t height;
-    
-    uint8_t rx_buf[4096];
-    int rx_len;
-    
+
+    uint32_t skip_bytes;
+
     uint32_t rect_x, rect_y, rect_w, rect_h;
     uint32_t *rect_buf;
     uint32_t rect_bytes_read;

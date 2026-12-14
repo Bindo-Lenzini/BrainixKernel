@@ -174,6 +174,15 @@ static int vnc_recv(int fd, void *buf, int max_len) {
     return (int)tcp_recv_data(fd, buf, (uint32_t)max_len);
 }
 
+static void vnc_drop(void) {
+    if (g_vnc.rect_buf) { kfree(g_vnc.rect_buf); g_vnc.rect_buf = 0; }
+    g_vnc.rect_bytes_read = 0;
+    g_vnc.rect_total = 0;
+    g_vnc.rects_left = 0;
+    g_vnc.skip_bytes = 0;
+    g_vnc.state = VNC_STATE_DISCONNECTED;
+}
+
 void vnc_poll(void) {
     if (g_vnc.state == VNC_STATE_DISCONNECTED) return;
     static int poll_cnt = 0;
@@ -185,9 +194,23 @@ void vnc_poll(void) {
 
     int connection_state = tcp_connection_state(g_vnc.fd);
     if (connection_state < 0 || connection_state == TCP_CLOSED) {
-        g_vnc.state = VNC_STATE_DISCONNECTED;
+        vnc_drop();
         uart_puts("[vnc] Disconnected\n");
         return;
+    }
+
+    if (g_vnc.skip_bytes > 0) {
+        uint8_t scratch[64];
+        uint32_t avail = tcp_rx_available(g_vnc.fd);
+        while (avail > 0 && g_vnc.skip_bytes > 0) {
+            uint32_t chunk = g_vnc.skip_bytes < avail ? g_vnc.skip_bytes : avail;
+            if (chunk > sizeof(scratch)) chunk = sizeof(scratch);
+            int n = vnc_recv(g_vnc.fd, scratch, (int)chunk);
+            if (n <= 0) return;
+            g_vnc.skip_bytes -= (uint32_t)n;
+            avail = tcp_rx_available(g_vnc.fd);
+        }
+        if (g_vnc.skip_bytes > 0) return;
     }
 
     if (g_vnc.state == VNC_STATE_WAIT_VERSION) {
@@ -199,15 +222,19 @@ void vnc_poll(void) {
         }
     }
     else if (g_vnc.state == VNC_STATE_WAIT_SEC_TYPES) {
-        if (tcp_rx_available(g_vnc.fd) >= 2) {
+        if (tcp_rx_available(g_vnc.fd) >= 1) {
             uint8_t num_types;
             vnc_recv(g_vnc.fd, &num_types, 1);
             uint8_t types[16];
-            vnc_recv(g_vnc.fd, types, num_types);
-            
+            int want = num_types > (int)sizeof(types) ? (int)sizeof(types)
+                                                      : (int)num_types;
+            int got = vnc_recv(g_vnc.fd, types, want);
+            if (got < 0) got = 0;
+            if (num_types > got) g_vnc.skip_bytes = (uint32_t)(num_types - got);
+
             int selected = 0;
             uart_puts("[vnc] Server offered security types: ");
-            for (int i = 0; i < num_types; i++) {
+            for (int i = 0; i < got; i++) {
                 uart_puthex(types[i]);
                 uart_puts(" ");
                 if (types[i] == 2) selected = 2; // Приоритет VNC Auth
@@ -224,7 +251,7 @@ void vnc_poll(void) {
                 g_vnc.state = VNC_STATE_WAIT_CHALLENGE;
             } else {
                 uart_puts("[vnc] No supported security type\n");
-                g_vnc.state = VNC_STATE_DISCONNECTED;
+                vnc_drop();
             }
         }
     }
@@ -272,8 +299,12 @@ void vnc_poll(void) {
             vnc_recv(g_vnc.fd, init, 24);
             g_vnc.width  = (init[0] << 8) | init[1];
             g_vnc.height = (init[2] << 8) | init[3];
-            uart_puts("[vnc] Screen size: ");
-            uart_puts("[vnc] Got ServerInit!"); uart_puts("\n");
+            uint32_t name_len = ((uint32_t)init[20] << 24) |
+                                ((uint32_t)init[21] << 16) |
+                                ((uint32_t)init[22] << 8)  |
+                                ((uint32_t)init[23]);
+            g_vnc.skip_bytes = name_len;
+            uart_puts("[vnc] Got ServerInit!\n");
             
             uint8_t set_pf[20] = { 0,0,0,0, 32,24,0,1, 0,255,0,255,0,255, 16,8,0 };
             vnc_send(g_vnc.fd, set_pf, 20);
