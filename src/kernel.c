@@ -1319,6 +1319,14 @@ void kernel_main(uint64_t dtb) {
                     "uartd", uartd_file->data, uartd_file->size);
                 if (!uartd_task) {
                     uart_puts("  [uartd] task_create_from_elf failed\n");
+                } else if (task_install_ipc_endpoint(
+                               uartd_task, console_ipc, 1,
+                               IPC_RIGHT_SEND) < 0) {
+                    // uartd logs via the console service (fd 1 is gated on a
+                    // console SEND right), so install a client console endpoint.
+                    uart_puts("  [uartd] console endpoint install failed\n");
+                    task_destroy(uartd_task);
+                    uartd_task = 0;
                 } else {
                     svc_authority_t uartd_auth;
                     uartd_auth.cap_count = 1;
