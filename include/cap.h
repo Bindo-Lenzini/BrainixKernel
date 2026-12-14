@@ -40,6 +40,8 @@ typedef enum {
     CAP_TYPE_IPC_END,    // IPC endpoint
     CAP_TYPE_VFS_NODE,   // filesystem node
     CAP_TYPE_SERVICE,    // generic service / task authority
+    CAP_TYPE_MMIO,       // device MMIO window (bounded by range_len)
+    CAP_TYPE_DMA_BUF,    // device DMA buffer (bounded by range_len)
 } cap_type_t;
 
 #define CAP_NO_SLOT (-1)
@@ -49,6 +51,7 @@ typedef struct {
     uint32_t rights;        // CAP_RIGHT_* bitmask; 0 only for a free slot
     uint32_t type;          // cap_type_t; CAP_TYPE_NONE for a free slot
     uint64_t object_ptr;    // opaque object reference (type-specific)
+    uint64_t range_len;     // bounded resource length (MMIO/DMA); 0 otherwise
     uint64_t generation;    // monotonic per-slot reuse counter (stale handles)
     int32_t  parent;        // slot index of the deriving capability, CAP_NO_SLOT
     int32_t  first_child;   // first derived child, CAP_NO_SLOT
@@ -81,6 +84,28 @@ void cspace_destroy(cspace_t *cs);
 // Returns 0 and stores the slot index in *out_index, or -1 on error.
 int cspace_insert(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights,
                   uint32_t *out_index);
+
+// Mint a new root capability that authorizes access to a bounded resource of
+// `range_len` bytes starting at physical address `obj` (MMIO window or DMA
+// buffer). Used by the kernel to hand a driver task a device-resource
+// capability. Returns 0 and stores the slot index in *out_index, or -1.
+int cspace_insert_ranged(cspace_t *cs, cap_type_t type, uint64_t obj,
+                         uint64_t range_len, uint32_t rights,
+                         uint32_t *out_index);
+
+// Validate that the capability at `cap_idx` authorizes access to the byte range
+// [offset, offset + len) of its resource with `access_right` (CAP_RIGHT_READ
+// and/or CAP_RIGHT_WRITE), and return the authorized physical address
+// (object_ptr + offset). The capability must be a live MMIO or DMA_BUF
+// capability, must grant `access_right`, and the requested range must lie
+// entirely inside [0, range_len). On any denial (missing right, out-of-range
+// access, overflow, dead or wrong-type capability) returns UINT64_MAX and does
+// not touch the resource. This is the MMIO/DMA capability gate: a driver may
+// only touch the device bytes its capability covers, with only the rights it
+// was granted.
+uint64_t cap_resource_access(cspace_t *cs, uint32_t cap_idx,
+                             uint64_t offset, uint64_t len,
+                             uint32_t access_right);
 
 // Derive a child capability with `rights` from `parent_index`. Requires the
 // parent to be live and to hold CAP_RIGHT_DERIVE, and `rights` to be a non-empty

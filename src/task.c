@@ -166,6 +166,17 @@ int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
     return fd;
 }
 
+int task_grant_device_cap(task_t *task, cap_type_t type, uint64_t base,
+                          uint64_t range_len, uint32_t rights) {
+    if (!task || !task->cspace) return -1;
+    uint32_t out = 0;
+    if (cspace_insert_ranged(task->cspace, type, base, range_len, rights,
+                             &out) != 0) {
+        return -1;
+    }
+    return (int)out;
+}
+
 void task_fd_release(task_fd_t *fd) {
     if (!fd || !fd->used) return;
     if (fd->src == TFD_BKFS) bkfs_inode_release(fd->bkfs_inode);

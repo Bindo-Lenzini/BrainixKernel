@@ -153,7 +153,8 @@ USER_OBJS_BASE := \
 USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
-        smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz
+        smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
+        cap-resource-stress cap-resource-fuzz
 
 all: $(KERNEL_BIN)
 
@@ -370,7 +371,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/socket_rx_test $(BUILD_DIR)/physmem_test \
            $(BUILD_DIR)/heap_test \
            $(BUILD_DIR)/net_input_test $(BUILD_DIR)/virtio_blk_test \
-           $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test
+           $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test \
+           $(BUILD_DIR)/cap_resource_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -385,6 +387,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/virtio_blk_test
 	$(BUILD_DIR)/virtio_gpu_test
 	$(BUILD_DIR)/cap_cspace_test
+	$(BUILD_DIR)/cap_resource_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
@@ -422,6 +425,33 @@ cap-cspace-stress: $(BUILD_DIR)/cap_cspace_test
 
 cap-cspace-fuzz: $(BUILD_DIR)/cap_cspace_test_libfuzzer
 	$(BUILD_DIR)/cap_cspace_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
+
+# Device-resource (MMIO/DMA) capability-gate harness (src/cap.c:
+# cap_resource_access). Standalone mode runs deterministic regressions for
+# in-range/boundary access, out-of-range and missing-right denial, dead/stale
+# and wrong-type caps, overflow (offset+len and base+offset wrap), derivation
+# attenuation, plus a multi-threaded concurrent stress. The default libFuzzer
+# target churns resource capabilities and compares every access against an
+# independent reference model (ASan/UBSan).
+$(BUILD_DIR)/cap_resource_test: tests/cap_resource_test.c $(SRC_DIR)/cap.c \
+                                include/cap.h include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/cap_resource_test.c $(SRC_DIR)/cap.c -o $@
+
+$(BUILD_DIR)/cap_resource_test_libfuzzer: tests/cap_resource_test.c $(SRC_DIR)/cap.c \
+                                include/cap.h include/spinlock.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/cap_resource_test.c $(SRC_DIR)/cap.c -o $@
+
+cap-resource-stress: $(BUILD_DIR)/cap_resource_test
+	$(BUILD_DIR)/cap_resource_test
+
+cap-resource-fuzz: $(BUILD_DIR)/cap_resource_test_libfuzzer
+	$(BUILD_DIR)/cap_resource_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation

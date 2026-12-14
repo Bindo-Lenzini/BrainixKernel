@@ -219,6 +219,32 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-14 — Capability-gated device resource access (MMIO/DMA)
+
+- Add bounded device-resource capabilities (`CAP_TYPE_MMIO`, `CAP_TYPE_DMA_BUF`)
+  that carry the resource length (`range_len`) in addition to the physical base
+  and rights, minted by the kernel through `cspace_insert_ranged()`; derivation
+  copies the range and never widens the rights.
+- Add the MMIO/DMA capability gate (`cap_resource_access`): an access is granted
+  only if the calling task holds a live MMIO/DMA capability that grants the
+  requested read/write right and whose bounded range covers the requested byte
+  range (overflow-safe bounds check); it returns the authorized physical
+  address. This is the capability-controlled boundary a user-space driver uses
+  to touch device memory, so a driver cannot access bytes outside its grant or
+  with rights it does not hold.
+- Add the `dev_access` syscall that runs the gate against the calling task's own
+  CSpace (syscall authorization through CSpace), rejecting out-of-range indexes
+  and non-READ/WRITE rights on the full width, and `task_grant_device_cap()` for
+  the kernel to hand a driver task its device resources.
+- Audit findings fixed: a denial-sentinel collision where a valid access to
+  physical address `UINT64_MAX` was indistinguishable from a denial, and an
+  out-of-bounds seed read in the fuzz harness. Bounds, overflow, rights, and
+  dead/revoked-capability paths are covered.
+- Host fuzzing: `cap-resource-stress` (deterministic regressions plus an
+  8-thread concurrent stress matched against a reference model) and libFuzzer
+  `cap-resource-fuzz` (5,000,000 runs, 0 crashes/leaks) pass; `make host-test`
+  passes 335 checks.
+
 ### 2026-12-14 — Capability CSpace model, attenuation, and cascade revocation
 
 - Implement a strict capability model with per-task CSpace tables
@@ -686,7 +712,7 @@ precedence over the calendar.
 | --- | --- | --- | --- |
 | 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026 | Completed
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **In progress** — per-task CSpace, capability tokens, attenuation, and cascade revocation implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 301 host-test PASS). Routing existing IPC/VFS/syscall authorization through the CSpace remains |
-| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | Planned |
+| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); wiring the console/VFS service endpoints through the CSpace remains |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | Planned |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | Planned |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |

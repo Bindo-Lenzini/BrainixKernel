@@ -48,6 +48,7 @@ static int check_invariants(const cspace_t *cs, const char **why) {
         const cap_t *c = &cs->caps[i];
         if (c->type == CAP_TYPE_NONE) {
             if (c->rights != 0) { if (why) *why = "free slot rights != 0"; return -1; }
+            if (c->range_len != 0) { if (why) *why = "free slot range_len != 0"; return -1; }
             if (c->parent != CAP_NO_SLOT || c->first_child != CAP_NO_SLOT ||
                 c->next_sibling != CAP_NO_SLOT) {
                 if (why) *why = "free slot tree links set";
@@ -131,7 +132,8 @@ static int snap_subtree(const cap_t *snap, uint32_t root,
 
 static int snap_equal(const cap_t *a, const cap_t *b) {
     return a->rights == b->rights && a->type == b->type &&
-           a->object_ptr == b->object_ptr && a->generation == b->generation &&
+           a->object_ptr == b->object_ptr && a->range_len == b->range_len &&
+           a->generation == b->generation &&
            a->parent == b->parent && a->first_child == b->first_child &&
            a->next_sibling == b->next_sibling;
 }

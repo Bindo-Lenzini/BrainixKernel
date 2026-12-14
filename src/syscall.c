@@ -1758,6 +1758,26 @@ static uint64_t sys_cap_rights(uint64_t idx) {
     return (uint64_t)c.rights;
 }
 
+// Validate a device-resource access against the calling task's CSpace. The
+// capability must be a live MMIO/DMA_BUF capability that grants `access_right`
+// and whose bounded range covers [offset, offset+len); the returned physical
+// address is what the driver uses. This is the MMIO/DMA capability gate: a
+// driver can only touch the device bytes its capability covers, with only the
+// rights it was granted.
+static uint64_t sys_dev_access(uint64_t cap_idx, uint64_t offset, uint64_t len,
+                               uint64_t access_right) {
+    task_t *cur = sched_current();
+    // Reject out-of-range index and non-READ/WRITE rights on the full width
+    // before truncation so a large user value cannot wrap into a valid slot or
+    // silently change the requested rights.
+    if (!cur || !cur->cspace || cap_idx >= CSPACE_SIZE) return (uint64_t)-1;
+    if (access_right == 0 ||
+        (access_right & ~(uint64_t)(CAP_RIGHT_READ | CAP_RIGHT_WRITE)) != 0)
+        return (uint64_t)-1;
+    return cap_resource_access(cur->cspace, (uint32_t)cap_idx, offset, len,
+                               (uint32_t)access_right);
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -1853,6 +1873,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_CAP_REVOKE) ret = sys_cap_revoke(a0);
     if (nr == SYS_CAP_DELETE) ret = sys_cap_delete(a0);
     if (nr == SYS_CAP_RIGHTS) ret = sys_cap_rights(a0);
+    if (nr == SYS_DEV_ACCESS) ret = sys_dev_access(a0, a1, a2, a3);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

@@ -25,6 +25,7 @@ static inline void slot_free(cap_t *c) {
     c->rights = 0;
     c->type = CAP_TYPE_NONE;
     c->object_ptr = 0;
+    c->range_len = 0;
     c->parent = CAP_NO_SLOT;
     c->first_child = CAP_NO_SLOT;
     c->next_sibling = CAP_NO_SLOT;
@@ -89,6 +90,7 @@ void cspace_init(cspace_t *cs) {
         cs->caps[i].rights = 0;
         cs->caps[i].type = CAP_TYPE_NONE;
         cs->caps[i].object_ptr = 0;
+        cs->caps[i].range_len = 0;
         cs->caps[i].generation = 0;
         cs->caps[i].parent = CAP_NO_SLOT;
         cs->caps[i].first_child = CAP_NO_SLOT;
@@ -107,8 +109,17 @@ void cspace_destroy(cspace_t *cs) {
 
 int cspace_insert(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights,
                   uint32_t *out_index) {
+    return cspace_insert_ranged(cs, type, obj, 0, rights, out_index);
+}
+
+int cspace_insert_ranged(cspace_t *cs, cap_type_t type, uint64_t obj,
+                         uint64_t range_len, uint32_t rights,
+                         uint32_t *out_index) {
     if (!cs || !out_index) return -1;
     if (type == CAP_TYPE_NONE || rights == 0 || (rights & ~CAP_RIGHT_ALL) != 0)
+        return -1;
+    // A resource capability must have a non-zero bounded range.
+    if ((type == CAP_TYPE_MMIO || type == CAP_TYPE_DMA_BUF) && range_len == 0)
         return -1;
 
     spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
@@ -120,6 +131,7 @@ int cspace_insert(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights,
     cap_t *c = &cs->caps[i];
     c->type = type;
     c->object_ptr = obj;
+    c->range_len = range_len;
     c->rights = rights;
     c->generation++;
     c->parent = CAP_NO_SLOT;
@@ -129,6 +141,53 @@ int cspace_insert(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights,
     *out_index = (uint32_t)i;
     spinlock_unlock_irqrestore(&cs->lock, st);
     return 0;
+}
+
+uint64_t cap_resource_access(cspace_t *cs, uint32_t cap_idx,
+                             uint64_t offset, uint64_t len,
+                             uint32_t access_right) {
+    if (!cs || cap_idx >= CSPACE_SIZE) return UINT64_MAX;
+    // Only READ and/or WRITE are valid access rights for a device resource.
+    if (access_right == 0 ||
+        (access_right & ~(CAP_RIGHT_READ | CAP_RIGHT_WRITE)) != 0)
+        return UINT64_MAX;
+    if (len == 0) return UINT64_MAX;   // zero-length access is meaningless
+
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    if (!slot_live(cs, cap_idx)) {
+        spinlock_unlock_irqrestore(&cs->lock, st);
+        return UINT64_MAX;
+    }
+    const cap_t *c = &cs->caps[cap_idx];
+    if (c->type != CAP_TYPE_MMIO && c->type != CAP_TYPE_DMA_BUF) {
+        spinlock_unlock_irqrestore(&cs->lock, st);
+        return UINT64_MAX;
+    }
+    if ((c->rights & access_right) != access_right) {
+        spinlock_unlock_irqrestore(&cs->lock, st);
+        return UINT64_MAX;
+    }
+    // Bounds: [offset, offset+len) must lie inside [0, range_len). The
+    // subtraction form is overflow-safe: offset <= range_len is required first,
+    // then len <= range_len - offset.
+    if (offset > c->range_len) {
+        spinlock_unlock_irqrestore(&cs->lock, st);
+        return UINT64_MAX;
+    }
+    if (len > c->range_len - offset) {
+        spinlock_unlock_irqrestore(&cs->lock, st);
+        return UINT64_MAX;
+    }
+    uint64_t pa = c->object_ptr + offset;
+    // Defensive: the base+offset physical address must not wrap, and must not
+    // equal the denial sentinel (UINT64_MAX), which would make a valid access
+    // indistinguishable from a denial.
+    if (pa < c->object_ptr || pa == UINT64_MAX) {
+        spinlock_unlock_irqrestore(&cs->lock, st);
+        return UINT64_MAX;
+    }
+    spinlock_unlock_irqrestore(&cs->lock, st);
+    return pa;
 }
 
 int cap_derive(cspace_t *cs, uint32_t parent_index, uint32_t rights,
@@ -158,6 +217,7 @@ int cap_derive(cspace_t *cs, uint32_t parent_index, uint32_t rights,
     cap_t *child = &cs->caps[i];
     child->type = cs->caps[parent_index].type;
     child->object_ptr = cs->caps[parent_index].object_ptr;
+    child->range_len = cs->caps[parent_index].range_len;
     child->rights = rights;
     child->generation++;
     child->parent = (int32_t)parent_index;
@@ -300,6 +360,7 @@ int cspace_copy(cspace_t *dst, const cspace_t *src) {
         d->rights = 0;
         d->type = CAP_TYPE_NONE;
         d->object_ptr = 0;
+        d->range_len = 0;
         d->generation = 0;
         d->parent = CAP_NO_SLOT;
         d->first_child = CAP_NO_SLOT;

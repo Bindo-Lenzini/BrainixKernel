@@ -51,6 +51,7 @@
 #define SYS_CAP_REVOKE    45
 #define SYS_CAP_DELETE    46
 #define SYS_CAP_RIGHTS    47
+#define SYS_DEV_ACCESS    48
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

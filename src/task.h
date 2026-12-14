@@ -124,6 +124,12 @@ int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
                               uint8_t rights);
 int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
                                uint8_t endpoint, uint8_t rights);
+// Grant a bounded device-resource capability (MMIO window or DMA buffer) to a
+// task's CSpace. Kernel-internal: used to hand a driver task its device
+// resources, so the driver can only access the bytes its capability covers.
+// Returns the capability index, or -1 on failure.
+int task_grant_device_cap(task_t *task, cap_type_t type, uint64_t base,
+                          uint64_t range_len, uint32_t rights);
 void task_destroy(task_t *t);
 
 #endif
