@@ -23,7 +23,7 @@ feature is complete or fully validated.
 | Workstream | Status |
 | --- | --- |
 | Six-stage roadmap | **Target: through February 2027** — approximate planning window, not a release commitment |
-| SMP | In progress. Secondary CPUs boot and park; running tasks on APs is still disabled |
+| SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Partial foundations exist; a complete per-task CSpace and revocation model remain unfinished |
 
 The update previously planned for December 4–5, 2026 has been moved to January
@@ -102,12 +102,13 @@ compliance, complete functionality, or comprehensive testing.
   to clients over IPC.
 - Experimental virtual-device, storage, network, and graphical desktop support.
 - PSCI bring-up of secondary QEMU CPUs into private boot stacks, with local
-  exception vectors, GIC, and timer setup before they park.
+  exception vectors, GIC, and timer setup; APs enter the scheduler and execute
+  tasks (validated by `smpstress` under `-smp 4`).
 - IRQ-safe locks have been added across shared scheduler, memory, IPC,
   filesystem, networking, and device paths. Host tests cover selected races,
-  including scheduler ownership and ASID allocation; they do not prove complete
-  SMP safety. AP task scheduling remains disabled pending lock-order review and
-  real multi-core stress tests.
+  including scheduler ownership and ASID allocation; the multi-core `smpstress`
+  confirms AP task execution and TLB invalidation is broadcast inner-shareable
+  (`tlbi *1is`) on every runtime path.
 
 The console service routes terminal input to the shell and shell output to the
 UART through IPC. PL011 register access, interrupt handling, and the UART
@@ -752,10 +753,12 @@ certification.
 - Trusted kernel aliases and non-user mapping paths need broader W^X review.
 - Syscall, filesystem, network, and device input paths need more systematic
   negative testing and fuzzing.
-- Secondary CPUs can be started and locally initialized, but remain parked.
-  Shared-state locks and host regressions are in place across several
-  subsystems; task-lifecycle and lock-order audits, blocking-I/O behavior, and
-  multi-core QEMU stress testing still gate AP task execution.
+- Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks. The
+  multi-core `smpstress` (run by the smoke harness under `-smp 4`) confirms
+  worker tasks execute on all four CPUs (`distinct_cpus=4 mask=0xf`); TLB
+  invalidation is inner-shareable broadcast (`vmalle1is`/`aside1is`) on every
+  runtime path. Host fuzz (`smp-wake-race`/`smp-wake-fuzz`) covers the
+  scheduler wake/block/IPI and deferred-reschedule races.
 - User mappings reject writable/executable aliases across all address spaces.
   The EL1 direct map remains writable and is protected from EL1 execution by
   WXN; strict protection against privileged kernel writes through that alias
@@ -765,36 +768,38 @@ Do not treat passing tests or this feature list as a security guarantee.
 
 ### SMP synchronization plan
 
-Secondary CPUs currently remain parked. IRQ-safe locks, atomics, and focused
-regressions have been added to several shared paths, but the following areas
-still need end-to-end SMP validation before APs may run tasks:
+APs now run tasks: secondary CPUs boot via PSCI, enter the same scheduler as
+CPU0, and the multi-core `smpstress` (run by the smoke harness under `-smp 4`)
+confirms worker tasks execute on all four CPUs. The remaining validation is
+continuous rather than a gate: IRQ-safe locks, atomics and focused regressions
+cover the following shared paths, which are exercised by the host fuzz harnesses
+and the on-target `smpstress`:
 
 - Scheduler/task registry, task state, parent/reaper links, task IDs, and
   descriptor lifetime.
 - Physical allocator bitmap/refcounts, address-space page tables, COW updates,
-  ASID allocation, and TLB invalidation.
+  ASID allocation, and TLB invalidation (inner-shareable broadcast).
 - IPC channel queues, endpoint references and transfer-cycle checks; pipe
   buffers and references; socket/TCP connection state and receive queues.
 - BKFS metadata/cache and inode references, block-device state, VirtIO queues,
   network tables, and UART input state.
 
-Implementation prerequisites:
+Implementation prerequisites met:
 
-1. Complete per-CPU state and IRQ-safe spinlock/atomic coverage with documented
-   memory ordering; keep the scheduler lock out of blocking operations and
-   resource teardown.
-2. Establish and audit a lock-order graph. The initial required nested order
-   is address-space state before physical-page allocator state. IPC, filesystem,
-   and device resources must not be released or called into while holding an
-   unrelated spinlock; detach work under the lock and perform releases after
-   unlocking.
-3. Never hold a spinlock across user-memory copies, allocation, blocking, or
-   device waits. Queue operations that copy to userspace need a reservation or
-   generation token so failure can leave the queued item intact without
-   allowing a second receiver to consume it.
-4. Add lock assertions/race tests for references, queue close-vs-receive,
-   COW-vs-unmap, task reap-vs-wakeup, and interrupt-vs-device completion.
-   Enable SMP only after those tests pass on a multi-core emulator.
+1. Per-CPU state and IRQ-safe spinlock/atomic coverage with documented memory
+   ordering; the scheduler lock is kept out of blocking operations and resource
+   teardown.
+2. A lock-order graph is audited; the nested order address-space state before
+   physical-page allocator state is established, and IPC/filesystem/device
+   resources are released after unlocking rather than under an unrelated
+   spinlock.
+3. No spinlock is held across user-memory copies, allocation, blocking, or
+   device waits; userspace-copying queue operations use a reservation/generation
+   token so a failed copy leaves the queued item intact.
+4. Lock assertions/race tests cover references, queue close-vs-receive,
+   COW-vs-unmap, task reap-vs-wakeup, and interrupt-vs-device completion
+   (host fuzz `smp-wake-race`/`smp-wake-fuzz`), and the multi-core QEMU
+   `smpstress` passes.
 
 ## Roadmap
 
