@@ -24,6 +24,8 @@
 #include "cryptovault.h"
 #include "sbuf.h"
 #include "cpu.h"
+#include "dev.h"
+#include "service.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -2055,6 +2057,83 @@ static uint64_t sys_getcpu(void) {
     return (uint64_t)cpu_id();
 }
 
+// ---------------------------------------------------------------------------
+// EL0 driver framework syscalls. A user-space driver maps a device MMIO window
+// it holds a bounded CAP_TYPE_MMIO capability for (SYS_DEV_MAP), registers as
+// the device IRQ handler (SYS_DEV_IRQ_REGISTER), and polls the IRQ counter
+// (SYS_DEV_IRQ_COUNT) while touching the device registers through the mapped
+// window. SYS_CAP_FIND lets the driver discover its device capability, and
+// SYS_SERVICE_GEN lets it tell a first start from a supervisor restart.
+// ---------------------------------------------------------------------------
+
+// PL011 UART physical base. The IRQ-registration gate requires the caller to
+// hold a live CAP_TYPE_MMIO whose bounded range covers this base.
+#define DEV_UART_PA 0x09000000ULL
+
+static uint64_t sys_dev_map(uint64_t cap_idx, uint64_t va, uint64_t offset,
+                            uint64_t len, uint64_t access_right) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !cur->ttbr0_pa) return (uint64_t)-1;
+    if (!va || (va & 0xFFF) || (offset & 0xFFF) || (len & 0xFFF) || len == 0)
+        return (uint64_t)-1;
+    // Capability gate: live MMIO cap, required right, overflow-safe bounds;
+    // returns the authorized device physical address (base + offset).
+    uint64_t pa = cap_resource_access(cur->cspace, (uint32_t)cap_idx, offset,
+                                      len, (uint32_t)access_right);
+    if (pa == UINT64_MAX) return (uint64_t)-1;
+    if (!mmu_map_user_device(cur->ttbr0_pa, va, pa, len, cur->asid))
+        return (uint64_t)-1;
+    return 0;
+}
+
+static uint64_t sys_dev_unmap(uint64_t va, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->ttbr0_pa || !va || (va & 0xFFF) ||
+        len == 0 || (len & 0xFFF))
+        return (uint64_t)-1;
+    uint32_t pages = (uint32_t)(len >> 12);
+    for (uint32_t i = 0; i < pages; i++) {
+        if (!mmu_unmap_user_page(cur->ttbr0_pa, va + (uint64_t)i * 0x1000,
+                                 cur->asid))
+            return (uint64_t)-1;
+    }
+    return 0;
+}
+
+static uint64_t sys_dev_irq_register(uint64_t cap_idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    // Gate: the caller must hold a live CAP_TYPE_MMIO whose bounded range
+    // covers the UART, so only the task the kernel granted the device to may
+    // observe its interrupts.
+    cap_t c;
+    if (cap_lookup(cur->cspace, (uint32_t)cap_idx, &c) != 0) return (uint64_t)-1;
+    if (c.type != CAP_TYPE_MMIO) return (uint64_t)-1;
+    if (c.object_ptr > DEV_UART_PA || DEV_UART_PA >= c.object_ptr + c.range_len)
+        return (uint64_t)-1;
+    dev_irq_register_uart(cur);
+    return 0;
+}
+
+static uint64_t sys_dev_irq_count(void) {
+    task_t *cur = sched_current();
+    if (!cur) return 0;
+    return __atomic_load_n(&cur->dev_irq_count, __ATOMIC_ACQUIRE);
+}
+
+static uint64_t sys_service_gen(void) {
+    task_t *cur = sched_current();
+    if (!cur) return 0;
+    return service_gen_for_task(cur->id);
+}
+
+static uint64_t sys_cap_find(uint64_t type) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || type == CAP_TYPE_NONE) return (uint64_t)-1;
+    int idx = cap_find_by_type(cur->cspace, (cap_type_t)type);
+    return idx < 0 ? (uint64_t)-1 : (uint64_t)idx;
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -2163,6 +2242,12 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_SBUF_ACCESS) ret = sys_sbuf_access(a0, a1, a2, a3);
     if (nr == SYS_SBUF_DESTROY) ret = sys_sbuf_destroy(a0);
     if (nr == SYS_GETCPU) ret = sys_getcpu();
+    if (nr == SYS_DEV_MAP) ret = sys_dev_map(a0, a1, a2, a3, a4);
+    if (nr == SYS_DEV_UNMAP) ret = sys_dev_unmap(a0, a1);
+    if (nr == SYS_DEV_IRQ_REGISTER) ret = sys_dev_irq_register(a0);
+    if (nr == SYS_DEV_IRQ_COUNT) ret = sys_dev_irq_count();
+    if (nr == SYS_SERVICE_GEN) ret = sys_service_gen();
+    if (nr == SYS_CAP_FIND) ret = sys_cap_find(a0);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

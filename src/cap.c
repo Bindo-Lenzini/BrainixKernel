@@ -456,6 +456,20 @@ int cap_handle(cspace_t *cs, uint32_t index, cap_handle_t *out) {
     return 0;
 }
 
+int cap_find_by_type(cspace_t *cs, cap_type_t type) {
+    if (!cs || type == CAP_TYPE_NONE) return -1;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    int found = -1;
+    for (uint32_t i = 0; i < CSPACE_SIZE; i++) {
+        if (slot_live(cs, i) && cs->caps[i].type == (uint32_t)type) {
+            found = (int)i;
+            break;
+        }
+    }
+    spinlock_unlock_irqrestore(&cs->lock, st);
+    return found;
+}
+
 int cap_handle_valid(cspace_t *cs, const cap_handle_t *handle) {
     if (!cs || !handle || handle->index >= CSPACE_SIZE) return 0;
     spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);

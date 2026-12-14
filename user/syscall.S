@@ -34,6 +34,12 @@
 .global sbuf_access
 .global sbuf_destroy
 .global getcpu
+.global dev_map
+.global dev_unmap
+.global dev_irq_register
+.global dev_irq_count
+.global service_gen
+.global cap_find
 .global ipc_map
 .global dup2
 .global socket
@@ -276,5 +282,35 @@ sbuf_destroy:
 
 getcpu:
     mov x8, #60
+    svc #0
+    ret
+
+dev_map:
+    mov x8, #61
+    svc #0
+    ret
+
+dev_unmap:
+    mov x8, #62
+    svc #0
+    ret
+
+dev_irq_register:
+    mov x8, #63
+    svc #0
+    ret
+
+dev_irq_count:
+    mov x8, #64
+    svc #0
+    ret
+
+service_gen:
+    mov x8, #65
+    svc #0
+    ret
+
+cap_find:
+    mov x8, #66
     svc #0
     ret

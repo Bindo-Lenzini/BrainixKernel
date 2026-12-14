@@ -15,6 +15,7 @@
 #include "sched.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "dev.h"
 
 #define FRAME_SIZE 0x120
 
@@ -103,6 +104,7 @@ static task_t *alloc_task(const char *name,
     t->exit_code  = 0;
     t->in_syscall = 0;
     t->switched_out = 0;
+    t->dev_irq_count = 0;
     fds_init(t->fds);
 
     uint64_t kstack_top = (uint64_t)(kstack_kva + kpages * PAGE_SIZE);
@@ -294,6 +296,9 @@ void task_destroy(task_t *t) {
         // Tear down any shared zero-copy buffers this task owns (unmap its
         // mappings and drop refs), so no mapped buffer outlives its owner.
         sbuf_purge_cspace(t->cspace);
+        // If this task was a registered device driver, clear its IRQ handler so
+        // the kernel never delivers an interrupt to a dying task.
+        dev_irq_unregister_uart(t);
         cspace_destroy(t->cspace);
         kfree(t->cspace);
         t->cspace = 0;

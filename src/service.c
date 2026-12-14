@@ -260,6 +260,19 @@ void service_on_task_exit(struct task *task, uint64_t exit_code) {
     }
 }
 
+uint64_t service_gen_for_task(uint64_t task_id) {
+    uint64_t gen = 0;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_service_lock);
+    for (int i = 0; i < g_service_count; i++) {
+        if (g_services[i].inst.task_id == task_id) {
+            gen = g_services[i].inst.instance_gen;
+            break;
+        }
+    }
+    spinlock_unlock_irqrestore(&g_service_lock, st);
+    return gen;
+}
+
 void service_poll(void) {
     for (int i = 0; i < g_service_count; i++) {
         service_t *svc = &g_services[i];

@@ -115,6 +115,12 @@ int service_track_started(const char *name, uint64_t task_id);
 // CSpace is valid for cascade revocation. No-op for unregistered tasks.
 void service_on_task_exit(struct task *task, uint64_t exit_code);
 
+// Return the instance generation of the managed service whose current instance
+// is `task_id` (0 if the task is not a managed service instance). A restarted
+// instance observes a generation >= 2, so a driver can tell a restart from a
+// first start.
+uint64_t service_gen_for_task(uint64_t task_id);
+
 // Restart any service that has a pending, claimed restart. Called from the idle
 // loop. No-op when nothing is pending.
 void service_poll(void);

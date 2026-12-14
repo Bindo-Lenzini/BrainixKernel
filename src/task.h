@@ -94,6 +94,10 @@ typedef struct task {
     // the task may still be using its kernel stack, so another CPU must not
     // reap/free it (SMP exit/free race).
     volatile int  switched_out;
+    // EL0 driver framework: count of device IRQs delivered to this task since
+    // it registered as a device driver (incremented by the kernel IRQ path,
+    // read by SYS_DEV_IRQ_COUNT). Non-zero only for a registered driver task.
+    volatile uint64_t dev_irq_count;
     task_fd_t     fds[TASK_MAX_FDS];
     struct cred  *cred;
 } task_t;

@@ -23,6 +23,12 @@ GUEST_SECURITY_FAIL = b"BRAINIX_GUEST_SECURITY_FAIL"
 SMP_BOOT_OK = b"BRAINIX_SMP_BOOT_OK: online=4 sched=1"
 SMP_STRESS_OK = b"BRAINIX_SMP_STRESS_OK"
 SMP_STRESS_FAIL = b"BRAINIX_SMP_STRESS_FAIL"
+# EL0 driver pilot (uartd): first instance runs and faults once to prove a
+# crashing user driver is isolated from the kernel; the Reincarnation
+# Supervisor restarts it with the same bounded MMIO authority.
+DEVDRIVER_RUNNING = b"BRAINIX_DEVDRIVER_RUNNING"
+DEVDRIVER_CRASHED = b"BRAINIX_DEVDRIVER_CRASHED"
+DEVDRIVER_RESTARTED = b"BRAINIX_DEVDRIVER_RESTARTED"
 
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
@@ -189,12 +195,25 @@ def run_smoke(args, log_path, serial_socket_path):
                 smpstress_sent = True
 
             if smpstress_sent and SMP_STRESS_OK in log_data:
+                # EL0 driver pilot: the first uartd instance must have run and
+                # faulted (proving kernel isolation) and the supervisor must have
+                # restarted it (proving reincarnation with bounded authority).
+                if not (DEVDRIVER_RUNNING in log_data and
+                        DEVDRIVER_CRASHED in log_data and
+                        DEVDRIVER_RESTARTED in log_data):
+                    print("SMOKE_FAIL: EL0_DRIVER_PILOT_INCOMPLETE "
+                          "(running={} crashed={} restarted={})".format(
+                              DEVDRIVER_RUNNING in log_data,
+                              DEVDRIVER_CRASHED in log_data,
+                              DEVDRIVER_RESTARTED in log_data),
+                          file=sys.stderr)
+                    return 11
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority")
                 return 0
 
             if process.poll() is not None:
@@ -238,6 +257,10 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "SMP_STRESS_NOT_STARTED"
         elif SMP_STRESS_OK not in log_data:
             result = "SMP_STRESS_INCOMPLETE"
+        elif not (DEVDRIVER_RUNNING in log_data and
+                  DEVDRIVER_CRASHED in log_data and
+                  DEVDRIVER_RESTARTED in log_data):
+            result = "EL0_DRIVER_PILOT_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)

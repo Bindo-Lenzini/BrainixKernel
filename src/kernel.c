@@ -50,6 +50,7 @@
 #include "random.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "dev.h"
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
@@ -812,6 +813,41 @@ static void gui_frame(void) {
     fb_flush_dirty();
 }
 
+// ---------------------------------------------------------------------------
+// EL0 driver framework: route a device IRQ to a registered user-space driver
+// task. For the UART pilot, the registered task observes UART interrupts
+// (dev_irq_count) in addition to the kernel's own RX drain; the driver still
+// owns the UART MMIO through a bounded CAP_TYPE_MMIO capability. Registration
+// is gated by the syscall on the driver holding that capability.
+// ---------------------------------------------------------------------------
+// The handler pointer is guarded by a spinlock so an interrupt delivered on one
+// CPU can never observe a driver task that another CPU is destroying (the task
+// memory is freed only after dev_irq_unregister_uart clears the pointer).
+static task_t *g_uart_driver_task;
+static spinlock_t g_uart_driver_lock = SPINLOCK_INIT;
+
+void dev_irq_register_uart(task_t *t) {
+    if (!t) return;
+    __atomic_store_n(&t->dev_irq_count, 0, __ATOMIC_RELAXED);
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_uart_driver_lock);
+    g_uart_driver_task = t;
+    spinlock_unlock_irqrestore(&g_uart_driver_lock, st);
+}
+
+void dev_irq_unregister_uart(task_t *t) {
+    if (!t) return;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_uart_driver_lock);
+    if (g_uart_driver_task == t) g_uart_driver_task = 0;
+    spinlock_unlock_irqrestore(&g_uart_driver_lock, st);
+}
+
+void dev_irq_note_uart(void) {
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_uart_driver_lock);
+    task_t *t = g_uart_driver_task;
+    if (t) __atomic_add_fetch(&t->dev_irq_count, 1, __ATOMIC_RELAXED);
+    spinlock_unlock_irqrestore(&g_uart_driver_lock, st);
+}
+
 uint64_t irq_handler(uint64_t sp) {
     uint32_t iar = *GICC_IAR;
     uint32_t irq = iar & 0x3FF;
@@ -846,6 +882,10 @@ uint64_t irq_handler(uint64_t sp) {
         uart_drain_rx();
         *UART0_ICR = UART_RXIC | UART_RTIC;
         dsb_sy();
+        // Deliver the interrupt to a registered EL0 driver task (if any): bump
+        // its IRQ counter so the driver observes the interrupt it is authorized
+        // to handle through its MMIO capability.
+        dev_irq_note_uart();
         // A received byte may have made a blocked task (console-in) runnable.
         // Reschedule the current CPU now instead of letting it sleep on WFI
         // until the next timer tick; the woken task must be able to consume
@@ -1187,6 +1227,7 @@ void kernel_main(uint64_t dtb) {
     task_t *console_input_task = 0;
     task_t *console_output_task = 0;
     task_t *vfs_service_task = 0;
+    task_t *uartd_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1264,6 +1305,55 @@ void kernel_main(uint64_t dtb) {
                 service_track_started("vfsd", vfs_service_task->id);
         }
 
+        // Stage 4 (EL0 driver pilot): uartd, a user-space PL011 driver. It is a
+        // managed service with bounded authority = a single CAP_TYPE_MMIO
+        // capability over the UART window (base 0x09000000, 4 KiB), so it may
+        // map and touch the UART registers (SYS_DEV_MAP) and observe its IRQ
+        // (SYS_DEV_IRQ_REGISTER), and nothing else. A crash in uartd is isolated
+        // by the supervisor and restarted with exactly this authority; the
+        // kernel keeps draining the UART regardless, so the console is unaffected.
+        {
+            const initrd_file_t *uartd_file = initrd_find("uartd.elf");
+            if (uartd_file) {
+                uartd_task = task_create_from_elf(
+                    "uartd", uartd_file->data, uartd_file->size);
+                if (!uartd_task) {
+                    uart_puts("  [uartd] task_create_from_elf failed\n");
+                } else {
+                    svc_authority_t uartd_auth;
+                    uartd_auth.cap_count = 1;
+                    uartd_auth.caps[0].type = CAP_TYPE_MMIO;
+                    uartd_auth.caps[0].object_ptr = 0x09000000ULL; // PL011 UART
+                    uartd_auth.caps[0].range_len = 0x1000;         // 4 KiB window
+                    uartd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    uartd_auth.ipc_count = 0;
+                    // Mint the bounded authority into the *first* instance
+                    // directly (the supervisor mints exactly this template on
+                    // every restart, so first start and reincarnation grant the
+                    // same authority — never more).
+                    if (cap_mint_template(uartd_task->cspace,
+                                          uartd_auth.caps,
+                                          uartd_auth.cap_count) != 0) {
+                        uart_puts("  [uartd] cap_mint_template failed\n");
+                        task_destroy(uartd_task);
+                        uartd_task = 0;
+                    } else {
+                        int uartd_svc = service_register(
+                            "uartd", uartd_file->data, uartd_file->size,
+                            0, 0, &uartd_auth, 3);
+                        if (uartd_svc >= 0) {
+                            service_track_started("uartd", uartd_task->id);
+                            uart_puts("  [uartd] EL0 driver registered (MMIO cap)\n");
+                        } else {
+                            uart_puts("  [uartd] service_register failed\n");
+                        }
+                    }
+                }
+            } else {
+                uart_puts("  [uartd] uartd.elf missing from initrd\n");
+            }
+        }
+
         uart_puts("  [elf] sh.elf size=");
         uart_putu(elf_file->size);
         uart_puts(" entry-loading...\n");
@@ -1298,6 +1388,7 @@ void kernel_main(uint64_t dtb) {
     sched_add(vfs_service_task);
     sched_add(console_input_task);
     sched_add(console_output_task);
+    if (uartd_task) sched_add(uartd_task);
     sched_add(ue);
     if (ue && !sched_set_reaper(ue)) panic("failed to register init reaper");
 //     sched_add(uf);

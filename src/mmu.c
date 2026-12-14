@@ -106,6 +106,16 @@ static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
     (PTE_VALID | PTE_BIT1 | PTE_AF | PTE_SH_IS | PTE_ATTR_IDX(0) | \
      PTE_AP_USER_RO | PTE_PXN | PTE_UXN | PTE_NG)
 
+// Device MMIO user pages: device memory attributes (AttrIndx=1, nGnRnE), no
+// cacheable/shareable, never executable (UXN), ASID-tagged (nG=1) so a driver
+// task's device mapping is private to its address space and revoked with it.
+#define DESC_PAGE_USER_DEVICE_RW \
+    (PTE_VALID | PTE_BIT1 | PTE_AF | PTE_ATTR_IDX(1) | \
+     PTE_AP_USER_RW | PTE_PXN | PTE_UXN | PTE_NG)
+#define DESC_PAGE_USER_DEVICE_RO \
+    (PTE_VALID | PTE_BIT1 | PTE_AF | PTE_ATTR_IDX(1) | \
+     PTE_AP_USER_RO | PTE_PXN | PTE_UXN | PTE_NG)
+
 static int g_pan_supported;
 
 #define L3_PA_BASE  0x40000000ull
@@ -476,7 +486,8 @@ void mmu_map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
 }
 
 static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
-                         uint32_t prot, uint16_t asid, int shared) {
+                         uint32_t prot, uint16_t asid, int shared,
+                         int is_device) {
     if (!l0_pa || va < USER_CODE_BASE || va >= USER_VA_LIMIT ||
         (va & 0xFFF) || (pa & 0xFFF) ||
         (prot & ~(VM_READ | VM_WRITE | VM_EXEC)) ||
@@ -522,7 +533,13 @@ static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
     }
 
     uint64_t flags;
-    if (prot & VM_EXEC) {
+    if (is_device) {
+        // Device MMIO: no W^X RAM tracking (the page is not in the physical
+        // allocator) and no cacheable/shareable attributes. W^X is structural:
+        // UXN is always set so a device window can never be executed.
+        flags = (prot & VM_WRITE) ? DESC_PAGE_USER_DEVICE_RW
+                                  : DESC_PAGE_USER_DEVICE_RO;
+    } else if (prot & VM_EXEC) {
         flags = DESC_PAGE_USER_CODE;
     } else if (prot & VM_WRITE) {
         flags = DESC_PAGE_USER_DATA;
@@ -531,7 +548,8 @@ static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
     }
     int writable = (prot & VM_WRITE) != 0;
     int executable = (prot & VM_EXEC) != 0;
-    if (!phys_mapping_add((void *)PA_TO_KVA(pa), writable, executable)) {
+    if (!is_device &&
+        !phys_mapping_add((void *)PA_TO_KVA(pa), writable, executable)) {
         discard_new_tables(parents, indices, new_tables, new_table_count);
         return 0;
     }
@@ -560,12 +578,36 @@ static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
 
 int mmu_map_user_page_prot(uint64_t l0_pa, uint64_t va, uint64_t pa,
                            uint32_t prot, uint16_t asid) {
-    return map_user_page(l0_pa, va, pa, prot, asid, 0);
+    return map_user_page(l0_pa, va, pa, prot, asid, 0, 0);
 }
 
 int mmu_map_user_shared_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
                              uint16_t asid) {
-    return map_user_page(l0_pa, va, pa, VM_READ | VM_WRITE, asid, 1);
+    return map_user_page(l0_pa, va, pa, VM_READ | VM_WRITE, asid, 1, 0);
+}
+
+// Map `len` bytes (page-aligned, non-zero) of device physical memory at
+// `device_pa` into the user address space at `va`, with device-memory
+// attributes and no physical-allocator W^X tracking (the window is not RAM).
+// A driver task uses this to touch a device it holds a bounded CAP_TYPE_MMIO
+// capability for; the capability gate is enforced by the caller, this function
+// only installs the mapping. Returns 1 on success (all pages mapped), 0 on any
+// failure (nothing is mapped).
+int mmu_map_user_device(uint64_t l0_pa, uint64_t va, uint64_t device_pa,
+                        uint64_t len, uint16_t asid) {
+    if (!l0_pa || !device_pa || len == 0 || (len & 0xFFF)) return 0;
+    uint32_t pages = (uint32_t)(len >> 12);
+    for (uint32_t i = 0; i < pages; i++) {
+        if (!map_user_page(l0_pa, va + (uint64_t)i * 0x1000,
+                           device_pa + (uint64_t)i * 0x1000,
+                           VM_READ | VM_WRITE, asid, 0, 1)) {
+            // Roll back the pages mapped so far (device pages: no RAM bookkeeping).
+            for (uint32_t j = 0; j < i; j++)
+                mmu_unmap_user_page(l0_pa, va + (uint64_t)j * 0x1000, asid);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int mmu_unmap_user_page(uint64_t l0_pa, uint64_t va, uint16_t asid) {

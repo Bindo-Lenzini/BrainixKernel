@@ -116,6 +116,13 @@ long sbuf_access(unsigned int cap_idx, unsigned long offset,
                  unsigned long len, unsigned int access_right);
 long sbuf_destroy(unsigned int cap_idx);
 int  getcpu(void);
+long dev_map(unsigned int cap_idx, void *va, unsigned long offset,
+             unsigned long len, unsigned int access_right);
+long dev_unmap(void *va, unsigned long len);
+long dev_irq_register(unsigned int cap_idx);
+long dev_irq_count(void);
+long service_gen(void);
+long cap_find(unsigned int type);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

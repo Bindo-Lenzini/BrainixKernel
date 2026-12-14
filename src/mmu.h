@@ -74,6 +74,14 @@ int mmu_unmap_user_page(uint64_t l0_pa, uint64_t va, uint16_t asid);
 int mmu_map_user_shared_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
                              uint16_t asid);
 
+// Map `len` bytes of device physical memory (MMIO) at `device_pa` into the
+// user address space at `va` with device-memory attributes and no physical
+// W^X tracking. For a driver task that holds a bounded CAP_TYPE_MMIO capability
+// for the window (the capability gate is the caller's responsibility).
+// Returns 1 on success, 0 on failure (nothing mapped).
+int mmu_map_user_device(uint64_t l0_pa, uint64_t va, uint64_t device_pa,
+                        uint64_t len, uint16_t asid);
+
 int  mmu_pan_supported(void);
 void mmu_pan_enable(void);
 void mmu_pan_off(void);
