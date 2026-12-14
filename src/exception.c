@@ -82,6 +82,7 @@ static void fault_report(const char *kind, int is_write,
     n += fmt_str(buf + n, " far="); n += fmt_hex(buf + n, far);
     n += fmt_str(buf + n, " fsc=");
     n += fmt_str(buf + n, fsc_str((uint32_t)(esr & 0x3F)));
+    n += fmt_str(buf + n, " ec=0x"); n += fmt_hex(buf + n, (esr >> 26) & 0x3F);
     n += fmt_str(buf + n, " elr="); n += fmt_hex(buf + n, elr);
     n += fmt_str(buf + n, "\n");
     buf[n] = 0;

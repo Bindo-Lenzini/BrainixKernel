@@ -926,6 +926,12 @@ uint64_t irq_handler(uint64_t sp) {
         }
         if (cpu == 0) tick_count++;
         if (cpu == 0) net_poll();
+        // Restart any supervised service that died (e.g. uartd, netd) even if
+        // no CPU is idle. service_poll is a cheap no-op when nothing is pending;
+        // gating on !in_syscall mirrors the switch decision below, so we never
+        // take the service/task/CSpace locks while the interrupted task holds a
+        // kernel lock (it was in user mode, so it holds none).
+        if (cpu == 0 && !in_syscall) service_poll();
         // vnc_poll();
 
         if (cpu == 0 && g_ui_ready) g_ui_pending = 1;

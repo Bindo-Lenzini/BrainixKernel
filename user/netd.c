@@ -108,9 +108,13 @@ typedef struct {
 
 static void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static void cache_invalidate(void *addr, uint64_t len) {
+    // Use dc civac (clean + invalidate), not dc ivac: at EL0 only DC CVAU,
+    // DC CVAC and DC CIVAC are accessible (gated by SCTLR_EL1.UCI); DC IVAC is
+    // privileged. For DMA-in RX buffers the CPU never dirties the lines, so
+    // clean+invalidate is functionally identical to a bare invalidate here.
     uint64_t a = (uint64_t)addr & ~63ull;
     uint64_t end = ((uint64_t)addr + len + 63) & ~63ull;
-    while (a < end) { __asm__ volatile("dc ivac, %0" :: "r"(a)); a += 64; }
+    while (a < end) { __asm__ volatile("dc civac, %0" :: "r"(a)); a += 64; }
     dsb_sy();
 }
 static void cache_clean(void *addr, uint64_t len) {

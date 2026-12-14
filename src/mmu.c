@@ -290,6 +290,12 @@ void mmu_init_secondary(void) {
     uint64_t sctlr;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ull << 19);
+    /* SCTLR_EL1.UCI: allow cache maintenance by VA (dc cvac/civac) from EL0
+     * on every CPU. The EL0 virtio-net driver (netd) may run on any core and
+     * needs this to keep its DMA buffers and the kernel<->netd frame channel
+     * coherent; without it a dc op from EL0 on a secondary core is UNDEFINED
+     * and faults the driver. */
+    sctlr |= (1ull << 26);
     __asm__ volatile("msr sctlr_el1, %0" :: "r"(sctlr));
     isb();
 
