@@ -9,6 +9,7 @@
 #include "spinlock.h"
 #include "cpu.h"
 #include "smp.h"
+#include "service.h"
 
 #ifndef SCHED_HOST_TEST
 extern void uart_puts(const char *s);
@@ -190,6 +191,15 @@ void sched_mark_current_dead(uint64_t exit_code) {
         sched_reparent_children_unlocked(current->id);
     }
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    // Stage 4: a dying task may be a managed service. Revoke its CSpace
+    // (cascade) and schedule a bounded-authority restart. Runs after the
+    // scheduler lock is released and while the task is still alive (it is not
+    // reaped until a parent waits), so task->cspace is valid.
+    if (current && current->state == TASK_DEAD)
+        service_on_task_exit(current, exit_code);
+#endif
 }
 
 int sched_wait_child(uint64_t parent_id, int64_t child_id,
@@ -463,7 +473,13 @@ int sched_wake_blocked(void) {
 
 #ifndef SCHED_HOST_TEST
 static void sched_idle_main(void) {
-    for (;;) __asm__ volatile("wfi" ::: "memory");
+    for (;;) {
+        // Stage 4: restart any service that died, with bounded authority.
+        // No-op when nothing is pending. The idle task runs on every CPU, but
+        // svc_inst_claim_restart is atomic, so only one CPU restarts a service.
+        service_poll();
+        __asm__ volatile("wfi" ::: "memory");
+    }
 }
 
 int sched_init_idle_tasks(void) {

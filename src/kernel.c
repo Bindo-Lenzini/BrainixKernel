@@ -46,6 +46,7 @@
 #include "smp.h"
 #include "cpu.h"
 #include "spinlock.h"
+#include "service.h"
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
@@ -1157,6 +1158,9 @@ void kernel_main(uint64_t dtb) {
     g_ui_ready = 1;
 
     uart_puts("[step 25] create tasks\n");
+    // Stage 4: initialize the service reincarnation supervisor before any
+    // service is created, so it can manage (and restart) them.
+    service_init();
     task_t *a = task_create("A", task_printer_a);
     task_t *b = task_create("B", task_printer_b);
     task_t *ui = task_create("gui", gui_task);
@@ -1196,6 +1200,34 @@ void kernel_main(uint64_t dtb) {
         console_input_task->console_server = 1;
         console_output_task->console_server = 1;
 
+        // Stage 4: register the console services with the supervisor. The
+        // bounded authority is the IPC endpoint each holds (send/receive); no
+        // CSpace capabilities are minted for these services yet. Registration is
+        // non-fatal: if it fails, the service simply runs un-supervised.
+        {
+            svc_authority_t in_auth, out_auth;
+            in_auth.cap_count = 0;
+            in_auth.ipc_count = 1;
+            in_auth.ipc[0].ipc_idx = console_ipc;
+            in_auth.ipc[0].endpoint = 0;
+            in_auth.ipc[0].rights = IPC_RIGHT_SEND;
+            in_auth.ipc[0].fd = -1;
+            out_auth.cap_count = 0;
+            out_auth.ipc_count = 1;
+            out_auth.ipc[0].ipc_idx = console_ipc;
+            out_auth.ipc[0].endpoint = 0;
+            out_auth.ipc[0].rights = IPC_RIGHT_RECEIVE;
+            out_auth.ipc[0].fd = -1;
+            if (service_register("console-in", console_file->data,
+                                 console_file->size, 2, input_args,
+                                 &in_auth, 3) >= 0)
+                service_track_started("console-in", console_input_task->id);
+            if (service_register("console-out", console_file->data,
+                                 console_file->size, 2, output_args,
+                                 &out_auth, 3) >= 0)
+                service_track_started("console-out", console_output_task->id);
+        }
+
         vfs_service_task = task_create_from_elf(
             "vfsd", vfs_file->data, vfs_file->size);
         if (!vfs_service_task)
@@ -1206,6 +1238,21 @@ void kernel_main(uint64_t dtb) {
         if (task_install_ipc_endpoint(vfs_service_task, vfs_ipc, 0,
                                       IPC_RIGHT_RECEIVE) != 3)
             panic("failed to install VFS service endpoint");
+
+        // Stage 4: register the VFS service with the supervisor (bounded
+        // authority = its receive endpoint). Non-fatal on failure.
+        {
+            svc_authority_t vfs_auth;
+            vfs_auth.cap_count = 0;
+            vfs_auth.ipc_count = 1;
+            vfs_auth.ipc[0].ipc_idx = vfs_ipc;
+            vfs_auth.ipc[0].endpoint = 0;
+            vfs_auth.ipc[0].rights = IPC_RIGHT_RECEIVE;
+            vfs_auth.ipc[0].fd = -1;
+            if (service_register("vfsd", vfs_file->data, vfs_file->size,
+                                 0, 0, &vfs_auth, 3) >= 0)
+                service_track_started("vfsd", vfs_service_task->id);
+        }
 
         uart_puts("  [elf] sh.elf size=");
         uart_putu(elf_file->size);

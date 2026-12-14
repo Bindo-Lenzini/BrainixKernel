@@ -219,6 +219,30 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-14 — Service reincarnation supervisor (bounded authority + cascade revocation)
+
+- Add a service reincarnation supervisor: a service is registered with an
+  immutable bounded-authority template (the exact capabilities and IPC endpoint
+  bindings it may hold). When a service task dies its whole CSpace is
+  cascade-revoked (`cap_revoke_all`), so no stale capability outlives it, and a
+  fresh instance is granted exactly the registered authority
+  (`cap_mint_template`) — never more. Restart is therefore non-escalating and a
+  crash cannot leave stale authority behind.
+- Add the `svc_inst_*` bookkeeping layer: instance tracking by task id (a stale
+  or duplicate death report is ignored), a restart budget that bounds a crash
+  loop, and an atomic restart claim so concurrent CPUs cannot double-restart a
+  service. Hook the supervisor into the scheduler (`service_on_task_exit` on
+  task death, `service_poll` from the idle loop) and register the console and
+  VFS services with their bounded authority at boot.
+- Audit findings fixed: a resource leak where a freshly-allocated IPC channel
+  was not released if endpoint installation failed, and a harness-caught empty
+  template that was rejected instead of being a valid empty authority. Bounded
+  authority, cascade revocation, no escalation, no UAF/dangling, overflow and
+  bounds, and SMP/IPC lock-order paths are covered.
+- Host fuzzing: `svc-reincarnate-stress` (deterministic regressions plus an
+  8-thread concurrent stress) and libFuzzer `svc-reincarnate-fuzz`
+  (5,000,000 runs, 0 crashes/leaks) pass; `make host-test` passes 391 checks.
+
 ### 2026-12-14 — Capability-gated device resource access (MMIO/DMA)
 
 - Add bounded device-resource capabilities (`CAP_TYPE_MMIO`, `CAP_TYPE_DMA_BUF`)
@@ -713,7 +737,7 @@ precedence over the calendar.
 | 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026 | Completed
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **In progress** — per-task CSpace, capability tokens, attenuation, and cascade revocation implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 301 host-test PASS). Routing existing IPC/VFS/syscall authorization through the CSpace remains |
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); wiring the console/VFS service endpoints through the CSpace remains |
-| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | Planned |
+| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **In progress** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs, 391 host-test PASS; routing IPC/VFS descriptor rights through the CSpace remains |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | Planned |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
 

@@ -151,4 +151,43 @@ int cspace_copy(cspace_t *dst, const cspace_t *src);
 int32_t cap_first_child(cspace_t *cs, uint32_t index);
 int32_t cap_next_sibling(cspace_t *cs, int32_t index);
 
+// ---------------------------------------------------------------------------
+// Service reincarnation: bounded authority templates and cascade revocation.
+//
+// A service instance is granted exactly the capabilities described by its
+// template (the "bounded authority"). The template is immutable once the
+// service is registered, so a restarted instance can never exceed the authority
+// it was granted. Teardown is a cascade revocation of the whole CSpace, so no
+// stale capability outlives the service that held it.
+// ---------------------------------------------------------------------------
+
+#define SVC_CAP_TEMPLATE_MAX 8
+
+// A single capability a service instance is authorized to hold. For
+// CAP_TYPE_MMIO / CAP_TYPE_DMA_BUF the bounded range is range_len; for all
+// other types range_len is ignored (0).
+typedef struct {
+    cap_type_t type;
+    uint64_t   object_ptr;   // opaque object reference (base for MMIO/DMA)
+    uint64_t   range_len;    // bounded byte length (MMIO/DMA); 0 otherwise
+    uint32_t   rights;       // CAP_RIGHT_* (bounded authority, non-zero)
+} svc_cap_entry_t;
+
+// Mint every capability described by `tpl` (count entries) into `cs`. The
+// minted capabilities carry exactly the template's types, objects, ranges and
+// rights, so a restarted service can never hold more authority than it was
+// registered with. The mint is atomic: if any entry is invalid (zero rights,
+// bad type, zero-length MMIO/DMA range) or the CSpace lacks space for the whole
+// template, no capability is inserted and any partial mint is rolled back.
+// Returns 0 on success, -1 on failure (CSpace left unchanged).
+int cap_mint_template(cspace_t *cs, const svc_cap_entry_t *tpl, int count);
+
+// Cascade-revoke every capability in `cs`: revoking each root capability frees
+// its whole inheritance subtree, so the entire CSpace is emptied. After this
+// every capability handle into `cs` is stale (its slot generation no longer
+// matches) and the CSpace remains usable (may be minted again). This is the
+// teardown step of service reincarnation: a dying service's authority is
+// revoked before the task is destroyed, so no stale capability outlives it.
+void cap_revoke_all(cspace_t *cs);
+
 #endif // BRAINIX_CAP_H

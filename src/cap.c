@@ -99,17 +99,52 @@ void cspace_init(cspace_t *cs) {
     cs->used = 0;
 }
 
-void cspace_destroy(cspace_t *cs) {
+void cap_revoke_all(cspace_t *cs) {
     if (!cs) return;
     spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    // Revoking every root capability cascades over each root's inheritance
+    // subtree, so the whole CSpace is emptied. slot_free preserves the slot
+    // generation, so every handle taken before this point is now stale.
     for (int i = 0; i < CSPACE_SIZE; i++) slot_free(&cs->caps[i]);
     cs->used = 0;
     spinlock_unlock_irqrestore(&cs->lock, st);
 }
 
+void cspace_destroy(cspace_t *cs) {
+    if (!cs) return;
+    cap_revoke_all(cs);
+}
+
 int cspace_insert(cspace_t *cs, cap_type_t type, uint64_t obj, uint32_t rights,
                   uint32_t *out_index) {
     return cspace_insert_ranged(cs, type, obj, 0, rights, out_index);
+}
+
+// Insert a capability assuming cs->lock is already held. Validates arguments
+// (zero rights, bad type, zero-length MMIO/DMA range are rejected) and picks the
+// first free slot. Callers must have ensured a free slot exists.
+static int cspace_insert_ranged_locked(cspace_t *cs, cap_type_t type,
+                                       uint64_t obj, uint64_t range_len,
+                                       uint32_t rights, uint32_t *out_index) {
+    if (type == CAP_TYPE_NONE || rights == 0 || (rights & ~CAP_RIGHT_ALL) != 0)
+        return -1;
+    // A resource capability must have a non-zero bounded range.
+    if ((type == CAP_TYPE_MMIO || type == CAP_TYPE_DMA_BUF) && range_len == 0)
+        return -1;
+    int i = find_free(cs);
+    if (i < 0) return -1;
+    cap_t *c = &cs->caps[i];
+    c->type = type;
+    c->object_ptr = obj;
+    c->range_len = range_len;
+    c->rights = rights;
+    c->generation++;
+    c->parent = CAP_NO_SLOT;
+    c->first_child = CAP_NO_SLOT;
+    c->next_sibling = CAP_NO_SLOT;
+    cs->used++;
+    *out_index = (uint32_t)i;
+    return 0;
 }
 
 int cspace_insert_ranged(cspace_t *cs, cap_type_t type, uint64_t obj,
@@ -123,22 +158,55 @@ int cspace_insert_ranged(cspace_t *cs, cap_type_t type, uint64_t obj,
         return -1;
 
     spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
-    int i = find_free(cs);
-    if (i < 0) {
+    int rc = cspace_insert_ranged_locked(cs, type, obj, range_len, rights,
+                                         out_index);
+    spinlock_unlock_irqrestore(&cs->lock, st);
+    return rc;
+}
+
+int cap_mint_template(cspace_t *cs, const svc_cap_entry_t *tpl, int count) {
+    if (!cs) return -1;
+    // An empty authority is valid (mints nothing) even with a NULL template.
+    if (count == 0) return 0;
+    if (!tpl || count < 0 || count > SVC_CAP_TEMPLATE_MAX) return -1;
+
+    // Pre-validate every entry before inserting anything (atomic mint).
+    for (int i = 0; i < count; i++) {
+        const svc_cap_entry_t *e = &tpl[i];
+        if (e->type == CAP_TYPE_NONE || e->rights == 0 ||
+            (e->rights & ~CAP_RIGHT_ALL) != 0)
+            return -1;
+        if ((e->type == CAP_TYPE_MMIO || e->type == CAP_TYPE_DMA_BUF) &&
+            e->range_len == 0)
+            return -1;
+    }
+
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    // The whole template must fit: a partial mint would leave a half-configured
+    // service, which is never acceptable for bounded-authority reincarnation.
+    int free_slots = 0;
+    for (int i = 0; i < CSPACE_SIZE; i++)
+        if (cs->caps[i].type == CAP_TYPE_NONE) free_slots++;
+    if (free_slots < count) {
         spinlock_unlock_irqrestore(&cs->lock, st);
         return -1;
     }
-    cap_t *c = &cs->caps[i];
-    c->type = type;
-    c->object_ptr = obj;
-    c->range_len = range_len;
-    c->rights = rights;
-    c->generation++;
-    c->parent = CAP_NO_SLOT;
-    c->first_child = CAP_NO_SLOT;
-    c->next_sibling = CAP_NO_SLOT;
-    cs->used++;
-    *out_index = (uint32_t)i;
+    uint32_t minted[SVC_CAP_TEMPLATE_MAX];
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        uint32_t idx;
+        if (cspace_insert_ranged_locked(cs, tpl[i].type, tpl[i].object_ptr,
+                                        tpl[i].range_len, tpl[i].rights,
+                                        &idx) != 0) {
+            // Defensive rollback: pre-validation plus the free-slot check make
+            // this unreachable, but never leave a partial mint behind.
+            for (int k = 0; k < n; k++) slot_free(&cs->caps[minted[k]]);
+            cs->used -= (uint32_t)n;
+            spinlock_unlock_irqrestore(&cs->lock, st);
+            return -1;
+        }
+        minted[n++] = idx;
+    }
     spinlock_unlock_irqrestore(&cs->lock, st);
     return 0;
 }

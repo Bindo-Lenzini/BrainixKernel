@@ -79,6 +79,7 @@ C_SOURCES := \
     $(SRC_DIR)/task.c \
     $(SRC_DIR)/cred.c \
     $(SRC_DIR)/cap.c \
+    $(SRC_DIR)/service.c \
     $(SRC_DIR)/cpu.c \
     $(SRC_DIR)/sched.c \
     $(SRC_DIR)/smp.c \
@@ -154,7 +155,8 @@ USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host 
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
-        cap-resource-stress cap-resource-fuzz
+        cap-resource-stress cap-resource-fuzz svc-reincarnate-stress \
+        svc-reincarnate-fuzz
 
 all: $(KERNEL_BIN)
 
@@ -372,7 +374,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/heap_test \
            $(BUILD_DIR)/net_input_test $(BUILD_DIR)/virtio_blk_test \
            $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test \
-           $(BUILD_DIR)/cap_resource_test
+           $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -388,6 +390,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/virtio_gpu_test
 	$(BUILD_DIR)/cap_cspace_test
 	$(BUILD_DIR)/cap_resource_test
+	$(BUILD_DIR)/svc_reincarnate_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
@@ -452,6 +455,43 @@ cap-resource-stress: $(BUILD_DIR)/cap_resource_test
 
 cap-resource-fuzz: $(BUILD_DIR)/cap_resource_test_libfuzzer
 	$(BUILD_DIR)/cap_resource_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
+
+# Service reincarnation harness (src/service.c + src/cap.c: cap_mint_template /
+# cap_revoke_all). Standalone mode runs deterministic regressions for template
+# minting (exact authority, atomic rollback on invalid entry / slot exhaustion),
+# cascade revocation (empty CSpace, stale handles), the bounded-authority
+# restart invariant (old authority revoked, new authority never escalated),
+# stale/duplicate death reports, the restart budget (no livelock), and a
+# multi-threaded concurrent stress (claim atomicity + gate access under revoke);
+# built with -DSTANDALONE and run by `make svc-reincarnate-stress`. The default
+# libFuzzer target churns a service instance and CSpaces and checks the
+# bounded-authority invariant and restart budget after every step (ASan/UBSan)
+# and is run by `make svc-reincarnate-fuzz`.
+$(BUILD_DIR)/svc_reincarnate_test: tests/svc_reincarnate_test.c \
+                                $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
+                                include/service.h include/cap.h \
+                                include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -DSERVICE_HOST_TEST \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c -o $@
+
+$(BUILD_DIR)/svc_reincarnate_test_libfuzzer: tests/svc_reincarnate_test.c \
+                                $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
+                                include/service.h include/cap.h \
+                                include/spinlock.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -DSERVICE_HOST_TEST \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude \
+	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c -o $@
+
+svc-reincarnate-stress: $(BUILD_DIR)/svc_reincarnate_test
+	$(BUILD_DIR)/svc_reincarnate_test
+
+svc-reincarnate-fuzz: $(BUILD_DIR)/svc_reincarnate_test_libfuzzer
+	$(BUILD_DIR)/svc_reincarnate_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation
