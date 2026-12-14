@@ -26,6 +26,7 @@
 #include "cpu.h"
 #include "dev.h"
 #include "service.h"
+#include "virtio_net.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -2115,32 +2116,57 @@ static uint64_t sys_dev_irq_register(uint64_t cap_idx) {
     return 0;
 }
 
-// True if `cur` holds a live CAP_TYPE_MMIO capability whose bounded range
-// covers the UART device (the gate shared by SYS_DEV_IRQ_REGISTER and
-// SYS_DEV_LOG: only the task the kernel granted the UART to may observe its
-// interrupts or log as the device driver).
-static int task_holds_uart_mmio(const task_t *cur) {
-    if (!cur || !cur->cspace) return 0;
-    int idx = cap_find_by_type(cur->cspace, CAP_TYPE_MMIO);
-    if (idx < 0) return 0;
-    cap_t c;
-    if (cap_lookup(cur->cspace, (uint32_t)idx, &c) != 0) return 0;
-    if (c.type != CAP_TYPE_MMIO) return 0;
-    return !(c.object_ptr > DEV_UART_PA || DEV_UART_PA >= c.object_ptr + c.range_len);
-}
-
 // Write `len` bytes of a driver log message directly to the UART (bypassing the
 // user console service, whose queue may be full while an unrelated task floods
-// it). Gated on the caller holding the UART MMIO capability, so only the
-// authorized device driver can write the serial log this way.
+// it). Gated on the caller holding ANY CAP_TYPE_MMIO capability (a device
+// driver), so only an authorized driver — uartd with the UART window or netd
+// with the virtio-net BAR — can write the serial log this way.
 static uint64_t sys_dev_log(uint64_t user_buf, uint64_t len) {
     task_t *cur = sched_current();
     if (!cur || !user_buf || len == 0 || len > 256) return (uint64_t)-1;
-    if (!task_holds_uart_mmio(cur)) return (uint64_t)-1;
+    if (!cur->cspace || cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0)
+        return (uint64_t)-1;
     char kbuf[256];
     if (copy_from_user(kbuf, (const void *)user_buf, len) < 0) return (uint64_t)-1;
     for (uint64_t i = 0; i < len; i++) uart_putc(kbuf[i]);
     return len;
+}
+
+// Register the netd frame channel with the kernel. The caller must hold a
+// CAP_TYPE_MMIO (the virtio-net BAR the kernel granted to netd), so only the
+// device driver can attach a channel; `ring_pa` is the physical address of the
+// netd_ring_t the driver allocated (a CAP_TYPE_SBUF it owns), `mac` is the MAC
+// the driver read from the device config. The kernel reaches the ring through
+// its high-half mapping (PA_TO_KVA). Called by netd on every start (including
+// reincarnation), so a restarted instance re-attaches a fresh ring.
+static uint64_t sys_net_ring_register(uint64_t ring_pa, uint64_t mac_ptr) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!ring_pa || (ring_pa & 0xFFF)) return (uint64_t)-1;
+    uint8_t mac[VNET_MAC_LEN];
+    for (int i = 0; i < VNET_MAC_LEN; i++) mac[i] = 0;
+    if (mac_ptr && copy_from_user(mac, (const void *)mac_ptr,
+                                  VNET_MAC_LEN) < 0)
+        return (uint64_t)-1;
+    vnet_ring_register(ring_pa, mac);
+    return 0;
+}
+
+// Copy the write-once netd device control block (BAR physical base + virtio
+// region offsets) to the caller. Gated on the caller holding a CAP_TYPE_MMIO,
+// so only the device driver netd can fetch it; called by netd on every start
+// (including reincarnation), so a restarted instance re-learns the device
+// geometry without a persistent kernel-mapped control page.
+static uint64_t sys_net_ctrl_get(uint64_t user_buf, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!user_buf || len < sizeof(netd_ctrl_t)) return (uint64_t)-1;
+    if (copy_to_user((void *)user_buf, &g_netd_ctrl,
+                     sizeof(netd_ctrl_t)) < 0)
+        return (uint64_t)-1;
+    return sizeof(netd_ctrl_t);
 }
 
 static uint64_t sys_dev_irq_count(void) {
@@ -2277,6 +2303,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_SERVICE_GEN) ret = sys_service_gen();
     if (nr == SYS_CAP_FIND) ret = sys_cap_find(a0);
     if (nr == SYS_DEV_LOG) ret = sys_dev_log(a0, a1);
+    if (nr == SYS_NET_RING_REGISTER) ret = sys_net_ring_register(a0, a1);
+    if (nr == SYS_NET_CTRL_GET) ret = sys_net_ctrl_get(a0, a1);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

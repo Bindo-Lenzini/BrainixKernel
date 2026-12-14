@@ -14,6 +14,7 @@
 #include "spinlock.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "virtio_net.h"
 
 static spinlock_t g_service_lock = SPINLOCK_INIT;
 
@@ -256,6 +257,12 @@ void service_on_task_exit(struct task *task, uint64_t exit_code) {
     // every other task that exits.
     for (int i = 0; i < g_service_count; i++) {
         if (g_services[i].inst.task_id == task->id) {
+            // If the dying service owns the netd frame channel (the EL0 virtio-net
+            // driver), detach it: the kernel net stack must not touch a ring whose
+            // backing sbuf is about to be destroyed with the task's CSpace.
+            if (name_eq(g_services[i].name, "netd")) {
+                vnet_ring_clear();
+            }
             int pending = svc_inst_on_exit(&g_services[i].inst, task->id,
                                            task->cspace);
             uart_puts("[svc] exit ");

@@ -124,6 +124,8 @@ long dev_irq_count(void);
 long service_gen(void);
 long cap_find(unsigned int type);
 long dev_log(const void *buf, unsigned long len);
+long net_ring_register(unsigned long ring_pa, const void *mac);
+long net_ctrl_get(void *buf, unsigned long len);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

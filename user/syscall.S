@@ -41,6 +41,8 @@
 .global service_gen
 .global cap_find
 .global dev_log
+.global net_ring_register
+.global net_ctrl_get
 .global ipc_map
 .global dup2
 .global socket
@@ -318,5 +320,15 @@ cap_find:
 
 dev_log:
     mov x8, #67
+    svc #0
+    ret
+
+net_ring_register:
+    mov x8, #68
+    svc #0
+    ret
+
+net_ctrl_get:
+    mov x8, #69
     svc #0
     ret

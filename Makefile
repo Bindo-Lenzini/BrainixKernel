@@ -154,7 +154,7 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/io.o \
     $(BUILD_DIR)/user/vfs_client.o
 
-USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo smpstress uartd
+USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo smpstress uartd netd
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
@@ -358,7 +358,7 @@ $(BUILD_DIR)/net_input_test: tests/net_input_test.c $(SRC_DIR)/ipv4.c \
                              $(SRC_DIR)/socket.c | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror \
 	    -fsanitize=address,undefined -fno-omit-frame-pointer \
-	    -ffunction-sections -fdata-sections -iquote $(SRC_DIR) \
+	    -ffunction-sections -fdata-sections -iquote $(SRC_DIR) -Iinclude \
 	    tests/net_input_test.c $(SRC_DIR)/ipv4.c $(SRC_DIR)/icmp.c \
 	    $(SRC_DIR)/udp.c \
 	    $(SRC_DIR)/tcp.c $(SRC_DIR)/socket.c $(HOST_GC_SECTIONS) -o $@

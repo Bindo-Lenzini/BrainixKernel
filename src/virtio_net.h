@@ -3,6 +3,7 @@
 #define BRAINIX_VIRTIO_NET_H
 
 #include <stdint.h>
+#include <netd_proto.h>
 
 #define VNET_MAC_LEN       6
 #define VNET_MAX_FRAME     1514
@@ -31,10 +32,23 @@ static inline int vnet_rx_frame_length_valid(uint32_t len,
            len - VNET_RX_HDR_SIZE <= max_frame;
 }
 
-int  vnet_init(uint64_t ecam_base);
 int  vnet_ready(void);
 void vnet_get_mac(uint8_t *out);
 int  vnet_send(const void *frame, uint32_t len);
 int  vnet_recv(void *frame, uint32_t max, uint32_t *out_len);
+
+// Kernel-side EL0 driver wiring (see virtio_net.c):
+// - vnet_pci_probe finds the virtio-net device, assigns/parses its BAR, and
+//   fills the write-once netd_ctrl_t (g_netd_ctrl) the EL0 netd driver reads
+//   through SYS_NET_CTRL_GET (called once at boot, before netd is created).
+// - vnet_ring_register / vnet_ring_clear attach/detach the frame channel the
+//   netd driver registered (SYS_NET_RING_REGISTER) / that died.
+int vnet_pci_probe(uint64_t ecam_base);
+void vnet_ring_register(uint64_t ring_pa, const uint8_t mac[6]);
+void vnet_ring_clear(void);
+
+// The write-once netd device control block (BAR physical base + virtio region
+// offsets), filled by vnet_pci_probe and copied to netd by SYS_NET_CTRL_GET.
+extern netd_ctrl_t g_netd_ctrl;
 
 #endif

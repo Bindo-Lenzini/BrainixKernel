@@ -30,6 +30,12 @@ DEVDRIVER_RUNNING = b"BRAINIX_DEVDRIVER_RUNNING"
 DEVDRIVER_CRASHED = b"BRAINIX_DEVDRIVER_CRASHED"
 DEVDRIVER_RESTARTED = b"BRAINIX_DEVDRIVER_RESTARTED"
 
+# EL0 virtio-net driver (netd): the driver must start and register its frame
+# channel, the deferred netboot task must bring the network up (DHCP/ARP/ping
+# through the netd ring), so the CI proves the whole kernel<->netd data path.
+NETD_RUNNING = b"BRAINIX_NETD_RUNNING"
+NETBOOT_UP = b"[netboot] network up"
+
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
 # they genuinely never appeared; they are never expected to co-occur.
@@ -208,12 +214,27 @@ def run_smoke(args, log_path, serial_socket_path):
                               DEVDRIVER_RESTARTED in log_data),
                           file=sys.stderr)
                     return 11
+                # EL0 virtio-net driver: netd must have started and the netboot
+                # task must have brought the network up through the netd frame
+                # channel (at least one ping must have succeeded). This proves
+                # the kernel<->netd shared-ring data path end to end.
+                ping_ok = any(b"[net] ping #%d OK" % (i + 1) in log_data
+                              for i in range(3))
+                if not (NETD_RUNNING in log_data and NETBOOT_UP in log_data
+                        and ping_ok):
+                    print("SMOKE_FAIL: NETD_PILOT_INCOMPLETE "
+                          "(running={} network_up={} ping_ok={})".format(
+                              NETD_RUNNING in log_data,
+                              NETBOOT_UP in log_data,
+                              ping_ok),
+                          file=sys.stderr)
+                    return 12
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring")
                 return 0
 
             if process.poll() is not None:
@@ -261,6 +282,10 @@ def run_smoke(args, log_path, serial_socket_path):
                   DEVDRIVER_CRASHED in log_data and
                   DEVDRIVER_RESTARTED in log_data):
             result = "EL0_DRIVER_PILOT_INCOMPLETE"
+        elif not (NETD_RUNNING in log_data and NETBOOT_UP in log_data
+                  and any(b"[net] ping #%d OK" % (i + 1) in log_data
+                          for i in range(3))):
+            result = "NETD_PILOT_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)

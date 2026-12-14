@@ -250,6 +250,10 @@ void mmu_init(void) {
     uint64_t sctlr;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ull << 19);
+    /* SCTLR_EL1.UCI: allow cache maintenance by VA (dc cvac/civac) from EL0,
+     * which the EL0 virtio-net driver (netd) needs to keep its DMA buffers and
+     * the kernel<->netd frame channel coherent with the device and the kernel. */
+    sctlr |= (1ull << 26);
     __asm__ volatile("msr sctlr_el1, %0" :: "r"(sctlr));
     isb();
 

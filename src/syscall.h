@@ -71,6 +71,8 @@
 #define SYS_SERVICE_GEN    65
 #define SYS_CAP_FIND       66
 #define SYS_DEV_LOG        67
+#define SYS_NET_RING_REGISTER 68
+#define SYS_NET_CTRL_GET     69
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

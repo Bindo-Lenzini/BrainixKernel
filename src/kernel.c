@@ -828,6 +828,12 @@ static void gui_frame(void) {
 static task_t *g_uart_driver_task;
 static spinlock_t g_uart_driver_lock = SPINLOCK_INIT;
 
+// Write-once control block for the EL0 virtio-net driver (netd). The kernel
+// probes PCI and fills this before netd is created; netd fetches it through
+// SYS_NET_CTRL_GET on every start (including reincarnation). Extern so the
+// syscall layer can copy it to the driver.
+netd_ctrl_t g_netd_ctrl;
+
 void dev_irq_register_uart(task_t *t) {
     if (!t) return;
     __atomic_store_n(&t->dev_irq_count, 0, __ATOMIC_RELAXED);
@@ -936,6 +942,60 @@ static void gui_task(void) {
         gui_frame();
         yield_kernel();
     }
+}
+
+// Network bring-up, deferred to a kernel task because it needs the EL0 netd
+// driver to be running: netd probes the virtio-net device and registers the
+// frame channel (SYS_NET_RING_REGISTER) before the kernel stack can send/receive
+// anything. This task waits for vnet_ready(), then initializes the protocol
+// layers (MAC from the device, DHCP, ARP). net_poll is driven by the CPU0 timer
+// regardless; once the ring is registered it just starts seeing frames.
+static void netboot_task(void) {
+    uart_puts("  [netboot] waiting for netd...\n");
+    // Bounded wait (netd is supervised; if it never comes up the budget is
+    // finite, and the kernel stack simply stays down rather than hanging boot).
+    for (int i = 0; i < 200000 && !vnet_ready(); i++) yield_kernel();
+    if (!vnet_ready()) {
+        uart_puts("  [netboot] netd did not come up; networking stays down\n");
+        for (;;) yield_kernel();
+    }
+    uart_puts("  [netboot] netd ready, bringing up network\n");
+    net_init();
+    if (!dhcp_acquire()) {
+        uart_puts("  [net] DHCP failed, using fallback hardcoded config\n");
+    }
+    arp_init();
+    uart_puts("  [netboot] network up\n");
+
+    // Boot-time network sanity (MAC, ARP, ping) now that netd is live, then
+    // enable the timer-driven RX poll on CPU0.
+    net_print_mac("  [net] my MAC = ", net_get_mac().b);
+    net_print_ip ("  [net] my IP  = ", net_get_ip());
+    net_print_ip ("  [net] gateway = ", net_get_gateway());
+
+    uart_puts("  [net] resolving gateway MAC via ARP...\n");
+    mac_t resolved_mac;
+    int arp_ok = arp_resolve(net_get_gateway(), &resolved_mac);
+    if (arp_ok) {
+        uart_puts("  [net] ARP: OK, MAC = ");
+        net_print_mac("", resolved_mac.b);
+    } else {
+        uart_puts("  [net] ARP: FAILED, falling back to hardcoded MAC\n");
+        mac_t gw_mac = {{0x52, 0x55, 0x0A, 0x00, 0x02, 0x02}};
+        resolved_mac = gw_mac;
+        net_print_mac("  [net] gw MAC (fallback) = ", resolved_mac.b);
+    }
+
+    uart_puts("  [net] ping 10.0.2.2 ...\n");
+    for (int i = 0; i < 3; i++) {
+        int r = icmp_ping(net_get_gateway(), resolved_mac, (uint16_t)(i + 1));
+        uart_puts("  [net] ping #");
+        uart_putu((uint64_t)(i + 1));
+        uart_puts(r ? " OK\n" : " TIMEOUT\n");
+    }
+    net_enable_polling();
+
+    for (;;) yield_kernel();
 }
 
 static void task_printer_a(void) {
@@ -1098,16 +1158,17 @@ void kernel_main(uint64_t dtb) {
     if (!blk_init(ecam.ecam_base)) uart_puts("  [blk] not found\n");
     else { uart_puts("  [blk] capacity = "); uart_putu(blk_capacity()); uart_puts(" sectors\n"); }
 
-    uart_puts("[step 41] vnet_init\n");
-    if (!vnet_init(ecam.ecam_base)) uart_puts("  [net] not found\n");
-    else uart_puts("  [net] ready\n");
-
-    domaininit();
-    net_init();
-    if (!dhcp_acquire()) {
-        uart_puts("  [net] DHCP failed, using fallback hardcoded config\n");
+    uart_puts("[step 41] vnet probe (EL0 netd)\n");
+    if (!vnet_pci_probe(ecam.ecam_base)) {
+        uart_puts("  [net] not found\n");
+    } else {
+        uart_puts("  [net] device handed to netd\n");
     }
-    arp_init();
+
+    // Protocol state only; the device-facing network bring-up (net_init with the
+    // MAC, DHCP, ARP) runs in the netboot kernel task once the EL0 netd driver
+    // has registered its frame channel and reported ready.
+    domaininit();
 
     uart_puts("BRAINIX_UACCESS_SELFTEST_START\n");
     if (!uaccess_range_selftest()) {
@@ -1122,31 +1183,6 @@ void kernel_main(uint64_t dtb) {
         panic("sha256 selftest FAILED");
     }
     uart_puts("BRAINIX_SELFTEST_OK: SHA-256/HMAC\n");
-    net_print_mac("  [net] my MAC = ", net_get_mac().b);
-    net_print_ip ("  [net] my IP  = ", net_get_ip());
-    net_print_ip ("  [net] gateway = ", net_get_gateway());
-
-    uart_puts("  [net] resolving gateway MAC via ARP...\n");
-    mac_t resolved_mac;
-    int arp_ok = arp_resolve(net_get_gateway(), &resolved_mac);
-    if (arp_ok) {
-        uart_puts("  [net] ARP: OK, MAC = ");
-        net_print_mac("", resolved_mac.b);
-    } else {
-        uart_puts("  [net] ARP: FAILED, falling back to hardcoded MAC\n");
-        mac_t gw_mac = {{0x52, 0x55, 0x0A, 0x00, 0x02, 0x02}};
-        resolved_mac = gw_mac;
-        net_print_mac("  [net] gw MAC (fallback) = ", resolved_mac.b);
-    }
-
-    uart_puts("  [net] ping 10.0.2.2 ...\n");
-    for (int i = 0; i < 3; i++) {
-        int r = icmp_ping(net_get_gateway(), resolved_mac, (uint16_t)(i + 1));
-        uart_puts("  [net] ping #");
-        uart_putu((uint64_t)(i + 1));
-        uart_puts(r ? " OK\n" : " TIMEOUT\n");
-    }
-    net_enable_polling();
 
     uart_puts("[step 23] bkfs_init\n");
     int bkfs_status = bkfs_init();
@@ -1233,6 +1269,7 @@ void kernel_main(uint64_t dtb) {
     task_t *console_output_task = 0;
     task_t *vfs_service_task = 0;
     task_t *uartd_task = 0;
+    task_t *netd_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1363,6 +1400,63 @@ void kernel_main(uint64_t dtb) {
             }
         }
 
+        // EL0 virtio-net driver (netd): the kernel hands the device to netd by
+        // minting a bounded CAP_TYPE_MMIO over the virtio-net BAR (the BAR the
+        // kernel probed and assigned in vnet_pci_probe). netd fetches the
+        // write-once control block (BAR PA + virtio region offsets) with
+        // SYS_NET_CTRL_GET, drives the device entirely from EL0 (queue setup,
+        // RX/TX DMA via its own CAP_TYPE_SBUF), and exchanges frames with the
+        // kernel net stack over a shared ring it registers with
+        // SYS_NET_RING_REGISTER. Supervised like uartd: a crash in netd clears
+        // the ring (service_on_task_exit -> vnet_ring_clear) and the supervisor
+        // restarts it with exactly the same MMIO authority.
+        {
+            const initrd_file_t *netd_file = initrd_find("netd.elf");
+            if (netd_file) {
+                task_t *netd_task_local = task_create_from_elf(
+                    "netd", netd_file->data, netd_file->size);
+                if (!netd_task_local) {
+                    uart_puts("  [netd] task_create_from_elf failed\n");
+                } else if (g_netd_ctrl.magic != NETD_CTRL_MAGIC) {
+                    uart_puts("  [netd] control block not initialized\n");
+                    task_destroy(netd_task_local);
+                } else {
+                    netd_task = netd_task_local;
+                    svc_authority_t netd_auth;
+                    netd_auth.cap_count = 1;
+                    netd_auth.caps[0].type = CAP_TYPE_MMIO;
+                    netd_auth.caps[0].object_ptr = g_netd_ctrl.bar_pa;
+                    netd_auth.caps[0].range_len = g_netd_ctrl.bar_size;
+                    netd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    netd_auth.ipc_count = 0;
+                    // Mint the bounded MMIO authority over the BAR. netd fetches
+                    // the write-once control block (BAR PA + virtio region
+                    // offsets) with SYS_NET_CTRL_GET on every start, so a
+                    // restarted instance re-learns the device geometry without a
+                    // persistent kernel-mapped page.
+                    if (cap_mint_template(netd_task->cspace,
+                                          netd_auth.caps,
+                                          netd_auth.cap_count) != 0) {
+                        uart_puts("  [netd] cap_mint_template failed\n");
+                        task_destroy(netd_task);
+                        netd_task = 0;
+                    } else {
+                        int netd_svc = service_register(
+                            "netd", netd_file->data, netd_file->size,
+                            0, 0, &netd_auth, 3);
+                        if (netd_svc >= 0) {
+                            service_track_started("netd", netd_task->id);
+                            uart_puts("  [netd] EL0 driver registered (MMIO cap)\n");
+                        } else {
+                            uart_puts("  [netd] service_register failed\n");
+                        }
+                    }
+                }
+            } else {
+                uart_puts("  [netd] netd.elf missing from initrd\n");
+            }
+        }
+
         uart_puts("  [elf] sh.elf size=");
         uart_putu(elf_file->size);
         uart_puts(" entry-loading...\n");
@@ -1398,6 +1492,8 @@ void kernel_main(uint64_t dtb) {
     sched_add(console_input_task);
     sched_add(console_output_task);
     if (uartd_task) sched_add(uartd_task);
+    if (netd_task) sched_add(netd_task);
+    sched_add(task_create("netboot", netboot_task));
     sched_add(ue);
     if (ue && !sched_set_reaper(ue)) panic("failed to register init reaper");
 //     sched_add(uf);
