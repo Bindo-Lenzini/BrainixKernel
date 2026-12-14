@@ -21,6 +21,8 @@ USER_SHELL_READY = b"Brainix user-shell v0.4"
 GUEST_SECURITY_OK = b"BRAINIX_GUEST_SECURITY_OK"
 GUEST_SECURITY_FAIL = b"BRAINIX_GUEST_SECURITY_FAIL"
 SMP_BOOT_OK = b"BRAINIX_SMP_BOOT_OK: online=4 sched=1"
+SMP_STRESS_OK = b"BRAINIX_SMP_STRESS_OK"
+SMP_STRESS_FAIL = b"BRAINIX_SMP_STRESS_FAIL"
 
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
@@ -129,6 +131,7 @@ def run_smoke(args, log_path, serial_socket_path):
             return 4
 
         guest_test_sent = False
+        smpstress_sent = False
         while time.monotonic() < deadline:
             try:
                 chunk = serial.recv(4096)
@@ -170,13 +173,28 @@ def run_smoke(args, log_path, serial_socket_path):
                 print("SMOKE_FAIL: GUEST_SECURITY_TEST_FAILED", file=sys.stderr)
                 return 9
 
-            if guest_test_sent and GUEST_SECURITY_OK in log_data:
+            if SMP_STRESS_FAIL in log_data:
+                print("SMOKE_FAIL: SMP_STRESS_FAILED (no task ran on an AP)",
+                      file=sys.stderr)
+                return 10
+
+            if guest_test_sent and GUEST_SECURITY_OK in log_data \
+                    and not smpstress_sent:
+                try:
+                    serial.sendall(b"smpstress\n")
+                except OSError as error:
+                    print("SMOKE_FAIL: SMP_STRESS_INPUT_FAILED: {}".format(error),
+                          file=sys.stderr)
+                    return 4
+                smpstress_sent = True
+
+            if smpstress_sent and SMP_STRESS_OK in log_data:
                 if process.poll() is not None:
-                    print("SMOKE_FAIL: QEMU_EXITED_AFTER_GUEST_TEST (exit={})".format(
+                    print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed")
                 return 0
 
             if process.poll() is not None:
@@ -216,6 +234,10 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "GUEST_SECURITY_TEST_NOT_STARTED"
         elif GUEST_SECURITY_OK not in log_data:
             result = "GUEST_SECURITY_TEST_INCOMPLETE"
+        elif not smpstress_sent:
+            result = "SMP_STRESS_NOT_STARTED"
+        elif SMP_STRESS_OK not in log_data:
+            result = "SMP_STRESS_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)

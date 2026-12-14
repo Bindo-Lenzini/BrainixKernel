@@ -115,6 +115,7 @@ long sbuf_unmap(void *va);
 long sbuf_access(unsigned int cap_idx, unsigned long offset,
                  unsigned long len, unsigned int access_right);
 long sbuf_destroy(unsigned int cap_idx);
+int  getcpu(void);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

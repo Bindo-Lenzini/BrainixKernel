@@ -543,7 +543,11 @@ static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
         mmu_flush_asid(asid);
 #ifndef MMU_HOST_TEST
     } else {
-        __asm__ volatile("tlbi vmalle1" ::: "memory");
+        // asid==0 is a global (non-ASID-tagged) mapping. Use the inner-shareable
+        // broadcast variant so a PTE update on one CPU also invalidates any
+        // stale translation another CPU may still hold (SMP: no cross-core
+        // stale-TLB window).
+        __asm__ volatile("tlbi vmalle1is" ::: "memory");
         dsb_sy();
         isb();
 #else
@@ -591,7 +595,9 @@ int mmu_unmap_user_page(uint64_t l0_pa, uint64_t va, uint16_t asid) {
         mmu_flush_asid(asid);
 #ifndef MMU_HOST_TEST
     } else {
-        __asm__ volatile("tlbi vmalle1" ::: "memory");
+        // Global (asid==0) unmap: broadcast the invalidation to every PE in
+        // the inner-shareable domain so no other CPU keeps a stale translation.
+        __asm__ volatile("tlbi vmalle1is" ::: "memory");
         dsb_sy();
         isb();
 #endif

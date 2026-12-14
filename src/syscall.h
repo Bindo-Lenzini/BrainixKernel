@@ -63,6 +63,7 @@
 #define SYS_SBUF_UNMAP     57
 #define SYS_SBUF_ACCESS    58
 #define SYS_SBUF_DESTROY   59
+#define SYS_GETCPU         60
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

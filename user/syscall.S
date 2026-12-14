@@ -33,6 +33,7 @@
 .global sbuf_unmap
 .global sbuf_access
 .global sbuf_destroy
+.global getcpu
 .global ipc_map
 .global dup2
 .global socket
@@ -270,5 +271,10 @@ sbuf_access:
 
 sbuf_destroy:
     mov x8, #59
+    svc #0
+    ret
+
+getcpu:
+    mov x8, #60
     svc #0
     ret

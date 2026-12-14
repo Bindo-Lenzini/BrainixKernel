@@ -23,6 +23,7 @@
 #include "ipc.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "cpu.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -2048,6 +2049,12 @@ static uint64_t sys_sbuf_destroy(uint64_t cap_idx) {
                                                                    : (uint64_t)-1;
 }
 
+// Return the logical CPU id this task is currently executing on. Used by the
+// SMP multi-core stress harness to prove tasks actually run on APs.
+static uint64_t sys_getcpu(void) {
+    return (uint64_t)cpu_id();
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -2155,6 +2162,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_SBUF_UNMAP) ret = sys_sbuf_unmap(a0);
     if (nr == SYS_SBUF_ACCESS) ret = sys_sbuf_access(a0, a1, a2, a3);
     if (nr == SYS_SBUF_DESTROY) ret = sys_sbuf_destroy(a0);
+    if (nr == SYS_GETCPU) ret = sys_getcpu();
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||
