@@ -42,6 +42,7 @@ typedef enum {
     CAP_TYPE_SERVICE,    // generic service / task authority
     CAP_TYPE_MMIO,       // device MMIO window (bounded by range_len)
     CAP_TYPE_DMA_BUF,    // device DMA buffer (bounded by range_len)
+    CAP_TYPE_CRYPTO_KEY, // Crypto Vault key slot (object_ptr = slot index)
 } cap_type_t;
 
 #define CAP_NO_SLOT (-1)

@@ -282,6 +282,37 @@ files. The service runs with the default unprivileged user credentials.
   8-thread concurrent stress) and libFuzzer `svc-reincarnate-fuzz`
   (5,000,000 runs, 0 crashes/leaks) pass; `make host-test` passes 391 checks.
 
+### 2026-12-14 — Crypto Vault: isolated, capability-controlled key service
+
+- Add an isolated kernel key store and crypto engine (`src/cryptovault.c`,
+  `src/cryptovault.h`): ChaCha20 (RFC 8439) and HMAC-SHA256 (reusing
+  `src/sha256.c`), with keys held only in kernel memory and never exported to
+  user space. Keys are generated from an injected entropy source
+  (`random_u64`/`random_init` at boot, a deterministic PRNG in the harness).
+- Gate every operation on a `CAP_TYPE_CRYPTO_KEY` capability in the calling
+  task's CSpace: MAC/ENCRYPT need WRITE, VERIFY/DECRYPT need READ, DESTROY
+  needs REVOKE, and the gate also verifies the minted generation and the owner
+  CSpace (`owner_cspace`/`owner_index`/`owner_gen`), so a stale or forked
+  capability is rejected. Add syscalls `SYS_CRYPTO_GEN/MAC/VERIFY/ENCRYPT/
+  DECRYPT/DESTROY` (49–54) with bound-checked fixed kernel buffers.
+- Cascade-purge key material on revoke and restart: `crypto_vault_purge_slot`
+  on `SYS_CAP_REVOKE`/`SYS_CAP_DELETE` and `crypto_vault_purge_cspace` on
+  service teardown (`svc_inst_on_exit` after `cap_revoke_all`) and task death
+  (`task_destroy`), so a revoked or restarted service never leaves key material
+  behind. A single global vault lock keeps the lock order acyclic with the
+  CSpace lock.
+- Audit findings fixed: a stale capability could wipe a *different* live key
+  that reused its slot (`crypto_vault_purge_slot` now verifies the full
+  handle); a key-material stack leak in the SHA-256 message schedule
+  (`compress` now zeroes `w[64]`); a generate reserve/commit window that could
+  leave material behind a live capability; and a key+capability leak on an
+  undeliverable `SYS_CRYPTO_GEN` handle.
+- Host fuzzing: `crypto-vault-stress` (98 deterministic checks, RFC 8439/4231
+  vectors, rights/owner/stale gates, cross-CSpace fork-copy isolation, purge
+  cascade, bounds, vault-full, reference crosscheck, 8-thread stress) and
+  libFuzzer `crypto-vault-fuzz` (5,000,000+ runs, 0 crashes/leaks) pass;
+  `make host-test` passes 531 checks.
+
 ### 2026-12-14 — Capability-gated device resource access (MMIO/DMA)
 
 - Add bounded device-resource capabilities (`CAP_TYPE_MMIO`, `CAP_TYPE_DMA_BUF`)
@@ -777,7 +808,7 @@ precedence over the calendar.
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **Completed** — per-task CSpace, capability tokens, attenuation, cascade revocation, and routing IPC/VFS/syscall authorization through the CSpace implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 391 host-test PASS) |
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); wiring the console/VFS service endpoints through the CSpace remains |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **In progress** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs, 391 host-test PASS; IPC/VFS descriptor rights are now routed through the CSpace (Stage 5) |
-| 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | Planned |
+| 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | **Completed** — isolated kernel key store (ChaCha20 + HMAC-SHA256) gated on per-task `CAP_TYPE_CRYPTO_KEY` capabilities, cascade-purged on revoke/service death; implemented, audited, host-fuzzed (crypto-vault-stress 98 checks, libFuzzer 5M+ runs, 531 host-test PASS) |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
 
 Stage 1 is the active priority; later stages will not be started ahead of their

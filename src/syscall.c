@@ -21,6 +21,7 @@
 #include "tcp.h"
 #include "heap.h"
 #include "ipc.h"
+#include "cryptovault.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -1829,15 +1830,29 @@ static uint64_t sys_cap_derive(uint64_t src, uint64_t rights) {
 static uint64_t sys_cap_revoke(uint64_t idx) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
-    return cap_revoke(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE) == 0
-        ? 0 : (uint64_t)-1;
+    // Capture the capability's type/object before revoking it, so a
+    // CAP_TYPE_CRYPTO_KEY revoke can wipe exactly the key slot it owned.
+    cap_t c;
+    if (cap_lookup(cur->cspace, (uint32_t)idx, &c) != 0) return (uint64_t)-1;
+    int rc = cap_revoke(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE);
+    if (rc != 0) return (uint64_t)-1;
+    if (c.type == CAP_TYPE_CRYPTO_KEY)
+        crypto_vault_purge_slot(cur->cspace, (uint32_t)c.object_ptr,
+                                (uint32_t)idx, c.generation);
+    return 0;
 }
 
 static uint64_t sys_cap_delete(uint64_t idx) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
-    return cap_delete(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE) == 0
-        ? 0 : (uint64_t)-1;
+    cap_t c;
+    if (cap_lookup(cur->cspace, (uint32_t)idx, &c) != 0) return (uint64_t)-1;
+    int rc = cap_delete(cur->cspace, (uint32_t)idx, CAP_RIGHT_REVOKE);
+    if (rc != 0) return (uint64_t)-1;
+    if (c.type == CAP_TYPE_CRYPTO_KEY)
+        crypto_vault_purge_slot(cur->cspace, (uint32_t)c.object_ptr,
+                                (uint32_t)idx, c.generation);
+    return 0;
 }
 
 static uint64_t sys_cap_rights(uint64_t idx) {
@@ -1866,6 +1881,105 @@ static uint64_t sys_dev_access(uint64_t cap_idx, uint64_t offset, uint64_t len,
         return (uint64_t)-1;
     return cap_resource_access(cur->cspace, (uint32_t)cap_idx, offset, len,
                                (uint32_t)access_right);
+}
+
+// ---------------------------------------------------------------------------
+// Crypto Vault syscalls. The vault is gated by a CAP_TYPE_CRYPTO_KEY
+// capability in the calling task's CSpace; each operation validates the
+// handle (capability index + generation) and the required right inside the
+// vault. Key material never crosses the user boundary.
+// ---------------------------------------------------------------------------
+
+static uint64_t sys_crypto_gen(uint64_t key_type, uint32_t *out_index,
+                               uint64_t *out_gen) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !out_index || !out_gen)
+        return (uint64_t)-1;
+    crypto_handle_t h;
+    if (crypto_vault_generate(cur->cspace, (uint32_t)key_type, &h) != CRYPTO_OK)
+        return (uint64_t)-1;
+    if (copy_to_user(out_index, &h.index, sizeof(h.index)) < 0 ||
+        copy_to_user(out_gen, &h.generation, sizeof(h.generation)) < 0) {
+        // The handle could not be delivered, so the caller cannot use the key.
+        // Destroy it rather than leaking a key + capability the task can never
+        // reach (it would otherwise linger until task death).
+        crypto_vault_destroy(cur->cspace, &h);
+        return (uint64_t)-1;
+    }
+    return 0;
+}
+
+static uint64_t sys_crypto_mac(uint32_t index, uint64_t gen,
+                               const uint8_t *msg, uint64_t msglen,
+                               uint8_t *out) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !msg || !out || msglen == 0 ||
+        msglen > CRYPTO_MAX_DATA)
+        return (uint64_t)-1;
+    uint8_t kmsg[CRYPTO_MAX_DATA];
+    uint8_t kmac[CRYPTO_MAC_SIZE];
+    if (copy_from_user(kmsg, msg, (uint32_t)msglen) < 0)
+        return (uint64_t)-1;
+    crypto_handle_t h = { index, gen };
+    if (crypto_vault_mac(cur->cspace, &h, kmsg, (uint32_t)msglen, kmac)
+            != CRYPTO_OK)
+        return (uint64_t)-1;
+    if (copy_to_user(out, kmac, CRYPTO_MAC_SIZE) < 0)
+        return (uint64_t)-1;
+    return 0;
+}
+
+static uint64_t sys_crypto_verify(uint32_t index, uint64_t gen,
+                                  const uint8_t *msg, uint64_t msglen,
+                                  const uint8_t *mac, uint64_t maclen) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !msg || !mac || msglen == 0 ||
+        msglen > CRYPTO_MAX_DATA || maclen != CRYPTO_MAC_SIZE)
+        return (uint64_t)-1;
+    uint8_t kmsg[CRYPTO_MAX_DATA];
+    uint8_t kmac[CRYPTO_MAC_SIZE];
+    if (copy_from_user(kmsg, msg, (uint32_t)msglen) < 0 ||
+        copy_from_user(kmac, mac, CRYPTO_MAC_SIZE) < 0)
+        return (uint64_t)-1;
+    crypto_handle_t h = { index, gen };
+    return crypto_vault_verify(cur->cspace, &h, kmsg, (uint32_t)msglen,
+                               kmac, CRYPTO_MAC_SIZE) == CRYPTO_OK ? 0
+                                                                  : (uint64_t)-1;
+}
+
+static uint64_t sys_crypto_encdec(uint64_t op, uint32_t index, uint64_t gen,
+                                  const uint8_t *nonce, const uint8_t *in,
+                                  uint64_t len, uint8_t *out) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !nonce || !in || !out || len == 0 ||
+        len > CRYPTO_MAX_DATA)
+        return (uint64_t)-1;
+    uint8_t knonce[CRYPTO_NONCE_SIZE];
+    uint8_t kin[CRYPTO_MAX_DATA];
+    uint8_t kout[CRYPTO_MAX_DATA];
+    if (copy_from_user(knonce, nonce, CRYPTO_NONCE_SIZE) < 0 ||
+        copy_from_user(kin, in, (uint32_t)len) < 0)
+        return (uint64_t)-1;
+    crypto_handle_t h = { index, gen };
+    int rc;
+    if (op == SYS_CRYPTO_ENCRYPT)
+        rc = crypto_vault_encrypt(cur->cspace, &h, knonce, kin,
+                                  (uint32_t)len, kout);
+    else
+        rc = crypto_vault_decrypt(cur->cspace, &h, knonce, kin,
+                                  (uint32_t)len, kout);
+    if (rc != CRYPTO_OK) return (uint64_t)-1;
+    if (copy_to_user(out, kout, (uint32_t)len) < 0)
+        return (uint64_t)-1;
+    return 0;
+}
+
+static uint64_t sys_crypto_destroy(uint32_t index, uint64_t gen) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    crypto_handle_t h = { index, gen };
+    return crypto_vault_destroy(cur->cspace, &h) == CRYPTO_OK ? 0
+                                                              : (uint64_t)-1;
 }
 
 uint64_t syscall_dispatch(uint64_t sp) {
@@ -1964,6 +2078,12 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_CAP_DELETE) ret = sys_cap_delete(a0);
     if (nr == SYS_CAP_RIGHTS) ret = sys_cap_rights(a0);
     if (nr == SYS_DEV_ACCESS) ret = sys_dev_access(a0, a1, a2, a3);
+    if (nr == SYS_CRYPTO_GEN) ret = sys_crypto_gen(a0, (uint32_t *)a1, (uint64_t *)a2);
+    if (nr == SYS_CRYPTO_MAC) ret = sys_crypto_mac((uint32_t)a0, a1, (const uint8_t *)a2, a3, (uint8_t *)a4);
+    if (nr == SYS_CRYPTO_VERIFY) ret = sys_crypto_verify((uint32_t)a0, a1, (const uint8_t *)a2, a3, (const uint8_t *)a4, f[5]);
+    if (nr == SYS_CRYPTO_ENCRYPT) ret = sys_crypto_encdec(SYS_CRYPTO_ENCRYPT, (uint32_t)a0, a1, (const uint8_t *)a2, (const uint8_t *)a3, a4, (uint8_t *)f[5]);
+    if (nr == SYS_CRYPTO_DECRYPT) ret = sys_crypto_encdec(SYS_CRYPTO_DECRYPT, (uint32_t)a0, a1, (const uint8_t *)a2, (const uint8_t *)a3, a4, (uint8_t *)f[5]);
+    if (nr == SYS_CRYPTO_DESTROY) ret = sys_crypto_destroy((uint32_t)a0, a1);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

@@ -81,6 +81,11 @@ static void compress(sha256_ctx_t *ctx, const uint8_t block[64]) {
     ctx->state[2] += c; ctx->state[3] += d;
     ctx->state[4] += e; ctx->state[5] += f;
     ctx->state[6] += g; ctx->state[7] += h;
+
+    // Wipe the message schedule. For HMAC the first compressed block is the
+    // key-derived ipad/opad, so w[0..15] carries key material; it must not
+    // linger on the stack after the round function returns.
+    mem_zero(w, sizeof(w));
 }
 
 void sha256_init(sha256_ctx_t *ctx) {

@@ -52,6 +52,12 @@
 #define SYS_CAP_DELETE    46
 #define SYS_CAP_RIGHTS    47
 #define SYS_DEV_ACCESS    48
+#define SYS_CRYPTO_GEN    49
+#define SYS_CRYPTO_MAC    50
+#define SYS_CRYPTO_VERIFY 51
+#define SYS_CRYPTO_ENCRYPT 52
+#define SYS_CRYPTO_DECRYPT 53
+#define SYS_CRYPTO_DESTROY 54
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

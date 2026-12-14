@@ -12,6 +12,7 @@
 
 #include "service.h"
 #include "spinlock.h"
+#include "cryptovault.h"
 
 static spinlock_t g_service_lock = SPINLOCK_INIT;
 
@@ -89,6 +90,9 @@ int svc_inst_on_exit(svc_inst_t *s, uint64_t task_id, cspace_t *cs) {
     // still alive (before it is reaped/destroyed), so concurrent holders observe
     // the revocation immediately and no stale capability outlives the service.
     if (cs) cap_revoke_all(cs);
+    // Wipe every Crypto Vault key the dying task owned, so a restarted service
+    // starts clean and no key material outlives its owner.
+    crypto_vault_purge_cspace(cs);
     s->state = SVC_STOPPED;
     s->task_id = 0;
     int pending = 0;

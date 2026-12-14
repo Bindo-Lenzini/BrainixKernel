@@ -127,6 +127,8 @@ C_SOURCES := \
     $(SRC_DIR)/dhcp.c \
     $(SRC_DIR)/sha256.c \
     $(SRC_DIR)/sha256_selftest.c \
+    $(SRC_DIR)/cryptovault.c \
+    $(SRC_DIR)/random.c \
     $(SRC_DIR)/icmp.c
 
 GEN_C := \
@@ -156,7 +158,8 @@ USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
         cap-resource-stress cap-resource-fuzz svc-reincarnate-stress \
-        svc-reincarnate-fuzz cap-descriptor-stress cap-descriptor-fuzz
+        svc-reincarnate-fuzz cap-descriptor-stress cap-descriptor-fuzz \
+        crypto-vault-stress crypto-vault-fuzz
 
 all: $(KERNEL_BIN)
 
@@ -375,7 +378,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/net_input_test $(BUILD_DIR)/virtio_blk_test \
            $(BUILD_DIR)/virtio_gpu_test $(BUILD_DIR)/cap_cspace_test \
            $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test \
-           $(BUILD_DIR)/cap_descriptor_test
+           $(BUILD_DIR)/cap_descriptor_test \
+           $(BUILD_DIR)/cryptovault_test
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -393,6 +397,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cap_resource_test
 	$(BUILD_DIR)/svc_reincarnate_test
 	$(BUILD_DIR)/cap_descriptor_test
+	$(BUILD_DIR)/cryptovault_test
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
@@ -471,23 +476,27 @@ cap-resource-fuzz: $(BUILD_DIR)/cap_resource_test_libfuzzer
 # and is run by `make svc-reincarnate-fuzz`.
 $(BUILD_DIR)/svc_reincarnate_test: tests/svc_reincarnate_test.c \
                                 $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
+                                $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c \
                                 include/service.h include/cap.h \
                                 include/spinlock.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
 	    -DSERVICE_HOST_TEST \
 	    -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -Iinclude \
-	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c -o $@
+	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
+	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c -o $@
 
 $(BUILD_DIR)/svc_reincarnate_test_libfuzzer: tests/svc_reincarnate_test.c \
                                 $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
+                                $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c \
                                 include/service.h include/cap.h \
                                 include/spinlock.h | $(BUILD_DIR)
 	$(CC) -std=c11 -Wall -Wextra -pthread \
 	    -DSERVICE_HOST_TEST \
 	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
 	    -Iinclude \
-	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c -o $@
+	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
+	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c -o $@
 
 svc-reincarnate-stress: $(BUILD_DIR)/svc_reincarnate_test
 	$(BUILD_DIR)/svc_reincarnate_test
@@ -525,6 +534,44 @@ cap-descriptor-stress: $(BUILD_DIR)/cap_descriptor_test
 
 cap-descriptor-fuzz: $(BUILD_DIR)/cap_descriptor_test_libfuzzer
 	$(BUILD_DIR)/cap_descriptor_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
+
+# Crypto Vault harness (src/cryptovault.c). Standalone mode runs deterministic
+# regressions for ChaCha20 (RFC 8439) and HMAC-SHA256 (RFC 4231) vectors,
+# MAC/verify and encrypt/decrypt round-trips, right gating (missing WRITE /
+# REVOKE), stale handles after revoke+reuse, cross-CSpace isolation (a forked
+# copy of the capability cannot use or wipe the original key), the whole-CSpace
+# purge cascade (service death / restart), bounds/overflow rejection, vault-full
+# behaviour, and a multi-threaded concurrent stress cross-checked against an
+# independent reference model; built with -DSTANDALONE and run by
+# `make crypto-vault-stress`. The default libFuzzer target churns keys across
+# two CSpaces and compares every vault output against the independent reference
+# model (ASan/UBSan) and is run by `make crypto-vault-fuzz`.
+$(BUILD_DIR)/cryptovault_test: tests/cryptovault_test.c $(SRC_DIR)/cryptovault.c \
+                                $(SRC_DIR)/cap.c $(SRC_DIR)/sha256.c \
+                                src/cryptovault.h include/cap.h include/spinlock.h \
+                                src/sha256.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude -Isrc \
+	    tests/cryptovault_test.c $(SRC_DIR)/cryptovault.c $(SRC_DIR)/cap.c \
+	    $(SRC_DIR)/sha256.c -o $@
+
+$(BUILD_DIR)/cryptovault_test_libfuzzer: tests/cryptovault_test.c \
+                                $(SRC_DIR)/cryptovault.c $(SRC_DIR)/cap.c \
+                                $(SRC_DIR)/sha256.c src/cryptovault.h \
+                                include/cap.h include/spinlock.h src/sha256.h \
+                                | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude -Isrc \
+	    tests/cryptovault_test.c $(SRC_DIR)/cryptovault.c $(SRC_DIR)/cap.c \
+	    $(SRC_DIR)/sha256.c -o $@
+
+crypto-vault-stress: $(BUILD_DIR)/cryptovault_test
+	$(BUILD_DIR)/cryptovault_test
+
+crypto-vault-fuzz: $(BUILD_DIR)/cryptovault_test_libfuzzer
+	$(BUILD_DIR)/cryptovault_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation

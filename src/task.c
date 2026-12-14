@@ -13,6 +13,7 @@
 #include "ipc.h"
 #include "bkfs.h"
 #include "sched.h"
+#include "cryptovault.h"
 
 #define FRAME_SIZE 0x120
 
@@ -278,6 +279,9 @@ void task_destroy(task_t *t) {
     }
     cred_free(t->cred);
     if (t->cspace) {
+        // Wipe any Crypto Vault keys this task owns before the CSpace is torn
+        // down, so a dying task's key material never survives it.
+        crypto_vault_purge_cspace(t->cspace);
         cspace_destroy(t->cspace);
         kfree(t->cspace);
         t->cspace = 0;
