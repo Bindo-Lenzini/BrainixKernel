@@ -31,6 +31,7 @@
 
 extern void uart_putc(char c);
 extern void uart_puts(const char *s);
+extern void uart_write(const char *s, uint64_t len);
 extern void uart_putu(uint64_t v);
 extern int  uart_rx_pop(uint8_t *out);
 
@@ -2128,7 +2129,11 @@ static uint64_t sys_dev_log(uint64_t user_buf, uint64_t len) {
         return (uint64_t)-1;
     char kbuf[256];
     if (copy_from_user(kbuf, (const void *)user_buf, len) < 0) return (uint64_t)-1;
-    for (uint64_t i = 0; i < len; i++) uart_putc(kbuf[i]);
+    // Write the whole message as one atomic UART transaction: dev_log lines must
+    // never interleave with a concurrent kernel uart_puts (they would corrupt
+    // the exact marker substrings the smoke test greps for, e.g. uartd's
+    // BRAINIX_DEVDRIVER_RUNNING / netd's BRAINIX_NETD_RUNNING).
+    uart_write(kbuf, len);
     return len;
 }
 

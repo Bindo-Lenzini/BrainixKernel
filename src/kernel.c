@@ -94,6 +94,17 @@ void uart_puts(const char *s) {
     spinlock_unlock_irqrestore(&uart_tx_lock, irq_state);
 }
 
+// Write `len` bytes of a driver log message as one atomic UART transaction (a
+// single lock hold), so a device-driver dev_log line can never interleave with
+// a concurrent kernel uart_puts and corrupt the exact marker strings the smoke
+// test searches for.
+void uart_write(const char *s, uint64_t len) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&uart_tx_lock);
+    for (uint64_t i = 0; i < len; i++) uart_putc_unlocked(s[i]);
+    spinlock_unlock_irqrestore(&uart_tx_lock, irq_state);
+}
+
 void uart_puthex(uint64_t v) {
     static const char hex[] = "0123456789ABCDEF";
     spinlock_irq_state_t irq_state =

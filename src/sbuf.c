@@ -231,7 +231,7 @@ void sbuf_init(void) {
 int sbuf_create(cspace_t *cs, uint64_t len, uint32_t rights,
                 uint32_t *out_cap_idx) {
     if (!cs || !out_cap_idx) return SBUF_EINVAL;
-    if (len == 0 || len > (uint64_t)SBUF_MAX * PAGE_SIZE) return SBUF_EBIG;
+    if (len == 0 || len > (uint64_t)SBUF_MAX_LEN) return SBUF_EBIG;
     // `rights` is the access right set (READ and/or WRITE). The minted
     // capability always adds CAP_RIGHT_REVOKE so the owner can destroy its own
     // buffer (otherwise it would leak), and never adds DERIVE (so it cannot be
