@@ -30,6 +30,11 @@ void fb_fill_rect(int x, int y, int w, int h, uint32_t color);
 void fb_fill_gradient_v(int x, int y, int w, int h, uint32_t top, uint32_t bot);
 void fb_darken_rect(int x, int y, int w, int h, uint32_t factor);
 
+// Rounded soft shadow (9-patch style): darkens only the ring of pixels around
+// a rounded rect (logical coords, radius r) with a quadratic distance falloff.
+// alpha is the peak opacity (0-255) at the window boundary. O(perimeter) work.
+void fb_shadow_rounded(int x, int y, int w, int h, int r, uint32_t alpha);
+
 void fb_blend_rect(int x, int y, int w, int h, uint32_t color, uint32_t alpha);
 void fb_blend_round_rect_aa(int x, int y, int w, int h, int r,
                             uint32_t color, uint32_t alpha);

@@ -9,6 +9,15 @@
 #include "font8x16_aa.h"
 #include "font8x14_aa.h"
 
+// fb_shadow_rounded uses the rounded-rect SDF (sqrtf). The kernel has no libm:
+// sqrtf is provided by the shim in ttf.c (single fsqrt). Host test builds
+// (FB_HOST_TEST) use the host libm instead.
+#ifdef FB_HOST_TEST
+#include <math.h>
+#else
+extern float sqrtf(float x);
+#endif
+
 // TrueType text (JetBrains Mono via stb_truetype) replaces the bitmap font in
 // the kernel build. fb.c routes the public text functions to ttf.c when the
 // font is available; host test builds (FB_HOST_TEST) keep the bitmap font so
@@ -336,6 +345,87 @@ void fb_darken_rect(int x, int y, int w, int h, uint32_t factor) {
             uint32_t g = (((c >> 8)  & 0xFF) * factor) / 255;
             uint32_t b = (( c        & 0xFF) * factor) / 255;
             row[xx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+    g_dirty = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Rounded soft shadow (9-patch style).
+//
+// Darkens only the ring of PAD physical pixels around a rounded rectangle, with
+// a quadratic falloff of the signed distance to the rounded-rect boundary, so
+// the shadow hugs the window's rounded corners. The old rectangular box shadow
+// (fb_darken_rect strips) was visually inconsistent with radius-12 windows.
+//
+// The window interior is skipped (the frame is drawn on top afterwards), so the
+// cost is O(perimeter · PAD) — a full-rect layered SSAA shadow would re-blend
+// the entire window footprint several times per redraw and stall frame pacing.
+//
+// (x,y,w,h,r) are LOGICAL; alpha in [0,255] is the peak shadow opacity at the
+// window boundary (the caller scales it by the focused state). The shadow is
+// black (0x000000) blended over the existing backdrop. sqrtf is the kernel
+// shim defined in ttf.c (fb.c is FP-enabled and linked with it).
+// ---------------------------------------------------------------------------
+void fb_shadow_rounded(int x, int y, int w, int h, int r, uint32_t alpha) {
+    if (!g_base || alpha == 0 || w <= 0 || h <= 0) return;
+    if (r < 0) r = 0;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+
+    const int PAD = 16;                            // physical reach (8 logical)
+    int X = x * FB_SCALE, Y = y * FB_SCALE;
+    int W = w * FB_SCALE, H = h * FB_SCALE;
+    int R = r * FB_SCALE;
+
+    fb_mark_dirty(x - PAD / FB_SCALE, y - PAD / FB_SCALE,
+                  w + 2 * (PAD / FB_SCALE), h + 2 * (PAD / FB_SCALE));
+
+    int x0 = X - PAD, y0 = Y - PAD;
+    int x1 = X + W + PAD, y1 = Y + H + PAD;
+    if (!clip_phys(&x0, &y0, &x1, &y1)) return;
+
+    // R-inset core rectangle: the SDF is distance to this core minus R, which
+    // gives the exact signed distance to the rounded-rect boundary.
+    int core_x0 = X + R, core_x1 = X + W - R;
+    int core_y0 = Y + R, core_y1 = Y + H - R;
+    const float inv_pad = 1.0f / (float)PAD;
+
+    for (int py = y0; py < y1; py++) {
+        uint32_t *row = g_base + (uint32_t)py * g_stride_phys;
+
+        int ddy = 0;
+        if (py < core_y0) ddy = core_y0 - py;
+        else if (py > core_y1) ddy = py - core_y1;
+        float fy2 = (float)(ddy * ddy);
+
+        // Interior rows scan only the left/right strips; the middle is covered
+        // by the window frame. Top/bottom rows scan the full width.
+        int xs0[2], xs1[2], nspans = 0;
+        if (py >= Y && py < Y + H) {
+            if (x0 < X)     { xs0[nspans] = x0; xs1[nspans] = X;     nspans++; }
+            if (x1 > X + W) { xs0[nspans] = X + W; xs1[nspans] = x1; nspans++; }
+        } else {
+            xs0[0] = x0; xs1[0] = x1; nspans = 1;
+        }
+
+        for (int s = 0; s < nspans; s++) {
+            for (int px = xs0[s]; px < xs1[s]; px++) {
+                int ddx = 0;
+                if (px < core_x0) ddx = core_x0 - px;
+                else if (px > core_x1) ddx = px - core_x1;
+                float dist = (ddx == 0 && ddy == 0)
+                             ? 0.0f
+                             : sqrtf((float)(ddx * ddx) + fy2);
+                float sd = dist - (float)R;
+                if (sd <= 0.0f) continue;          // inside the window
+                float t = sd * inv_pad;
+                if (t >= 1.0f) continue;           // beyond the reach
+                float f = 1.0f - t;
+                uint32_t a = (uint32_t)(alpha * f * f);
+                if (a == 0) continue;
+                row[px] = mix_u32(0x000000u, row[px], a);
+            }
         }
     }
     g_dirty = 1;

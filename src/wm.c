@@ -243,18 +243,11 @@ void wm_maximize_toggle(int idx) {
 // (её всё равно закрашивает само окно) не трогается.
 // ============================================================
 static void draw_soft_shadow(int x, int y, int w, int h, int focused) {
-    static const uint8_t depth[6] = { 20, 35, 55, 80, 110, 140 };
+    // Rounded soft shadow (9-patch style, see fb_shadow_rounded): a border
+    // ring that hugs the window's rounded corners with a quadratic falloff.
     // Unfocused окно — тень слабее (визуально «выше в воздухе» focused).
-    uint32_t base = focused ? 255 : 200;
-
-    for (int i = 0; i < 6; i++) {
-        int off = 12 - i * 2;
-        uint32_t f = (uint32_t)(255 - (int)((depth[i] * base) / 255));
-        fb_darken_rect(x + off, y + off, w, 2, f);
-        fb_darken_rect(x + off, y + off + h - 2, w, 2, f);
-        fb_darken_rect(x + off, y + off + 2, 2, h - 4, f);
-        fb_darken_rect(x + off + w - 2, y + off + 2, 2, h - 4, f);
-    }
+    uint32_t peak = focused ? 110 : 78;   // 78 ≈ 110·200/255
+    fb_shadow_rounded(x, y, w, h, RADIUS, peak);
 }
 
 static void draw_resize_handle(wnd_t *w) {

@@ -401,7 +401,7 @@ $(BUILD_DIR)/fb_test: tests/fb_test.c $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h \
                       $(SRC_DIR)/gpu.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DFB_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
 	    tests/fb_test.c $(SRC_DIR)/fb.c $(BUILD_DIR)/font8x16_aa.c \
-	    $(BUILD_DIR)/font8x14_aa.c -o $@
+	    $(BUILD_DIR)/font8x14_aa.c -o $@ -lm
 
 $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
                                 $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \

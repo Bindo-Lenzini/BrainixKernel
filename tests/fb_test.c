@@ -288,6 +288,22 @@ int main(void) {
         check(guards_intact(), "fuzz storm stays in bounds");
     }
 
+    // 9-patch rounded soft shadow (fb_shadow_rounded): darkens only the border
+    // ring with a monotonic quadratic falloff; the window interior (covered by
+    // the frame) is untouched and nothing is written beyond the shadow reach.
+    clear_screen(0xFFFFFFFF);
+    fb_shadow_rounded(100, 100, 200, 150, 12, 110);
+    check(phys_px(200 * FB_SCALE, 175 * FB_SCALE) == 0xFFFFFFFF,
+          "shadow interior untouched");
+    uint32_t sh_near = phys_px(99 * FB_SCALE, 175 * FB_SCALE);
+    check(((sh_near >> 16) & 0xFF) < 255, "shadow darkens near edge");
+    check(phys_px(91 * FB_SCALE, 175 * FB_SCALE) == 0xFFFFFFFF,
+          "shadow fades before reach");
+    uint32_t sh_far = phys_px(94 * FB_SCALE, 175 * FB_SCALE);
+    check(((sh_near >> 16) & 0xFF) < ((sh_far >> 16) & 0xFF),
+          "shadow monotonic falloff");
+    check(guards_intact(), "shadow stays in bounds");
+
     check(guards_intact(), "guard canaries intact");
 
     free(g_buf);
