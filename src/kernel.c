@@ -26,6 +26,7 @@
 #include "icons.h"
 #include "files.h"
 #include "startmenu.h"
+#include "ttf.h"
 #include "rtc.h"
 #include "wallpaper.h"
 #include "desktop.h"
@@ -1375,6 +1376,11 @@ void kernel_main(uint64_t dtb) {
     uint32_t *fb = gpu_create_framebuffer(2560, 1600);
     if (!fb) panic("fb alloc failed");
     fb_init(fb, 2560, 1600, 2560);
+
+    uart_puts("[step 39] ttf_init (JetBrains Mono, TrueType)\n");
+    ttf_init();
+    if (ttf_available()) uart_puts("  [ttf] JetBrains Mono OK (TrueType)\n");
+    else                 uart_puts("  [ttf] FAILED - bitmap font fallback\n");
 
     uart_puts("[step 38] backdrop_init (Liquid Glass)\n");
     backdrop_init();

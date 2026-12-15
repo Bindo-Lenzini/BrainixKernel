@@ -119,6 +119,7 @@ C_SOURCES := \
     $(SRC_DIR)/clipboard.c \
     $(SRC_DIR)/about.c \
     $(SRC_DIR)/backdrop.c \
+    $(SRC_DIR)/ttf.c \
     $(SRC_DIR)/ipv4.c \
     $(SRC_DIR)/net.c \
     $(SRC_DIR)/arp.c \
@@ -133,7 +134,8 @@ C_SOURCES := \
 GEN_C := \
     $(BUILD_DIR)/font8x16_aa.c \
     $(BUILD_DIR)/font8x14_aa.c \
-    $(BUILD_DIR)/initrd_data.c
+    $(BUILD_DIR)/initrd_data.c \
+    $(BUILD_DIR)/font_jbm.c
 
 ASM_OBJS := \
     $(BUILD_DIR)/_start.o \
@@ -210,6 +212,9 @@ $(BUILD_DIR)/font8x14_aa.c: $(SCRIPTS)/mkfont.py | $(BUILD_DIR)
 	$(PYTHON) $(SCRIPTS)/mkfont.py $@ --name font8x14_aa \
 	    --header font8x14_aa.h --cell-h 28 --size 21 --baseline 21
 
+$(BUILD_DIR)/font_jbm.c: fonts/JetBrainsMono-Regular.ttf $(SCRIPTS)/mkttf.py | $(BUILD_DIR)
+	$(PYTHON) $(SCRIPTS)/mkttf.py $@ fonts/JetBrainsMono-Regular.ttf
+
 INITRD_ELFS := $(foreach p,$(USER_PROGS),$(INITRD_DIR)/$(p).elf)
 
 $(BUILD_DIR)/initrd_data.c: $(SCRIPTS)/mkinitrd.py $(INITRD_ELFS) $(wildcard $(INITRD_DIR)/*) | $(BUILD_DIR)
@@ -232,6 +237,13 @@ SIMD_CFLAGS := $(filter-out -mgeneral-regs-only,$(CFLAGS)) \
 $(BUILD_DIR)/fb.o: $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h $(SRC_DIR)/gpu.h \
                    $(SRC_DIR)/font8x16_aa.h $(SRC_DIR)/font8x14_aa.h | $(BUILD_DIR)
 	$(CC) $(SIMD_CFLAGS) -c $< -o $@
+
+# ttf.c compiles stb_truetype, which uses float math (FP registers) — it is
+# built like fb.c, without -mgeneral-regs-only. FP use is confined to GUI task
+# context (CPACR_EL1.FPEN enabled; FP state saved at context switch).
+$(BUILD_DIR)/ttf.o: $(SRC_DIR)/ttf.c $(SRC_DIR)/ttf.h $(SRC_DIR)/stb_truetype.h \
+                    $(SRC_DIR)/fb.h | $(BUILD_DIR)
+	$(CC) $(SIMD_CFLAGS) -Wno-unused-parameter -c $< -o $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -387,7 +399,7 @@ $(BUILD_DIR)/virtio_gpu_test: tests/virtio_gpu_test.c \
 $(BUILD_DIR)/fb_test: tests/fb_test.c $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h \
                       $(BUILD_DIR)/font8x16_aa.c $(BUILD_DIR)/font8x14_aa.c \
                       $(SRC_DIR)/gpu.h | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -iquote $(SRC_DIR) -Iinclude \
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DFB_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
 	    tests/fb_test.c $(SRC_DIR)/fb.c $(BUILD_DIR)/font8x16_aa.c \
 	    $(BUILD_DIR)/font8x14_aa.c -o $@
 

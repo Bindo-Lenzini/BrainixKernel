@@ -9,6 +9,20 @@
 #include "font8x16_aa.h"
 #include "font8x14_aa.h"
 
+// TrueType text (JetBrains Mono via stb_truetype) replaces the bitmap font in
+// the kernel build. fb.c routes the public text functions to ttf.c when the
+// font is available; host test builds (FB_HOST_TEST) keep the bitmap font so
+// they don't need ttf.c/libm. ttf.c uses FP/SIMD (compiled separately), so the
+// ABI across this boundary is integer-only — no float args/returns.
+#ifndef FB_HOST_TEST
+extern int  ttf_available(void);
+extern int  ttf_text_width(const char *s, int small);
+extern void ttf_draw_string(int x, int y, const char *s, uint32_t fg,
+                            uint32_t bg, int small, int max_w);
+extern void ttf_draw_cp(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg,
+                        int small);
+#endif
+
 // ---------------------------------------------------------------------------
 // NEON (SIMD) pixel primitives. Only fb.c uses FP registers; it is compiled
 // with SIMD enabled (Makefile) and the kernel enables CPACR_EL1.FPEN on every
@@ -381,12 +395,58 @@ static void draw_glyph_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg,
     g_dirty = 1;
 }
 
+void fb_blend_glyph_phys_px(int px, int py, const uint8_t *a, int w, int h,
+                            int stride, uint32_t fg, uint32_t bg) {
+    if (!a || w <= 0 || h <= 0) return;
+    // Logical dirty rect from the physical span (floor division for negatives).
+    int x0l = px >= 0 ? px / FB_SCALE : -((FB_SCALE - 1 - px) / FB_SCALE);
+    int y0l = py >= 0 ? py / FB_SCALE : -((FB_SCALE - 1 - py) / FB_SCALE);
+    int xe = px + w - 1, ye = py + h - 1;
+    int x1l = xe >= 0 ? xe / FB_SCALE : -((FB_SCALE - 1 - xe) / FB_SCALE);
+    int y1l = ye >= 0 ? ye / FB_SCALE : -((FB_SCALE - 1 - ye) / FB_SCALE);
+    fb_mark_dirty(x0l, y0l, x1l - x0l + 1, y1l - y0l + 1);
+    if (!g_base) return;
+    for (int row = 0; row < h; row++) {
+        for (int col = 0; col < w; col++) {
+            uint32_t al = a[(uint32_t)row * stride + col];
+            int64_t x = (int64_t)px + col;
+            int64_t y = (int64_t)py + row;
+            if (x < 0 || y < 0) continue;
+            if (x >= (int64_t)g_w_phys || y >= (int64_t)g_h_phys) continue;
+            if (g_clip_on &&
+                (x < (int64_t)g_clip_x0 * FB_SCALE ||
+                 x >= (int64_t)g_clip_x1 * FB_SCALE ||
+                 y < (int64_t)g_clip_y0 * FB_SCALE ||
+                 y >= (int64_t)g_clip_y1 * FB_SCALE)) continue;
+
+            uint32_t color;
+            if (al == 0) {
+                if (bg == 0) continue;
+                color = bg;
+            } else if (bg == 0) {
+                uint32_t dst = g_base[(uint32_t)y * g_stride_phys + (uint32_t)x];
+                color = mix_u32(fg, dst, al);
+            } else {
+                color = mix_u32(fg, bg, al);
+            }
+            g_base[(uint32_t)y * g_stride_phys + (uint32_t)x] = color;
+        }
+    }
+    g_dirty = 1;
+}
+
 void fb_draw_cp_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
+#ifndef FB_HOST_TEST
+    if (ttf_available()) { ttf_draw_cp(x, y, cp, fg, bg, 0); return; }
+#endif
     draw_glyph_aa(x, y, cp, fg, bg, &font8x16_aa[0][0][0], 32 * 16,
                   32, FB_GLYPH_H);
 }
 
 void fb_draw_cp_small_aa(int x, int y, uint32_t cp, uint32_t fg, uint32_t bg) {
+#ifndef FB_HOST_TEST
+    if (ttf_available()) { ttf_draw_cp(x, y, cp, fg, bg, 1); return; }
+#endif
     draw_glyph_aa(x, y, cp, fg, bg, &font8x14_aa[0][0][0], 28 * 16,
                   28, FB_SMALL_H);
 }
@@ -452,6 +512,9 @@ static int u8_count(const char *s) {
 
 int fb_text_width(const char *s) {
     if (!s) return 0;
+#ifndef FB_HOST_TEST
+    if (ttf_available()) return ttf_text_width(s, 0);
+#endif
     return u8_count(s) * FB_GLYPH_W;
 }
 
@@ -491,11 +554,17 @@ static void draw_string_core(int x, int y, const char *s, uint32_t fg,
 }
 
 void fb_draw_string_aa(int x, int y, const char *s, uint32_t fg, uint32_t bg) {
+#ifndef FB_HOST_TEST
+    if (ttf_available()) { ttf_draw_string(x, y, s, fg, bg, 0, 0); return; }
+#endif
     draw_string_core(x, y, s, fg, bg, FB_LINE_H, -1, 0);
 }
 
 void fb_draw_string_small_aa(int x, int y, const char *s,
                              uint32_t fg, uint32_t bg) {
+#ifndef FB_HOST_TEST
+    if (ttf_available()) { ttf_draw_string(x, y, s, fg, bg, 1, 0); return; }
+#endif
     draw_string_core(x, y, s, fg, bg, FB_SMALL_LINE_H, -1, 1);
 }
 
@@ -509,12 +578,18 @@ static int chars_for_width(const char *s, int max_w) {
 
 void fb_draw_string_aa_clip(int x, int y, const char *s,
                             uint32_t fg, uint32_t bg, int max_w) {
+#ifndef FB_HOST_TEST
+    if (ttf_available()) { ttf_draw_string(x, y, s, fg, bg, 0, max_w); return; }
+#endif
     draw_string_core(x, y, s, fg, bg, FB_LINE_H,
                      chars_for_width(s, max_w), 0);
 }
 
 void fb_draw_string_small_aa_clip(int x, int y, const char *s,
                                   uint32_t fg, uint32_t bg, int max_w) {
+#ifndef FB_HOST_TEST
+    if (ttf_available()) { ttf_draw_string(x, y, s, fg, bg, 1, max_w); return; }
+#endif
     draw_string_core(x, y, s, fg, bg, FB_SMALL_LINE_H,
                      chars_for_width(s, max_w), 1);
 }

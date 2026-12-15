@@ -9,9 +9,11 @@
 #define FB_SCALE 2
 
 // Шаг глифа одинаковый у обоих кеглей — вся вёрстка считает ширину как
-// «символы × FB_GLYPH_W».
+// «символы × FB_GLYPH_W». TrueType (JetBrains Mono) рендерится с тем же
+// логическим шагом (advance = FB_GLYPH_W × FB_SCALE физических), а высота
+// строки увеличена до 18, чтобы влезали выносные элементы TrueType-глифов.
 #define FB_GLYPH_W   8
-#define FB_GLYPH_H   16
+#define FB_GLYPH_H   18
 #define FB_SMALL_H   14
 #define FB_LINE_H    FB_GLYPH_H
 #define FB_SMALL_LINE_H (FB_SMALL_H + 2)
@@ -69,6 +71,13 @@ void fb_set_clip(int x, int y, int w, int h);
 void fb_reset_clip(void);
 void fb_push_clip(int x, int y, int w, int h);
 void fb_pop_clip(void);
+
+// Blit a physical-resolution alpha bitmap (a[h][stride]) to the framebuffer
+// at physical (px,py), alpha-blending fg over the existing pixel (bg == 0) or
+// over bg. Respects the clip and marks the dirty rect. Used by ttf.c for
+// TrueType glyphs rendered at FB_SCALE resolution.
+void fb_blend_glyph_phys_px(int px, int py, const uint8_t *a, int w, int h,
+                            int stride, uint32_t fg, uint32_t bg);
 int  fb_clip_active(void);
 void fb_flush(void);
 void fb_flush_dirty(void);

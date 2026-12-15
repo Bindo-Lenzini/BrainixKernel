@@ -114,7 +114,7 @@ void win_draw_content(win_t *w, int cx, int cy, int cw, int ch) {
     int iy = cy + ch - input_h - 2;
     fb_fill_rect(cx + 2, iy, cw - 4, input_h, CLR_INPUT_BG);
 
-    int text_y = iy + (input_h - 16) / 2;
+    int text_y = iy + (input_h - FB_LINE_H) / 2;
     fb_draw_string_aa(cx + 12, text_y, "ksh$", CLR_PROMPT, CLR_INPUT_BG);
 
     int text_x = cx + 12 + PROMPT_W;
@@ -134,10 +134,10 @@ void win_draw_content(win_t *w, int cx, int cy, int cw, int ch) {
             char tmp[5] = {0};
             for (uint32_t k = cur_pos; k < next && k - cur_pos < 4; k++)
                 tmp[k - cur_pos] = w->input[k];
-            fb_fill_rect(px, text_y, FONT_W, 16, CLR_CURSOR);
+            fb_fill_rect(px, text_y, FONT_W, FB_LINE_H, CLR_CURSOR);
             fb_draw_string_aa(px, text_y, tmp, CLR_INPUT_BG, 0);
         } else {
-            fb_fill_rect(px, text_y, FONT_W, 16, CLR_CURSOR);
+            fb_fill_rect(px, text_y, FONT_W, FB_LINE_H, CLR_CURSOR);
         }
     }
 }

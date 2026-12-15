@@ -224,6 +224,40 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — TrueType fonts (JetBrains Mono via stb_truetype)
+
+The bitmap 8×16 font (with 8px-constrained glyphs) is replaced by real
+TrueType rendering everywhere the GUI draws text — window titles, start menu,
+ksh terminal, editor, desktop labels, file list, personalize, about. This is
+the largest single visual step toward a "modern OS" look: proper vector
+glyphs, real Cyrillic, correct letterforms instead of pixel fonts.
+
+stb_truetype (public domain, v1.28) is vendored and JetBrains Mono Regular
+(OFL) is embedded as a byte array (scripts/mkttf.py, generated into
+build/font_jbm.c). The kernel has no libc/libm, so stb's memcpy/memset/strlen
+and float functions are redirected to local shims in src/ttf.c; the rasterizer
+only needs sqrt/fabs/floor/ceil/fmod (hardware fsqrt/fabs/frintm/frintp or a
+tiny fmod), while pow/cos/sin/acos feed only the unused stroker (simple
+approximations, still linked). sqrtf is defined with a single inline `fsqrt`
+because clang lowers `__builtin_sqrtf` to a libm call on this target.
+
+ttf.c is compiled like fb.c — without -mgeneral-regs-only — since stb uses
+float math; FP is confined to GUI task context (CPACR_EL1.FPEN on, FP state
+saved at context switch). A 64KB bump arena is reset per glyph (stb balances
+its allocations within one rasterization), so no full allocator is needed.
+
+The normal text advance is kept at FB_GLYPH_W (8 logical = 16 physical) by
+deriving the scale from the font's measured advance, so the existing
+`n * FB_GLYPH_W` layout math stays exact; FB_GLYPH_H/FB_LINE_H bump 16→18 so
+TrueType ascenders/descenders fit. fb.c routes the public text functions to
+ttf.c when available (host tests keep the bitmap font via -DFB_HOST_TEST);
+fb_blend_glyph_phys_px blits physical-resolution glyph alpha with the exact
+mix_u32 alpha blend and respects the clip/dirty rect.
+
+Validated: clean build (no warnings), host tests 638 PASS/0 FAIL, smoke OK x3
+(boot log confirms "[ttf] JetBrains Mono OK"), font metrics verified on host
+(advance exactly 16px physical, glyph boxes fit the 36px line).
+
 ### 2026-12-15 — Ease-out window open reveal (CNTPCT-timed curtain)
 
 Windows appeared instantly. They now "curtain" down from the title bar to full
