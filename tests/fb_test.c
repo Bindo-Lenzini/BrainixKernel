@@ -160,6 +160,102 @@ int main(void) {
                       0xFFFFFFFF, 0);
     check(guards_intact(), "edge glyphs stay in bounds");
 
+    // --- robustness / fuzz ---
+    // fb_blit_rgb honours FB_SCALE for every physical column of a pixel and
+    // clips a negative origin without walking the source out of bounds.
+    {
+        uint32_t src[4 * 3];
+        for (int i = 0; i < 12; i++) src[i] = 0xFF112233;
+        clear_screen(0xFF101010);
+        fb_blit_rgb(-2, -2, 4, 3, src);
+        check(region_is(0, 0, 2, 1, 0xFF112233), "blit_rgb negative origin");
+        check(region_is(2, 0, 2, 1, 0xFF101010), "blit_rgb clips to source");
+        check(phys_px(1, 0) == 0xFF112233 && phys_px(1, 1) == 0xFF112233,
+              "blit_rgb fills every physical column");
+        check(guards_intact(), "blit_rgb negative guards");
+
+        fb_blit_rgb((int)fb_width() - 2, (int)fb_height() - 1, 4, 3, src);
+        check(guards_intact(), "blit_rgb past edge guards");
+    }
+
+    // ArgB blits with a negative origin must not read before the source row.
+    {
+        uint32_t src[6 * 4];
+        for (int i = 0; i < 24; i++) src[i] = 0x8000FF00;
+        clear_screen(0xFF000000);
+        fb_blit_argb(-3, -2, 6, 4, src);
+        check(guards_intact(), "blit_argb negative guards");
+        fb_blit_argb_scaled(-3, -2, 6, 4, 6, 4, src);
+        check(guards_intact(), "blit_argb_scaled negative guards");
+        fb_blit_argb((int)fb_width() - 1, (int)fb_height() - 1, 6, 4, src);
+        fb_blit_argb_scaled((int)fb_width() - 1, (int)fb_height() - 1,
+                            6, 4, 6, 4, src);
+        check(guards_intact(), "blit_argb past edge guards");
+    }
+
+    // Absurd rectangles must saturate instead of overflowing into memory.
+    clear_screen(0xFF000000);
+    fb_fill_rect(-100000, -100000, 200000, 200000, 0xFF00FF00);
+    fb_fill_rect(1000000000, 0, 10, 10, 0xFF00FF00);
+    fb_fill_rect(0, 0, 2000000000, 2000000000, 0xFF00FF00);
+    fb_blend_rect(-100000, -100000, 200000, 200000, 0xFF0000FF, 128);
+    fb_darken_rect(1000000000, 1000000000, 10, 10, 128);
+    fb_draw_line_aa(-100000, -100000, 100000, 100000, 0xFFFFFFFF, 255);
+    fb_draw_line_aa(1000000000, 0, 1000000000, 10, 0xFFFFFFFF, 255);
+    fb_fill_round_rect_aa(1000000000, 1000000000, 10, 10, 4, 0xFFFFFFFF);
+    fb_fill_circle_aa(1000000000, 0, 5, 0xFFFFFFFF);
+    check(guards_intact(), "absurd rectangles stay in bounds");
+    check(fb_clip_active() == 0, "clip inactive outside a scope");
+
+    // Clip stack depth: exactly FB_CLIP_STACK levels are honoured, and popping
+    // them restores the outer state. Extra pushes are dropped, not corrupting.
+    clear_screen(0xFF000000);
+    fb_set_clip(4, 4, 40, 40);
+    for (int i = 0; i < 8; i++) fb_push_clip(4, 4, 40, 40);
+    fb_fill_rect(0, 0, 64, 64, 0xFF00FF00);
+    check(region_is(4, 4, 40, 40, 0xFF00FF00), "clip stack deepest draw");
+    for (int i = 0; i < 8; i++) fb_pop_clip();
+    check(fb_clip_active(), "clip stack still has the outer clip");
+    fb_fill_rect(0, 0, 64, 64, 0xFF0000FF);
+    check(region_is(4, 4, 40, 40, 0xFF0000FF), "clip stack outer restored");
+    check(region_is(0, 0, 4, 4, 0xFF000000), "clip stack outer still clips");
+    fb_reset_clip();
+    for (int i = 0; i < 12; i++) fb_push_clip(0, 0, 8, 8);  // overflow is a no-op
+    for (int i = 0; i < 20; i++) fb_pop_clip();             // extra pops reset
+    check(fb_clip_active() == 0, "clip stack over-pop resets cleanly");
+    clear_screen(0xFF000000);
+
+    // Deterministic pseudo-random op storm. Every call must stay inside the
+    // framebuffer; the guard canaries are the oracle.
+    {
+        uint32_t state = 0x12345678u;
+        uint32_t src[16 * 16];
+        for (int i = 0; i < 256; i++) src[i] = 0x80FFAA00u;
+        int w = (int)fb_width(), h = (int)fb_height();
+        for (int it = 0; it < 4000; it++) {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            int x = (int)(state % (uint32_t)(2 * w + 64)) - 32;
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            int y = (int)(state % (uint32_t)(2 * h + 64)) - 32;
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            int rw = (int)(state % 200u) + 1;
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            int rh = (int)(state % 200u) + 1;
+            switch (state % 6u) {
+                case 0: fb_fill_rect(x, y, rw, rh, 0xFF000000); break;
+                case 1: fb_blend_rect(x, y, rw, rh, 0xFFFFFFFF, (uint32_t)(state % 256)); break;
+                case 2: fb_darken_rect(x, y, rw, rh, 200); break;
+                case 3: fb_draw_line_aa(x, y, x + rw, y + rh, 0xFFFFFFFF, 255); break;
+                case 4: fb_blit_rgb(x, y, 16, 16, src); break;
+                case 5: fb_fill_round_rect_aa(x, y, rw, rh, 6, 0xFF00FF00); break;
+            }
+            if (state & 0x100u) fb_set_clip(x, y, rw, rh);
+            else                fb_reset_clip();
+        }
+        fb_reset_clip();
+        check(guards_intact(), "fuzz storm stays in bounds");
+    }
+
     check(guards_intact(), "guard canaries intact");
 
     free(g_buf);
