@@ -40,6 +40,7 @@
 .global dev_irq_count
 .global service_gen
 .global cap_find
+.global cap_find_n
 .global cap_derive
 .global cap_revoke
 .global cap_delete
@@ -49,6 +50,8 @@
 .global net_ctrl_get
 .global blk_ring_register
 .global blk_ctrl_get
+.global input_ring_register
+.global input_ctrl_get
 .global ipc_map
 .global dup2
 .global socket
@@ -366,5 +369,20 @@ blk_ring_register:
 
 blk_ctrl_get:
     mov x8, #71
+    svc #0
+    ret
+
+cap_find_n:
+    mov x8, #72
+    svc #0
+    ret
+
+input_ctrl_get:
+    mov x8, #73
+    svc #0
+    ret
+
+input_ring_register:
+    mov x8, #74
     svc #0
     ret

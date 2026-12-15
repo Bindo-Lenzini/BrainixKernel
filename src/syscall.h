@@ -75,6 +75,9 @@
 #define SYS_NET_CTRL_GET     69
 #define SYS_BLK_RING_REGISTER 70
 #define SYS_BLK_CTRL_GET     71
+#define SYS_CAP_FIND_N       72
+#define SYS_INPUT_CTRL_GET   73
+#define SYS_INPUT_RING_REGISTER 74
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

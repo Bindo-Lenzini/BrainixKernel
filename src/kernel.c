@@ -14,8 +14,7 @@
 #include "syscall.h"
 #include "gpu.h"
 #include "fb.h"
-#include "kbd.h"
-#include "mouse.h"
+#include "input.h"
 #include "win.h"
 #include "initrd.h"
 #include "ksh.h"
@@ -1270,13 +1269,12 @@ void kernel_main(uint64_t dtb) {
     uart_puts("[step 38] backdrop_init (Liquid Glass)\n");
     backdrop_init();
 
-    uart_puts("[step 15] kbd_init\n");
-    if (!kbd_init(ecam.ecam_base)) uart_puts("  [kbd] not found\n");
-    else { uart_puts("  [kbd] ready\n"); kbd_set_handler(on_key); }
-
-    uart_puts("[step 15] mouse_init\n");
-    if (!mouse_init(ecam.ecam_base)) uart_puts("  [mouse] not found\n");
-    else uart_puts("  [mouse] ready\n");
+    uart_puts("[step 15] input_init\n");
+    if (!input_init(ecam.ecam_base)) uart_puts("  [input] not found\n");
+    else {
+        uart_puts("  [input] probe OK; EL0 driver inputd owns the devices\n");
+        kbd_set_handler(on_key);
+    }
 
     uart_puts("[step 25] wm_init\n"); wm_init();
     theme_init();
@@ -1334,6 +1332,7 @@ void kernel_main(uint64_t dtb) {
     task_t *netd_task = 0;
     task_t *blkd_task = 0;
     task_t *captest_task = 0;
+    task_t *inputd_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1578,6 +1577,64 @@ void kernel_main(uint64_t dtb) {
             }
         }
 
+        // EL0 virtio-input driver (inputd). The kernel probed both virtio-input
+        // devices (keyboard + tablet) in input_init and filled the write-once
+        // inputd_ctrl_t with each BAR's physical base + virtio region offsets.
+        // inputd maps each BAR through its own bounded CAP_TYPE_MMIO capability
+        // (two caps — one per device), translates raw events (keyboard layout/
+        // modifiers, tablet absolute position + buttons), and posts them to a
+        // registered inputd_ring_t event channel the GUI drains each frame. It
+        // is supervised like the other EL0 drivers: a crash reincarnates it
+        // with the same bounded authority.
+        {
+            const initrd_file_t *inputd_file = initrd_find("inputd.elf");
+            if (inputd_file) {
+                task_t *it = task_create_from_elf(
+                    "inputd", inputd_file->data, inputd_file->size);
+                if (!it) {
+                    uart_puts("  [inputd] task_create_from_elf failed\n");
+                } else if (g_input_ctrl.magic != INPUTD_CTRL_MAGIC ||
+                           g_input_ctrl.dev_count == 0) {
+                    uart_puts("  [inputd] control block not initialized\n");
+                    task_destroy(it);
+                } else {
+                    inputd_task = it;
+                    svc_authority_t inputd_auth;
+                    inputd_auth.cap_count = g_input_ctrl.dev_count;
+                    for (uint32_t i = 0; i < g_input_ctrl.dev_count; i++) {
+                        inputd_auth.caps[i].type = CAP_TYPE_MMIO;
+                        inputd_auth.caps[i].object_ptr =
+                            g_input_ctrl.dev[i].bar_pa;
+                        inputd_auth.caps[i].range_len =
+                            g_input_ctrl.dev[i].bar_size;
+                        inputd_auth.caps[i].rights =
+                            CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    }
+                    inputd_auth.ipc_count = 0;
+                    if (cap_mint_template(inputd_task->cspace,
+                                          inputd_auth.caps,
+                                          inputd_auth.cap_count) != 0) {
+                        uart_puts("  [inputd] cap_mint_template failed\n");
+                        task_destroy(inputd_task);
+                        inputd_task = 0;
+                    } else {
+                        int inputd_svc = service_register(
+                            "inputd", inputd_file->data, inputd_file->size,
+                            0, 0, &inputd_auth, 3);
+                        if (inputd_svc >= 0) {
+                            service_track_started("inputd", inputd_task->id);
+                            uart_puts("  [inputd] EL0 driver registered "
+                                      "(2 MMIO caps)\n");
+                        } else {
+                            uart_puts("  [inputd] service_register failed\n");
+                        }
+                    }
+                }
+            } else {
+                uart_puts("  [inputd] inputd.elf missing from initrd\n");
+            }
+        }
+
         // Runtime CSpace/revocation validation gate (captest). The kernel mints
         // a benign CAP_TYPE_SERVICE capability (full rights) into captest's
         // CSpace; captest then derives an attenuated child, proves derivation
@@ -1662,6 +1719,7 @@ void kernel_main(uint64_t dtb) {
     if (netd_task) sched_add(netd_task);
     if (blkd_task) sched_add(blkd_task);
     if (captest_task) sched_add(captest_task);
+    if (inputd_task) sched_add(inputd_task);
     sched_add(task_create("netboot", netboot_task));
     sched_add(task_create("blkboot", blkboot_task));
     sched_add(ue);

@@ -51,6 +51,11 @@ BKFS_READY = b"BRAINIX_BKFS_READY"
 CAP_VALIDATION_OK = b"BRAINIX_CAP_VALIDATION_OK"
 CAP_VALIDATION_FAIL = b"BRAINIX_CAP_VALIDATION_FAIL"
 
+# EL0 virtio-input driver (inputd): inputd must start, register its event
+# channel with the kernel, and post its RUNNING marker. The GUI drains the ring
+# each frame; the driver is supervised like netd/blkd and reincarnates on crash.
+INPUTD_RUNNING = b"BRAINIX_INPUTD_RUNNING"
+
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
 # they genuinely never appeared; they are never expected to co-occur.
@@ -66,6 +71,7 @@ MARKERS = [
     ("blkd", BLKD_RUNNING),
     ("bkfs", BKFS_READY),
     ("cap_validation", CAP_VALIDATION_OK),
+    ("inputd", INPUTD_RUNNING),
     ("guest_ok", GUEST_SECURITY_OK),
 ]
 
@@ -239,13 +245,14 @@ def run_smoke(args, log_path, serial_socket_path):
                     NETD_RUNNING in log_data and NETBOOT_UP in log_data and
                     ping_ok and
                     BLKD_RUNNING in log_data and BKFS_READY in log_data and
-                    CAP_VALIDATION_OK in log_data):
+                    CAP_VALIDATION_OK in log_data and
+                    INPUTD_RUNNING in log_data):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel")
                 return 0
 
             if process.poll() is not None:
@@ -301,6 +308,8 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "BLKD_PILOT_INCOMPLETE"
         elif CAP_VALIDATION_OK not in log_data:
             result = "CAP_VALIDATION_INCOMPLETE"
+        elif INPUTD_RUNNING not in log_data:
+            result = "INPUTD_PILOT_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)

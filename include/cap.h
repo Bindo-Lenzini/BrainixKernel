@@ -141,6 +141,7 @@ int cap_has_right(cspace_t *cs, uint32_t index, uint32_t right);
 // the CSpace has none. A driver task uses this to discover the device
 // capability the kernel minted into its CSpace (e.g. its CAP_TYPE_MMIO window).
 int cap_find_by_type(cspace_t *cs, cap_type_t type);
+int cap_find_n_by_type(cspace_t *cs, cap_type_t type, uint32_t index);
 
 // Return a handle for a live capability (for stale-detection), or 0 on error.
 int cap_handle(cspace_t *cs, uint32_t index, cap_handle_t *out);

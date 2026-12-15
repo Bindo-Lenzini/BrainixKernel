@@ -8,7 +8,7 @@
 #include "font8x16_aa.h"
 #include "physmem.h"
 #include "blk.h"
-#include "kbd.h"
+#include "input.h"
 
 #define CLR_BG            0xFF1A1A1E
 #define CLR_FG            0xFFFFFFFF

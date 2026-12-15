@@ -16,6 +16,7 @@
 #include "sbuf.h"
 #include "virtio_net.h"
 #include "blk.h"
+#include "input.h"
 
 static spinlock_t g_service_lock = SPINLOCK_INIT;
 
@@ -267,6 +268,9 @@ void service_on_task_exit(struct task *task, uint64_t exit_code) {
             }
             if (name_eq(g_services[i].name, "blkd")) {
                 blkd_ring_clear();
+            }
+            if (name_eq(g_services[i].name, "inputd")) {
+                inputd_ring_clear();
             }
             int pending = svc_inst_on_exit(&g_services[i].inst, task->id,
                                            task->cspace);

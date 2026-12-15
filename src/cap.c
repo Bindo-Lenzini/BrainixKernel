@@ -470,6 +470,24 @@ int cap_find_by_type(cspace_t *cs, cap_type_t type) {
     return found;
 }
 
+// Find the nth live capability of a type. Used when a driver is handed several
+// capabilities of the same type (inputd gets two CAP_TYPE_MMIO — one per BAR)
+// and needs to address them in mint order.
+int cap_find_n_by_type(cspace_t *cs, cap_type_t type, uint32_t index) {
+    if (!cs || type == CAP_TYPE_NONE) return -1;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
+    int found = -1;
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < CSPACE_SIZE; i++) {
+        if (slot_live(cs, i) && cs->caps[i].type == (uint32_t)type) {
+            if (seen == index) { found = (int)i; break; }
+            seen++;
+        }
+    }
+    spinlock_unlock_irqrestore(&cs->lock, st);
+    return found;
+}
+
 int cap_handle_valid(cspace_t *cs, const cap_handle_t *handle) {
     if (!cs || !handle || handle->index >= CSPACE_SIZE) return 0;
     spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);

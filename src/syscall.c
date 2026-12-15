@@ -28,6 +28,7 @@
 #include "service.h"
 #include "virtio_net.h"
 #include "blk.h"
+#include "input.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -2197,6 +2198,26 @@ static uint64_t sys_blk_ring_register(uint64_t ring_pa, uint64_t capacity) {
     return 0;
 }
 
+static uint64_t sys_input_ring_register(uint64_t ring_pa) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!ring_pa || (ring_pa & 0xFFF)) return (uint64_t)-1;
+    inputd_ring_register(ring_pa);
+    return 0;
+}
+
+static uint64_t sys_input_ctrl_get(uint64_t user_buf, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!user_buf || len < sizeof(inputd_ctrl_t)) return (uint64_t)-1;
+    if (copy_to_user((void *)user_buf, &g_input_ctrl,
+                     sizeof(inputd_ctrl_t)) < 0)
+        return (uint64_t)-1;
+    return sizeof(inputd_ctrl_t);
+}
+
 // Copy the write-once blkd device control block (BAR physical base + virtio
 // region offsets) to the caller. Gated on the caller holding a CAP_TYPE_MMIO,
 // so only the device driver blkd can fetch it; called by blkd on every start
@@ -2229,6 +2250,20 @@ static uint64_t sys_cap_find(uint64_t type) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace || type == CAP_TYPE_NONE) return (uint64_t)-1;
     int idx = cap_find_by_type(cur->cspace, (cap_type_t)type);
+    return idx < 0 ? (uint64_t)-1 : (uint64_t)idx;
+}
+
+// Find the nth live capability of a type. A driver handed several capabilities
+// of the same type (inputd gets two CAP_TYPE_MMIO — one per BAR) addresses them
+// in mint order: cap_find_n(type, 0) is the first, cap_find_n(type, 1) the
+// second, and so on.
+static uint64_t sys_cap_find_n(uint64_t type, uint64_t index) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || type == CAP_TYPE_NONE ||
+        index >= CSPACE_SIZE)
+        return (uint64_t)-1;
+    int idx = cap_find_n_by_type(cur->cspace, (cap_type_t)type,
+                                 (uint32_t)index);
     return idx < 0 ? (uint64_t)-1 : (uint64_t)idx;
 }
 
@@ -2351,6 +2386,9 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_NET_CTRL_GET) ret = sys_net_ctrl_get(a0, a1);
     if (nr == SYS_BLK_RING_REGISTER) ret = sys_blk_ring_register(a0, a1);
     if (nr == SYS_BLK_CTRL_GET) ret = sys_blk_ctrl_get(a0, a1);
+    if (nr == SYS_CAP_FIND_N) ret = sys_cap_find_n(a0, a1);
+    if (nr == SYS_INPUT_CTRL_GET) ret = sys_input_ctrl_get(a0, a1);
+    if (nr == SYS_INPUT_RING_REGISTER) ret = sys_input_ring_register(a0);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

@@ -14,7 +14,7 @@
 #include "clipboard.h"
 #include "physmem.h"
 #include "blk.h"
-#include "kbd.h"
+#include "input.h"
 #include "theme.h"
 
 extern void kwin_cmd_help(win_t *w);
