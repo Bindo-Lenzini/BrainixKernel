@@ -68,9 +68,12 @@ static void draw_icon_at(int idx, int ix, int iy) {
         case DI_PERSONALIZE: icon_draw_settings  (icon_x, icon_y_, sel); break;
     }
 
-    // Подпись с тенью + AA-фон
+    // Подпись с тенью + AA-фон. Клипаем по ячейке, чтобы длинные имена не
+    // заезжали в соседнюю иконку (метка шире ICON_CELL у "Personalize").
     const char *lbl = g_labels[idx];
+    int max_lw = ICON_CELL - 8;
     int lw = str_len(lbl) * FB_GLYPH_W;
+    if (lw > max_lw) lw = max_lw;
     int lx = ix + (ICON_CELL - lw) / 2;
     int ly = iy + ICON_CELL - 20;
 
@@ -80,8 +83,8 @@ static void draw_icon_at(int idx, int ix, int iy) {
                            sel ? 200 : 120);
 
     // Тень текста (смещённая)
-    fb_draw_string_small_aa(lx + 1, ly + 1, lbl, 0xFF000000, 0);
-    fb_draw_string_small_aa(lx, ly, lbl, 0xFFFFFFFF, 0);
+    fb_draw_string_small_aa_clip(lx + 1, ly + 1, lbl, 0xFF000000, 0, lw);
+    fb_draw_string_small_aa_clip(lx, ly, lbl, 0xFFFFFFFF, 0, lw);
 }
 
 void desktop_draw(void) {
