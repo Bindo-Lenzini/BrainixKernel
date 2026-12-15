@@ -381,6 +381,17 @@ $(BUILD_DIR)/fb_test: tests/fb_test.c $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h \
 	    tests/fb_test.c $(SRC_DIR)/fb.c $(BUILD_DIR)/font8x16_aa.c \
 	    $(BUILD_DIR)/font8x14_aa.c -o $@
 
+$(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
+                                $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \
+                                $(SRC_DIR)/inflate.h $(SRC_DIR)/jpeg.c \
+                                $(SRC_DIR)/jpeg.h $(SRC_DIR)/physmem.h \
+                                | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/image_decode_fuzz.c $(SRC_DIR)/png.c $(SRC_DIR)/inflate.c \
+	    $(SRC_DIR)/jpeg.c -o $@
+
 -include $(C_OBJS:.o=.d) $(GEN_OBJS:.o=.d)
 
 host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test \
@@ -393,7 +404,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test \
            $(BUILD_DIR)/cap_descriptor_test \
            $(BUILD_DIR)/cryptovault_test \
-           $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/fb_test
+           $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/fb_test \
+           $(BUILD_DIR)/image_decode_fuzz
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
@@ -414,6 +426,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cryptovault_test
 	$(BUILD_DIR)/sbuf_test
 	$(BUILD_DIR)/fb_test
+	$(BUILD_DIR)/image_decode_fuzz
 
 sched-stress: $(BUILD_DIR)/sched_stress
 	$(BUILD_DIR)/sched_stress
