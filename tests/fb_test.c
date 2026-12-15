@@ -304,6 +304,104 @@ int main(void) {
           "shadow monotonic falloff");
     check(guards_intact(), "shadow stays in bounds");
 
+    // --- strict damage tracking ---
+    // fb_mark_dirty maintains a set of disjoint rects covering exactly the
+    // damage: overlapping/edge-sharing rects coalesce, the bbox is exact, and
+    // full-screen damage collapses to one full-frame flush (fb_damage_fullscreen).
+    // fb_flush() clears the damage set (gpu_flush returns 1 in the host test).
+    clear_screen(0xFF000000);
+    fb_flush();   // reset damage so the tests start from a clean set
+    fb_reset_clip();
+    fb_mark_dirty(10, 10, 20, 20);
+    check(fb_damage_count() == 1, "damage single rect");
+    {
+        int x, y, w, h;
+        fb_damage_rect(0, &x, &y, &w, &h);
+        check(x == 10 && y == 10 && w == 20 && h == 20, "damage rect coords");
+        fb_damage_bbox(&x, &y, &w, &h);
+        check(x == 10 && y == 10 && w == 20 && h == 20, "damage bbox exact");
+    }
+    check(fb_damage_fullscreen() == 0, "damage not fullscreen");
+
+    // Edge-sharing rects coalesce (strict union, no overlap).
+    fb_mark_dirty(30, 10, 10, 20);   // shares the x=30 edge
+    check(fb_damage_count() == 1, "damage edge-adjacent coalesces");
+    {
+        int x, y, w, h;
+        fb_damage_rect(0, &x, &y, &w, &h);
+        check(x == 10 && y == 10 && w == 30 && h == 20, "damage union exact");
+    }
+
+    // Disjoint rects stay separate.
+    fb_mark_dirty(50, 10, 5, 5);
+    check(fb_damage_count() == 2, "damage disjoint keeps two");
+    // A rect that bridges both coalesces all three into one disjoint rect.
+    fb_mark_dirty(15, 12, 40, 12);   // spans 15..55 x 12..24
+    check(fb_damage_count() == 1, "damage bridging rect merges");
+    {
+        int x, y, w, h;
+        fb_damage_bbox(&x, &y, &w, &h);
+        check(x == 10 && y == 10 && w == 45 && h == 20, "damage bbox after merge");
+    }
+
+    // Clipping: damage outside the active clip is dropped.
+    fb_flush();   // reset damage for the clip test
+    fb_set_clip(0, 0, 100, 100);
+    fb_mark_dirty(-50, -50, 20, 20);   // entirely outside -> clipped away
+    fb_mark_dirty(90, 90, 100, 100);   // partially outside -> clipped
+    {
+        int x, y, w, h;
+        fb_damage_bbox(&x, &y, &w, &h);
+        check(x >= 0 && y >= 0 && x + w <= 100 && y + h <= 100,
+              "damage clipped to clip rect");
+    }
+    fb_reset_clip();
+
+    // Full-screen damage collapses to the fullscreen path.
+    fb_flush();
+    fb_mark_dirty(0, 0, (int)fb_width(), (int)fb_height());
+    check(fb_damage_fullscreen() == 1, "damage fullscreen detected");
+
+    // Overlapping rects must never produce an overlapping pair (strictness):
+    // add many random rects, then verify the resulting set is pairwise disjoint.
+    {
+        fb_flush();
+        uint32_t st = 0xC0FFEEu;
+        int n = (int)fb_width(), m = (int)fb_height();
+        fb_mark_dirty(0, 0, 1, 1);   // seed so the set is non-empty
+        for (int it = 0; it < 300; it++) {
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            int x = (int)(st % (uint32_t)(n + 40)) - 20;
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            int y = (int)(st % (uint32_t)(m + 40)) - 20;
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            int w = (int)(st % 80u) + 1;
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            int h = (int)(st % 80u) + 1;
+            fb_mark_dirty(x, y, w, h);
+        }
+        int disjoint = 1;
+        int cnt = fb_damage_count();
+        if (cnt > 1) {
+            for (int a = 0; a < cnt && disjoint; a++) {
+                int ax, ay, aw, ah;
+                fb_damage_rect(a, &ax, &ay, &aw, &ah);
+                for (int b = a + 1; b < cnt && disjoint; b++) {
+                    int bx, by, bw, bh;
+                    fb_damage_rect(b, &bx, &by, &bw, &bh);
+                    int ox0 = ax > bx ? ax : bx, oy0 = ay > by ? ay : by;
+                    int ox1 = (ax + aw) < (bx + bw) ? (ax + aw) : (bx + bw);
+                    int oy1 = (ay + ah) < (by + bh) ? (ay + ah) : (by + bh);
+                    if (ox0 < ox1 && oy0 < oy1) disjoint = 0;
+                }
+            }
+        }
+        check(disjoint, "damage rects pairwise disjoint (strict)");
+    }
+
+    clear_screen(0xFF000000);
+    fb_reset_clip();
+
     check(guards_intact(), "guard canaries intact");
 
     free(g_buf);

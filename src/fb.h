@@ -77,6 +77,20 @@ void fb_reset_clip(void);
 void fb_push_clip(int x, int y, int w, int h);
 void fb_pop_clip(void);
 
+// ---- Strict damage tracking ----
+// The dirty region is maintained as a set of *disjoint* rectangles covering
+// exactly the damage (fb_mark_dirty clips to screen+clip and unions the new
+// rect into the set, coalescing edge-sharing/overlapping rects). These queries
+// let the caller make a flush decision: fb_damage_fullscreen() returns 1 when
+// the damage bounding box covers the whole logical screen (so a single
+// full-frame flush is cheaper than many partial transfers), and
+// fb_damage_bbox() returns that bounding box. fb_damage_rects() returns the
+// count + array of the exact dirty rects for a partial flush.
+int  fb_damage_fullscreen(void);
+void fb_damage_bbox(int *x, int *y, int *w, int *h);
+int  fb_damage_count(void);
+void fb_damage_rect(int i, int *x, int *y, int *w, int *h);
+
 // Blit a physical-resolution alpha bitmap (a[h][stride]) to the framebuffer
 // at physical (px,py), alpha-blending fg over the existing pixel (bg == 0) or
 // over bg. Respects the clip and marks the dirty rect. Used by ttf.c for

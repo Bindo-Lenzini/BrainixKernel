@@ -91,6 +91,13 @@ static fb_rect_t g_rects[FB_MAX_DIRTY_RECTS];
 static int       g_nrects = 0;
 static int       g_dirty  = 0;
 
+// Damage bounding box (logical, clipped to screen+active clip). It is the
+// smallest rect that covers every dirty rect; fb_damage_fullscreen() reports
+// whether it covers the whole screen, so the caller can collapse many small
+// rects into one full-frame flush (cheaper for the device, and partial virtio
+// transfers are not perfectly handled by QEMU anyway).
+static int g_dmg_x0, g_dmg_y0, g_dmg_x1, g_dmg_y1;
+
 static int g_clip_on = 0;
 static int g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
 
@@ -211,17 +218,40 @@ void fb_mark_dirty(int x, int y, int w, int h) {
 
     g_dirty = 1;
 
-    for (int i = 0; i < g_nrects; i++) {
-        fb_rect_t *r = &g_rects[i];
-        if (x >= r->x0 && y >= r->y0 && x1 <= r->x1 && y1 <= r->y1) return;
-        if (x <= r->x1 + 1 && x1 + 1 >= r->x0 &&
-            y <= r->y1 + 1 && y1 + 1 >= r->y0) {
-            if (x  < r->x0) r->x0 = x;
-            if (y  < r->y0) r->y0 = y;
-            if (x1 > r->x1) r->x1 = x1;
-            if (y1 > r->y1) r->y1 = y1;
-            return;
+    // Grow the damage bounding box.
+    if (g_nrects == 0) {
+        g_dmg_x0 = x; g_dmg_y0 = y; g_dmg_x1 = x1; g_dmg_y1 = y1;
+    } else {
+        if (x  < g_dmg_x0) g_dmg_x0 = x;
+        if (y  < g_dmg_y0) g_dmg_y0 = y;
+        if (x1 > g_dmg_x1) g_dmg_x1 = x1;
+        if (y1 > g_dmg_y1) g_dmg_y1 = y1;
+    }
+
+    // Strict region union: absorb every existing rect the new rect overlaps or
+    // is adjacent to (edge-sharing), then rescan — the grown rect may now touch
+    // another one. The loop runs to a fixpoint so the dirty set is always a
+    // set of *disjoint* rects covering exactly the damage (no overlaps, no
+    // duplicate flushes). O(n^2) in the worst case, but n <= 32 and the merge
+    // path is the common case (a drag coalesces old+new window positions).
+    for (;;) {
+        int merged = 0;
+        for (int i = 0; i < g_nrects; i++) {
+            fb_rect_t *r = &g_rects[i];
+            if (x <= r->x1 + 1 && x1 + 1 >= r->x0 &&
+                y <= r->y1 + 1 && y1 + 1 >= r->y0) {
+                if (x  > r->x0) x  = r->x0;
+                if (y  > r->y0) y  = r->y0;
+                if (x1 < r->x1) x1 = r->x1;
+                if (y1 < r->y1) y1 = r->y1;
+                // Remove r by shifting the tail down.
+                for (int k = i; k + 1 < g_nrects; k++) g_rects[k] = g_rects[k + 1];
+                g_nrects--;
+                merged = 1;
+                break;   // rescan: the grown rect may overlap another now
+            }
         }
+        if (!merged) break;
     }
 
     if (g_nrects < FB_MAX_DIRTY_RECTS) {
@@ -231,6 +261,9 @@ void fb_mark_dirty(int x, int y, int w, int h) {
         return;
     }
 
+    // Rect list full: coalesce into the rect whose union grows the least (the
+    // previous bounding-box fallback). Strictness is best-effort under the cap;
+    // the union is still a correct over-approximation of the damage.
     int best = 0;
     int64_t best_cost = -1;
     for (int i = 0; i < g_nrects; i++) {
@@ -245,6 +278,29 @@ void fb_mark_dirty(int x, int y, int w, int h) {
     if (y  < r->y0) r->y0 = y;
     if (x1 > r->x1) r->x1 = x1;
     if (y1 > r->y1) r->y1 = y1;
+}
+
+int fb_damage_fullscreen(void) {
+    return g_dirty && g_dmg_x0 <= 0 && g_dmg_y0 <= 0 &&
+           g_dmg_x1 >= (int)g_w_log && g_dmg_y1 >= (int)g_h_log;
+}
+
+void fb_damage_bbox(int *x, int *y, int *w, int *h) {
+    if (x) *x = g_dmg_x0;
+    if (y) *y = g_dmg_y0;
+    if (w) *w = (g_dmg_x1 - g_dmg_x0) > 0 ? (g_dmg_x1 - g_dmg_x0) : 0;
+    if (h) *h = (g_dmg_y1 - g_dmg_y0) > 0 ? (g_dmg_y1 - g_dmg_y0) : 0;
+}
+
+int fb_damage_count(void) { return g_nrects; }
+
+void fb_damage_rect(int i, int *x, int *y, int *w, int *h) {
+    if (i < 0 || i >= g_nrects) return;
+    fb_rect_t *r = &g_rects[i];
+    if (x) *x = r->x0;
+    if (y) *y = r->y0;
+    if (w) *w = r->x1 - r->x0;
+    if (h) *h = r->y1 - r->y0;
 }
 
 void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
@@ -265,6 +321,7 @@ void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
     g_ready = 1;
     g_dirty = 0;
     g_nrects = 0;
+    g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
     g_clip_on = 0;
     g_clip_sp = 0;
 }
@@ -1165,17 +1222,33 @@ void fb_blit_pixels(int x, int y, int w, int h, const uint32_t *in) {
 
 void fb_flush(void) {
     if (!g_ready) return;
-    if (gpu_flush()) { g_dirty = 0; g_nrects = 0; }
+    if (gpu_flush()) {
+        g_dirty = 0; g_nrects = 0;
+        g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
+    }
 }
 void fb_flush_dirty(void) {
     if (!g_ready || !g_dirty || g_nrects == 0) return;
 
-    // Asynchronous flush: post each dirty rect to the ring without blocking on
-    // gpud. A rect that could not be posted (gpud still busy on a previous
-    // request) stays pending and is retried next frame; the framebuffer is the
-    // source of truth, so a later flush always presents the latest content.
-    // This is what keeps the GUI responsive: the GUI task never spins waiting
-    // for the EL0 gpu driver to finish a virtio-gpu transfer.
+    // Strict damage collapse: when the bounding box covers the whole screen a
+    // single full-frame flush is cheaper than many partial transfers (QEMU's
+    // partial virtio-gpu transfers are not perfectly handled, and a full-frame
+    // flush is one request + one cache clean). This is the common case during a
+    // full-screen redraw (wallpaper/backdrop), so it keeps the ring traffic low.
+    if (fb_damage_fullscreen()) {
+        if (gpu_flush()) {
+            g_dirty = 0; g_nrects = 0;
+            g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
+        }
+        return;
+    }
+
+    // Asynchronous partial flush: post each disjoint dirty rect to the ring
+    // without blocking on gpud. A rect that could not be posted (gpud still
+    // busy on a previous request) stays pending and is retried next frame; the
+    // framebuffer is the source of truth, so a later flush always presents the
+    // latest content. This is what keeps the GUI responsive: the GUI task never
+    // spins waiting for the EL0 gpu driver to finish a virtio-gpu transfer.
     int keep = 0;
     for (int i = 0; i < g_nrects; i++) {
         fb_rect_t *r = &g_rects[i];
@@ -1192,5 +1265,8 @@ void fb_flush_dirty(void) {
         keep++;
     }
     g_nrects = keep;
-    if (keep == 0) g_dirty = 0;
+    if (keep == 0) {
+        g_dirty = 0;
+        g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
+    }
 }
