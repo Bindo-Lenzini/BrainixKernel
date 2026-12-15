@@ -31,6 +31,10 @@ typedef struct {
     int         focused;
     int         maximized;
     int         saved_x, saved_y, saved_w, saved_h;
+    // CNTPCT wall-clock (ms, now_ms) when the window's open animation started.
+    // 0 = not animating (window already fully open). Used for the ease-out
+    // curtain reveal; cleared once the animation finishes.
+    uint64_t    open_ms;
     char        title[40];
 } wnd_t;
 
@@ -51,6 +55,11 @@ int  wm_hit_maximize(int x, int y);
 int  wm_hit_minimize(int x, int y);
 int  wm_hit_resize(int x, int y);
 int  wm_hit_content(int x, int y);
+
+// Non-zero while any visible window's ease-out open reveal (curtain) is still
+// running. The GUI redraws each frame while set, so the animation is visible
+// without input.
+int  wm_animating(void);
 
 void wm_set_size(int idx, int w, int h);
 void wm_minimize(int idx);

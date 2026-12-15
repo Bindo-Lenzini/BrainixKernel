@@ -224,6 +224,19 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — Ease-out window open reveal (CNTPCT-timed curtain)
+
+Windows appeared instantly. They now "curtain" down from the title bar to full
+height over 200ms with an ease-out cubic, timed by CNTPCT_EL0 wall-clock
+(`now_ms`) — independent of the 60Hz GUI timer, integer math only. The reveal
+is a clip (`fb_push_clip`/`fb_pop_clip`, balanced; the clip stack depth is 8
+and content drawing uses at most 1 level, so no overflow/desync) applied in
+`wm_draw_all` per animating window; `wm_animating()` drives a per-frame
+redraw. `wm_show(1)` starts it; windows shown long ago (e.g. at boot, where
+boot > 200ms) draw at full height immediately.
+
+Validated: clean build, host tests 638 PASS/0 FAIL, smoke OK x3.
+
 ### 2026-12-15 — Ease-out start-menu slide (CNTPCT-timed) + 8px design grid
 
 The start menu appeared and vanished instantly, which felt static and dated.

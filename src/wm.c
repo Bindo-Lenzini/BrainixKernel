@@ -4,8 +4,14 @@
 #include "wm.h"
 #include "fb.h"
 #include "theme.h"
+#include "cpu.h"
 
 extern void uart_puts(const char *s);
+
+// Ease-out window open reveal: the window "curtains" down from the title bar
+// to full height over OPEN_MS, timed by CNTPCT_EL0 wall-clock (now_ms) so it
+// is independent of the 60Hz GUI timer. Integer ease-out cubic only.
+#define OPEN_MS 200
 
 #define TITLEBAR_H WM_TITLEBAR_H
 #define BORDER_W   2
@@ -99,7 +105,30 @@ int wm_create(wnd_type_t type, int x, int y, int w, int h, const char *title) {
 void wm_show(int idx, int show) {
     if (idx < 0 || idx >= g_count) return;
     g_wnd[idx].visible = show;
-    if (show) g_wnd[idx].minimized = 0;
+    if (show) {
+        g_wnd[idx].minimized = 0;
+        // Start the ease-out open reveal. If the window was already fully open
+        // (or opened long ago, e.g. at boot), the first draw clears open_ms and
+        // shows it at full height immediately.
+        g_wnd[idx].open_ms = now_ms();
+    } else {
+        g_wnd[idx].open_ms = 0;
+    }
+}
+
+// Ease-out cubic reveal progress in Q16 (0..65536): fast start, soft landing.
+static uint32_t ease_out_q16(uint64_t el, uint32_t dur_ms) {
+    uint32_t t16 = (uint32_t)(el * 65536u / dur_ms);
+    uint32_t inv16 = 65536u - t16;
+    return 65536u - (uint32_t)(((uint64_t)inv16 * inv16 * inv16) >> 32);
+}
+
+int wm_animating(void) {
+    for (int i = 0; i < g_count; i++) {
+        if (!g_wnd[i].visible || !g_wnd[i].open_ms) continue;
+        if ((now_ms() - g_wnd[i].open_ms) < OPEN_MS) return 1;
+    }
+    return 0;
 }
 void wm_set_title(int idx, const char *title) {
     if (idx < 0 || idx >= g_count) return;
@@ -308,6 +337,22 @@ void wm_draw_all(wm_draw_content_fn draw_content) {
         prev_z = z;
         wnd_t *w = &g_wnd[idx];
         if (!w->visible) continue;
+        // Ease-out curtain reveal on open: draw the window clipped to an
+        // animated height that grows from the title bar to the full height.
+        // Once the animation finishes (or for windows opened long ago, e.g.
+        // at boot), open_ms is cleared and the window draws at full height.
+        int reveal_h = w->h;
+        if (w->open_ms) {
+            uint64_t el = now_ms() - w->open_ms;
+            if (el >= OPEN_MS) w->open_ms = 0;
+            else {
+                uint32_t e16 = ease_out_q16(el, OPEN_MS);
+                reveal_h = (int)(((uint64_t)w->h * e16) >> 16);
+                if (reveal_h < 1) reveal_h = 1;
+            }
+        }
+        int reveal = (reveal_h < w->h);
+        if (reveal) fb_push_clip(w->x, w->y, w->w, reveal_h);
         draw_window_frame(w);
         int cx = w->x + 4;
         int cy = w->y + TITLEBAR_H + 4;
@@ -316,6 +361,7 @@ void wm_draw_all(wm_draw_content_fn draw_content) {
         if (draw_content && idx != g_skip_content_idx)
             draw_content(w->type, cx, cy, cw, ch);
         draw_resize_handle(w);
+        if (reveal) fb_pop_clip();
     }
 }
 

@@ -928,9 +928,10 @@ static void gui_frame(void) {
         }
         if (blink) redraw_focused_content();
     }
-    // Ease-out start-menu slide: redraw every frame (the GUI is 60Hz) until the
-    // CNTPCT-timed animation finishes, so the slide is visible without input.
-    if (startmenu_animating()) full_redraw();
+    // Ease-out start-menu slide and window open reveal: redraw every frame (the
+    // GUI is 60Hz) until the CNTPCT-timed animations finish, so they are
+    // visible without input.
+    if (startmenu_animating() || wm_animating()) full_redraw();
     fb_flush_dirty();
 }
 
