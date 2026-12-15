@@ -2288,6 +2288,61 @@ static uint64_t sys_cap_find_n(uint64_t type, uint64_t index) {
     return idx < 0 ? (uint64_t)-1 : (uint64_t)idx;
 }
 
+// ---------------------------------------------------------------------------
+// Per-driver crash/reincarnation gate (user-visible).
+//
+// A drvcrash user program (run by the smoke harness after the boot-time and
+// guest checks) issues SYS_DRV_CRASH_ARM to arm every EL0 driver to self-fault
+// at once, then polls SYS_DRV_CRASH_POLL until each has been reincarnated by
+// the supervisor with a fresh ring and an advanced generation. Arming from
+// user space after boot is deterministic: the crash test can never race
+// bkfs_init (blkd) or the boot-time network pings (netd) the way a boot-time
+// kernel task could, because it runs only once boot is fully complete.
+// ---------------------------------------------------------------------------
+#define DRVCRASH_NDRV 4
+static uint64_t g_drvcrash_gen[DRVCRASH_NDRV];   // before-gens per driver
+static uint32_t g_drvcrash_done;                 // bitmask of reincarnated
+
+static uint64_t sys_drv_crash_arm(void) {
+    // Every driver must be registered (gen > 0) and live before we arm it, so
+    // the before-gen comparison below cannot be satisfied by a driver that was
+    // never started.
+    if (service_gen_for_name("netd") == 0 || service_gen_for_name("blkd") == 0 ||
+        service_gen_for_name("inputd") == 0 || service_gen_for_name("gpud") == 0)
+        return (uint64_t)-1;
+    if (!vnet_ready() || !blkd_ready() || !inputd_ready() || !gpu_ready())
+        return (uint64_t)-1;
+
+    g_drvcrash_done = 0;
+    g_drvcrash_gen[0] = service_gen_for_name("netd");
+    g_drvcrash_gen[1] = service_gen_for_name("blkd");
+    g_drvcrash_gen[2] = service_gen_for_name("inputd");
+    g_drvcrash_gen[3] = service_gen_for_name("gpud");
+
+    int ok = vnet_crash_test() + blkd_crash_test() +
+             inputd_crash_test() + gpud_crash_test();
+    return ok == DRVCRASH_NDRV ? 0 : (uint64_t)-1;
+}
+
+static uint64_t sys_drv_crash_poll(void) {
+    // A driver is "reincarnated" when its generation advanced past the
+    // before-gen AND it has registered a fresh ring (so it re-fetched its
+    // control block, re-mapped the BAR and re-allocated a ring — a runtime
+    // proof of the same bounded MMIO/SBUF authority). The old ring is detached
+    // in service_on_task_exit *before* the supervisor advances the generation,
+    // so gen > before implies the old ring is gone and ready() only turns true
+    // once the new instance re-registers.
+    if (service_gen_for_name("netd") > g_drvcrash_gen[0] && vnet_ready())
+        g_drvcrash_done |= 1u;
+    if (service_gen_for_name("blkd") > g_drvcrash_gen[1] && blkd_ready())
+        g_drvcrash_done |= 2u;
+    if (service_gen_for_name("inputd") > g_drvcrash_gen[2] && inputd_ready())
+        g_drvcrash_done |= 4u;
+    if (service_gen_for_name("gpud") > g_drvcrash_gen[3] && gpu_ready())
+        g_drvcrash_done |= 8u;
+    return g_drvcrash_done;
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -2412,6 +2467,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_INPUT_RING_REGISTER) ret = sys_input_ring_register(a0);
     if (nr == SYS_GPU_CTRL_GET) ret = sys_gpu_ctrl_get(a0, a1);
     if (nr == SYS_GPU_RING_REGISTER) ret = sys_gpu_ring_register(a0);
+    if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
+    if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

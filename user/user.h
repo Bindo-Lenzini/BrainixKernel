@@ -137,6 +137,8 @@ long input_ring_register(unsigned long ring_pa);
 long input_ctrl_get(void *buf, unsigned long len);
 long gpu_ring_register(unsigned long ring_pa);
 long gpu_ctrl_get(void *buf, unsigned long len);
+long drv_crash_arm(void);
+long drv_crash_poll(void);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

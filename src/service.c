@@ -300,7 +300,7 @@ uint64_t service_gen_for_task(uint64_t task_id) {
 }
 
 // Return the current instance generation of the managed service `name` (0 if
-// not registered). The crash-test task uses this to detect a reincarnation
+// not registered). The drvcrash gate uses this to detect a reincarnation
 // (the generation advances on every start/restart).
 uint64_t service_gen_for_name(const char *name) {
     if (!name) return 0;

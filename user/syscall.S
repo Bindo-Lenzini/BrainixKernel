@@ -54,6 +54,8 @@
 .global input_ctrl_get
 .global gpu_ring_register
 .global gpu_ctrl_get
+.global drv_crash_arm
+.global drv_crash_poll
 .global ipc_map
 .global dup2
 .global socket
@@ -396,5 +398,15 @@ gpu_ctrl_get:
 
 gpu_ring_register:
     mov x8, #76
+    svc #0
+    ret
+
+drv_crash_arm:
+    mov x8, #77
+    svc #0
+    ret
+
+drv_crash_poll:
+    mov x8, #78
     svc #0
     ret

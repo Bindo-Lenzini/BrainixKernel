@@ -192,6 +192,7 @@ def run_smoke(args, log_path, serial_socket_path):
 
         guest_test_sent = False
         smpstress_sent = False
+        drvcrash_sent = False
         while time.monotonic() < deadline:
             try:
                 chunk = serial.recv(4096)
@@ -260,6 +261,19 @@ def run_smoke(args, log_path, serial_socket_path):
                     return 4
                 smpstress_sent = True
 
+            # The per-driver crash/reincarnation gate runs LAST, as a user
+            # program, so it can never race the guest security test (which uses
+            # blkd) or the SMP stress. Trigger it only after smpstress is done.
+            if smpstress_sent and SMP_STRESS_OK in log_data \
+                    and not drvcrash_sent:
+                try:
+                    serial.sendall(b"drvcrash\n")
+                except OSError as error:
+                    print("SMOKE_FAIL: DRV_CRASH_INPUT_FAILED: {}".format(error),
+                          file=sys.stderr)
+                    return 4
+                drvcrash_sent = True
+
             # EL0 driver pilot: the first uartd instance must have run and
             # faulted (proving kernel isolation) and the supervisor must have
             # restarted it (proving reincarnation with bounded authority). The
@@ -281,7 +295,7 @@ def run_smoke(args, log_path, serial_socket_path):
                     INPUTD_RUNNING in log_data and
                     GPUD_RUNNING in log_data and
                     GPUD_FLUSH_OK in log_data and
-                    DRV_CRASH_OK in log_data):
+                    drvcrash_sent and DRV_CRASH_OK in log_data):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
@@ -331,6 +345,8 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "SMP_STRESS_NOT_STARTED"
         elif SMP_STRESS_OK not in log_data:
             result = "SMP_STRESS_INCOMPLETE"
+        elif not drvcrash_sent:
+            result = "DRV_CRASH_NOT_STARTED"
         elif not (DEVDRIVER_RUNNING in log_data and
                   DEVDRIVER_CRASHED in log_data and
                   DEVDRIVER_RESTARTED in log_data):

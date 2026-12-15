@@ -235,17 +235,19 @@ files. The service runs with the default unprivileged user credentials.
   cache clean, and each driver resets it to 0 when it initializes a fresh ring
   (so a reincarnated instance never inherits a stale crash request from a
   reused sbuf page).
-- Add a `drvcrash` kernel task that proves the full cycle per driver: it waits
-  for boot to stabilize (all drivers ready, netboot pings done, bkfs_init
-  complete — so it never arms blkd while the kernel is still reading the disk
-  through it), lets the early smoke checks settle, then arms
-  netd/blkd/inputd/gpud one at a time and waits
-  for the Reincarnation Supervisor to reincarnate each with an advanced
-  instance generation and a freshly registered ring. Because a restarted driver
-  must re-fetch its write-once control block, re-map the BAR and re-allocate +
+- Add a `drvcrash` user program that proves the full cycle per driver: the
+  smoke harness runs it as the final boot step (after the guest security test
+  and SMP stress, which must finish first because the guest test uses blkd).
+  It arms netd/blkd/inputd/gpud to self-fault at once through
+  `SYS_DRV_CRASH_ARM` (77), then polls `SYS_DRV_CRASH_POLL` (78) until each has
+  been reincarnated by the Reincarnation Supervisor with an advanced instance
+  generation and a freshly registered ring. Because a restarted driver must
+  re-fetch its write-once control block, re-map the BAR and re-allocate +
   re-register a fresh ring, reaching "ready" again is a runtime proof it was
   re-granted exactly the bounded authority it needs (no escalation is asserted
-  separately by the host svc-reincarnate tests).
+  separately by the host svc-reincarnate tests). Arming from user space after
+  boot is deterministic: it can never race bkfs_init (blkd) or the boot-time
+  network pings (netd), unlike a boot-time kernel task.
 - Smoke gates: `BRAINIX_DRV_CRASH_OK` (`_FAIL` = hard exit 16) now requires all
   four drivers to survive a deliberate fault and be reincarnated (gen 2) with
   unchanged authority, alongside the existing `uartd` pilot.

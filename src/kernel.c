@@ -964,18 +964,6 @@ static void gui_task(void) {
     }
 }
 
-// Set once netboot_task has finished its boot-time pings. The crash-test task
-// waits for this so it never arms a driver while the boot-time network sanity
-// check is still in flight (which would make the crash/restart timing racy).
-static volatile int g_netboot_pings_done = 0;
-
-// Set once blkboot_task has finished its bkfs_init/format (mount, format or
-// incompatible). The crash-test task waits for this so it never arms blkd to
-// self-fault while the kernel is still reading the disk through blkd (a crash
-// mid-initialization would corrupt the bkfs_init result and, on a fresh disk,
-// make BKFS report "incompatible" instead of formatting).
-static volatile int g_bkfs_init_done = 0;
-
 // Network bring-up, deferred to a kernel task because it needs the EL0 netd
 // driver to be running: netd probes the virtio-net device and registers the
 // frame channel (SYS_NET_RING_REGISTER) before the kernel stack can send/receive
@@ -1026,7 +1014,6 @@ static void netboot_task(void) {
         uart_puts(r ? " OK\n" : " TIMEOUT\n");
     }
     net_enable_polling();
-    g_netboot_pings_done = 1;
 
     for (;;) yield_kernel();
 }
@@ -1069,119 +1056,7 @@ static void blkboot_task(void) {
     } else {
         uart_puts("  [bkfs] incompatible or migration failed; not formatting\n");
     }
-    g_bkfs_init_done = 1;
     uart_puts("  [blkboot] disk ready\n");
-    for (;;) yield_kernel();
-}
-
-// ---------------------------------------------------------------------------
-// Per-driver crash/reincarnation gate.
-//
-// The supervisor restart path is shared (service_register + service_poll), but
-// the Roadmap 1.0 gate requires each EL0 device driver to *independently* prove
-// start -> work -> crash -> reincarnation -> same authority. uartd self-faults
-// on its first interrupt during boot (DEVDRIVER_CRASHED/RESTARTED); the other
-// four cannot fault during boot because boot needs them up, so this task arms
-// each one after boot is stable (all drivers ready, boot-time pings done, and
-// the early smoke checks — guest security test, SMP stress — have settled), then
-// verifies the supervisor reincarnates it with a fresh ring and an advanced
-// instance generation. Bounded waits throughout: any stall prints a FAIL marker
-// instead of hanging boot.
-//
-// "Same rights" is proven two ways: the host svc-reincarnate tests assert the
-// restarted instance has exactly the registered authority (no escalation), and
-// here the reincarnated driver must re-fetch its write-once control block,
-// re-map the BAR, re-allocate and re-register a fresh ring — which it can only
-// do with the same bounded MMIO/SBUF authority, so reaching "ready" again is a
-// runtime proof it was re-granted at least the authority it needs.
-// ---------------------------------------------------------------------------
-#define DRVCRASH_SETTLE_TICKS (60 * 8)   // ~8s after the last boot activity
-
-static int drvcrash_wait_stable(void) {
-    // Bounded wait for boot stability: the netboot pings are done, blkboot has
-    // finished using blkd for bkfs_init/format, and every EL0 driver has
-    // registered its ring. Gating on g_bkfs_init_done is what stops the crash
-    // test from arming blkd while the kernel is still reading the disk through
-    // it (a crash mid-init corrupts the bkfs_init result).
-    for (int i = 0; i < 400000; i++) {
-        if (g_netboot_pings_done && g_bkfs_init_done && blkd_ready() &&
-            gpu_ready() && inputd_ready() && vnet_ready())
-            return 1;
-        yield_kernel();
-    }
-    return 0;
-}
-
-static void drvcrash_wait_ticks(uint32_t n) {
-    uint32_t start = tick_count;
-    while ((int32_t)(tick_count - start) < (int32_t)n) yield_kernel();
-}
-
-// Arm one driver to self-fault, then wait for the supervisor to reincarnate it
-// (generation advances past gen0) and for the new instance to register a fresh
-// ring (ready()). Returns 1 on success, 0 on timeout/failure.
-static int drvcrash_verify(const char *name, int (*arm)(void),
-                           int (*ready)(void)) {
-    uint64_t gen0 = service_gen_for_name(name);
-    if (gen0 == 0) {
-        uart_puts("  [drvcrash] "); uart_puts(name);
-        uart_puts(" not registered\n");
-        return 0;
-    }
-    if (!ready()) {
-        uart_puts("  [drvcrash] "); uart_puts(name);
-        uart_puts(" not ready before crash\n");
-        return 0;
-    }
-    if (!arm()) {
-        uart_puts("  [drvcrash] "); uart_puts(name);
-        uart_puts(" arm failed (no ring)\n");
-        return 0;
-    }
-    // Wait for generation advance AND a fresh ready ring. The old ring is
-    // detached in service_on_task_exit *before* the supervisor claims/advances
-    // the generation, so gen > gen0 implies the old ring is gone and a new
-    // instance is on its way — ready() only turns true once that instance has
-    // re-mapped the BAR and re-registered its fresh ring with the same rights.
-    for (int i = 0; i < 400000; i++) {
-        if (service_gen_for_name(name) > gen0 && ready()) {
-            uart_puts("  [drvcrash] "); uart_puts(name);
-            uart_puts(" reincarnated (gen ");
-            uart_putu(service_gen_for_name(name));
-            uart_puts(")\n");
-            return 1;
-        }
-        yield_kernel();
-    }
-    uart_puts("  [drvcrash] "); uart_puts(name);
-    uart_puts(" restart timeout\n");
-    return 0;
-}
-
-static void drvcrash_task(void) {
-    uart_puts("  [drvcrash] waiting for stable boot...\n");
-    if (!drvcrash_wait_stable()) {
-        uart_puts("BRAINIX_DRV_CRASH_FAIL: drivers never became ready\n");
-        for (;;) yield_kernel();
-    }
-    // Let the early smoke checks (guest security test, SMP stress) finish so a
-    // crash/restart never races an in-flight BKFS or network operation.
-    drvcrash_wait_ticks(DRVCRASH_SETTLE_TICKS);
-    uart_puts("  [drvcrash] arming drivers (fault isolation)...\n");
-
-    int ok = 1;
-    ok &= drvcrash_verify("netd",   vnet_crash_test,  vnet_ready);
-    ok &= drvcrash_verify("blkd",   blkd_crash_test,  blkd_ready);
-    ok &= drvcrash_verify("inputd", inputd_crash_test, inputd_ready);
-    ok &= drvcrash_verify("gpud",   gpud_crash_test,  gpu_ready);
-
-    if (ok) {
-        uart_puts("  [drvcrash] all four drivers fault-isolated and "
-                  "reincarnated with bounded authority\n");
-        uart_puts("BRAINIX_DRV_CRASH_OK\n");
-    } else {
-        uart_puts("BRAINIX_DRV_CRASH_FAIL: a driver did not reincarnate\n");
-    }
     for (;;) yield_kernel();
 }
 
@@ -1903,7 +1778,6 @@ void kernel_main(uint64_t dtb) {
     if (gpud_task) sched_add(gpud_task);
     sched_add(task_create("netboot", netboot_task));
     sched_add(task_create("blkboot", blkboot_task));
-    sched_add(task_create("drvcrash", drvcrash_task));
     sched_add(ue);
     if (ue && !sched_set_reaper(ue)) panic("failed to register init reaper");
 //     sched_add(uf);
