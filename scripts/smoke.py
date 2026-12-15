@@ -200,35 +200,21 @@ def run_smoke(args, log_path, serial_socket_path):
                     return 4
                 smpstress_sent = True
 
-            if smpstress_sent and SMP_STRESS_OK in log_data:
-                # EL0 driver pilot: the first uartd instance must have run and
-                # faulted (proving kernel isolation) and the supervisor must have
-                # restarted it (proving reincarnation with bounded authority).
-                if not (DEVDRIVER_RUNNING in log_data and
-                        DEVDRIVER_CRASHED in log_data and
-                        DEVDRIVER_RESTARTED in log_data):
-                    print("SMOKE_FAIL: EL0_DRIVER_PILOT_INCOMPLETE "
-                          "(running={} crashed={} restarted={})".format(
-                              DEVDRIVER_RUNNING in log_data,
-                              DEVDRIVER_CRASHED in log_data,
-                              DEVDRIVER_RESTARTED in log_data),
-                          file=sys.stderr)
-                    return 11
-                # EL0 virtio-net driver: netd must have started and the netboot
-                # task must have brought the network up through the netd frame
-                # channel (at least one ping must have succeeded). This proves
-                # the kernel<->netd shared-ring data path end to end.
-                ping_ok = any(b"[net] ping #%d OK" % (i + 1) in log_data
-                              for i in range(3))
-                if not (NETD_RUNNING in log_data and NETBOOT_UP in log_data
-                        and ping_ok):
-                    print("SMOKE_FAIL: NETD_PILOT_INCOMPLETE "
-                          "(running={} network_up={} ping_ok={})".format(
-                              NETD_RUNNING in log_data,
-                              NETBOOT_UP in log_data,
-                              ping_ok),
-                          file=sys.stderr)
-                    return 12
+            # EL0 driver pilot: the first uartd instance must have run and
+            # faulted (proving kernel isolation) and the supervisor must have
+            # restarted it (proving reincarnation with bounded authority). The
+            # restart is asynchronous, so wait for every marker until the
+            # deadline instead of sampling them once. The EL0 virtio-net driver
+            # (netd) must also have started and brought the network up through
+            # its shared ring (at least one ping).
+            ping_ok = any(b"[net] ping #%d OK" % (i + 1) in log_data
+                          for i in range(3))
+            if (smpstress_sent and SMP_STRESS_OK in log_data and
+                    DEVDRIVER_RUNNING in log_data and
+                    DEVDRIVER_CRASHED in log_data and
+                    DEVDRIVER_RESTARTED in log_data and
+                    NETD_RUNNING in log_data and NETBOOT_UP in log_data and
+                    ping_ok):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
