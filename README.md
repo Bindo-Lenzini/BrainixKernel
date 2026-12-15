@@ -224,6 +224,27 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — SIMD alpha-blend (exact NEON constant-alpha run blend)
+
+`fb_blend_rect` — the semi-transparent panel/overlay path (backdrop tint,
+start-menu shadow, separators, highlight lines) — was still a scalar per-pixel
+blend after the NEON fill/copy. It now uses a NEON constant-alpha run blend
+(`fb_blend_run_neon`) that processes 2 pixels (8 channels) per iteration.
+
+The blend is bit-exact with `mix_u32`: per R/G/B channel
+`out = (c*a + d*(255-a))/255`, with the alpha byte forced to 0xFF (mix_u32
+never blends alpha). The division by 255 uses the exact magic
+`(num * 0x8081) >> 23`, valid for `num <= 130050` (the maximum `c*a + d*inv`,
+whose product with 0x8081 is 4,278,258,850 < 2^32). A scalar tail handles the
+odd final pixel, and a scalar fallback is kept for non-AArch64 host builds.
+
+`fb_test` gained a bit-exactness check that blends boundary channel/alpha/dst
+values (0/1/2/126/127/128/253/254/255) for each of R/G/B and verifies the
+result and the forced 0xFF alpha — the existing fuzz storm only checked bounds,
+so an off-by-one in the NEON `/255` would otherwise slip through.
+
+Validated: clean build, host tests 638 PASS/0 FAIL, smoke OK x2.
+
 ### 2026-12-15 — NEON/SIMD foundation: enable FP, SIMD pixel fill/copy
 
 The kernel and userland were both compiled `-mgeneral-regs-only` with no

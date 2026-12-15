@@ -207,6 +207,38 @@ int main(void) {
     check(guards_intact(), "absurd rectangles stay in bounds");
     check(fb_clip_active() == 0, "clip inactive outside a scope");
 
+    // Exact alpha-blend: fb_blend_rect must match (c*a + d*(255-a))/255 per
+    // R/G/B channel, with the alpha byte forced to 0xFF. Exercises boundary
+    // channel/alpha values that stress the division-by-255 boundary (the
+    // fb_test fuzz storm only checks bounds, so an off-by-one in the NEON
+    // blend would otherwise go unnoticed).
+    {
+        uint32_t cv[] = { 0, 1, 2, 126, 127, 128, 253, 254, 255 };
+        uint32_t av[] = { 0, 1, 2, 63, 127, 128, 200, 253, 254, 255 };
+        uint32_t dv[] = { 0, 1, 2, 126, 127, 128, 253, 254, 255 };
+        int blend_ok = 1;
+        for (int ci = 0; ci < 9 && blend_ok; ci++) {
+            for (int ai = 0; ai < 10 && blend_ok; ai++) {
+                for (int di = 0; di < 9 && blend_ok; di++) {
+                    uint32_t c = cv[ci], a = av[ai], d = dv[di];
+                    uint32_t inv = 255 - a;
+                    for (int ch = 0; ch < 3 && blend_ok; ch++) {
+                        uint32_t shift = (uint32_t)(ch * 8);
+                        uint32_t color = 0xFF000000u | (c << shift);
+                        uint32_t dst   = 0xFF000000u | (d << shift);
+                        fb_fill_rect(0, 0, 1, 1, dst);
+                        fb_blend_rect(0, 0, 1, 1, color, a);
+                        uint32_t got = fb_getpixel(0, 0);
+                        uint32_t exp = (c * a + d * inv) / 255;
+                        if (((got >> shift) & 0xFF) != exp) blend_ok = 0;
+                        if (((got >> 24) & 0xFF) != 0xFF) blend_ok = 0;
+                    }
+                }
+            }
+        }
+        check(blend_ok, "fb_blend_rect exact (all channels, boundary alphas)");
+    }
+
     // Clip stack depth: exactly FB_CLIP_STACK levels are honoured, and popping
     // them restores the outer state. Extra pushes are dropped, not corrupting.
     clear_screen(0xFF000000);

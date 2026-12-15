@@ -699,6 +699,49 @@ void fb_fill_circle_aa(int cx, int cy, int r, uint32_t color) {
 // ============================================================
 // Обычные (не-AA) заливки
 // ============================================================
+#if defined(__aarch64__)
+// NEON constant-alpha run blend, bit-exact with mix_u32: for each of the
+// R/G/B channels, out = (c*a + d*(255-a))/255, and the alpha byte is forced
+// to 0xFF (mix_u32 never blends alpha). The division by 255 is done with the
+// exact magic `(num * 0x8081) >> 23`, valid for num <= 130050 (max product
+// 4,278,258,850 < 2^32). Two pixels (8 channels) per iteration, scalar tail.
+static void fb_blend_run_neon(uint32_t *dst, int n, uint32_t color, uint32_t alpha) {
+    uint32_t inv = 255 - alpha;
+    uint8x8_t c8 = vdup_n_u8(0);
+    c8 = vset_lane_u8(color & 0xFF, c8, 0);
+    c8 = vset_lane_u8((color >> 8) & 0xFF, c8, 1);
+    c8 = vset_lane_u8((color >> 16) & 0xFF, c8, 2);
+    c8 = vset_lane_u8((color >> 24) & 0xFF, c8, 3);
+    c8 = vset_lane_u8(color & 0xFF, c8, 4);
+    c8 = vset_lane_u8((color >> 8) & 0xFF, c8, 5);
+    c8 = vset_lane_u8((color >> 16) & 0xFF, c8, 6);
+    c8 = vset_lane_u8((color >> 24) & 0xFF, c8, 7);
+    uint16x8_t c16 = vmovl_u8(c8);
+    uint32x4_t ca_lo = vmulq_u32(vmovl_u16(vget_low_u16(c16)),
+                                 vmovl_u16(vget_low_u16(vdupq_n_u16((uint16_t)alpha))));
+    uint32x4_t ca_hi = vmulq_u32(vmovl_u16(vget_high_u16(c16)),
+                                 vmovl_u16(vget_high_u16(vdupq_n_u16((uint16_t)alpha))));
+    uint32x4_t inv_lo = vmovl_u16(vget_low_u16(vdupq_n_u16((uint16_t)inv)));
+    uint32x4_t inv_hi = vmovl_u16(vget_high_u16(vdupq_n_u16((uint16_t)inv)));
+    uint32x4_t magic = vdupq_n_u32(0x8081u);
+    int i = 0;
+    for (; i + 2 <= n; i += 2) {
+        uint8x8_t d8 = vld1_u8((const uint8_t *)(dst + i));
+        uint16x8_t d16 = vmovl_u8(d8);
+        uint32x4_t num_lo = vaddq_u32(ca_lo, vmulq_u32(vmovl_u16(vget_low_u16(d16)), inv_lo));
+        uint32x4_t num_hi = vaddq_u32(ca_hi, vmulq_u32(vmovl_u16(vget_high_u16(d16)), inv_hi));
+        uint32x4_t out_lo = vshrq_n_u32(vmulq_u32(num_lo, magic), 23);
+        uint32x4_t out_hi = vshrq_n_u32(vmulq_u32(num_hi, magic), 23);
+        uint16x8_t out16 = vcombine_u16(vmovn_u32(out_lo), vmovn_u32(out_hi));
+        uint8x8_t out8 = vmovn_u16(out16);
+        out8 = vset_lane_u8(0xFF, out8, 3);   // alpha byte, pixel 1
+        out8 = vset_lane_u8(0xFF, out8, 7);   // alpha byte, pixel 2
+        vst1_u8((uint8_t *)(dst + i), out8);
+    }
+    for (; i < n; i++) dst[i] = mix_u32(color, dst[i], alpha);
+}
+#endif
+
 void fb_blend_rect(int x, int y, int w, int h, uint32_t color, uint32_t alpha) {
     if (!g_base || alpha == 0 || w <= 0 || h <= 0) return;
     fb_mark_dirty(x, y, w, h);
@@ -716,8 +759,12 @@ void fb_blend_rect(int x, int y, int w, int h, uint32_t color, uint32_t alpha) {
     } else {
         for (int yy = y0; yy < y1; yy++) {
             uint32_t *row = g_base + (uint32_t)yy * g_stride_phys;
+#if defined(__aarch64__)
+            fb_blend_run_neon(row + x0, x1 - x0, color, alpha);
+#else
             for (int xx = x0; xx < x1; xx++)
                 row[xx] = mix_u32(color, row[xx], alpha);
+#endif
         }
     }
     g_dirty = 1;
