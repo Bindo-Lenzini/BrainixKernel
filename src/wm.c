@@ -280,6 +280,13 @@ static int z_order_next(int prev_z, int *out_idx) {
     return best_z;
 }
 
+// When a backing-store drag is active, the dragged window's content is skipped
+// during wm_draw_all (it is blitted from the cache afterwards); its frame and
+// soft shadow are still drawn so they follow the window. Set to -1 to restore
+// normal content drawing.
+static int g_skip_content_idx = -1;
+void wm_set_skip_content(int idx) { g_skip_content_idx = idx; }
+
 void wm_draw_all(wm_draw_content_fn draw_content) {
     int prev_z = -1, idx = -1;
     for (int k = 0; k < g_count; k++) {
@@ -293,7 +300,8 @@ void wm_draw_all(wm_draw_content_fn draw_content) {
         int cy = w->y + TITLEBAR_H + 4;
         int cw = w->w - 8;
         int ch = w->h - TITLEBAR_H - 8;
-        if (draw_content) draw_content(w->type, cx, cy, cw, ch);
+        if (draw_content && idx != g_skip_content_idx)
+            draw_content(w->type, cx, cy, cw, ch);
         draw_resize_handle(w);
     }
 }

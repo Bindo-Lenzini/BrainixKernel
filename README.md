@@ -224,6 +224,28 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — Smooth backing-store window drag (BKOS userland)
+
+- Replace the per-mouse-move full window re-render with a backing-store drag:
+  when a titlebar drag starts the window's rendered appearance (frame + content
+  at physical framebuffer resolution) is captured once into a size-capped
+  contiguous buffer, then each mouse-move redraws only the scene over the
+  old/new union **without** the dragged window's content (its frame and soft
+  shadow are cheap fills and still follow it), blits the cached appearance to
+  the new position, and re-draws the cursor. The expensive terminal glyph
+  re-render that ran on every move — the main jank source — is gone.
+- Mechanics: `drag_capture_store()` (phys_alloc_pages, capped at 16 MB; falls
+  back to the old full-union redraw for off-screen or oversized windows),
+  `drag_release_store()` (frees on mouse-up), `drag_scene_redraw()` (union
+  redraw). `redraw_damage()` gains a `g_suspend_cursor` flag so the drag loop
+  controls the cursor itself; `wm_draw_all()` gains `wm_set_skip_content()` so
+  the dragged window's content is skipped during the scene redraw. New
+  `fb_blit_pixels()` is a clip-safe raw blit (unlike `fb_put_pixels`, which
+  refuses out-of-bounds writes and would drop the window at the screen edge).
+- Headless validation: a kernel-side selftest captured the KSH window's 6 MB
+  store and moved it 5× through the backing-store path with no crash and the
+  kernel responsive afterwards.
+
 ### 2026-12-15 — Per-driver crash/reincarnation gate (EL0 drivers)
 
 - Give every EL0 driver a supervisor crash-test hook: `netd`, `blkd`, `inputd`

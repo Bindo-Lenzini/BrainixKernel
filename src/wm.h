@@ -58,6 +58,7 @@ int  wm_is_minimized_any(wnd_type_t type);
 
 typedef void (*wm_draw_content_fn)(wnd_type_t type, int cx, int cy, int cw, int ch);
 void wm_draw_all(wm_draw_content_fn draw_content);
+void wm_set_skip_content(int idx);   // -1 draws all content
 
 void wm_set_title(int idx, const char *title);
 

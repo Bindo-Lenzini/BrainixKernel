@@ -272,6 +272,78 @@ static int        g_drag_active = 0;
 static int        g_drag_win_id = -1;
 static int        g_drag_off_x = 0;
 static int        g_drag_off_y = 0;
+// Backing store for a smooth window drag: the window's rendered appearance
+// (frame + content, at physical framebuffer resolution) is captured once when
+// the drag starts, then blitted to each new position so a drag never
+// re-renders the window content glyph-by-glyph. The vacated strip is redrawn
+// from the scene (desktop + windows underneath) instead.
+static uint32_t  *g_drag_buf = NULL;
+static uint64_t   g_drag_buf_bytes = 0;   // allocated bytes (PAGE_SIZE multiple)
+static int        g_drag_buf_w = 0;       // logical capture size
+static int        g_drag_buf_h = 0;
+
+// Free the drag backing store (keeps RAM free when not dragging). Safe to call
+// when no store is allocated.
+static void cursor_hide(void);
+static void cursor_show(void);
+static void drag_release_store(void) {
+    if (g_drag_buf) {
+        uint64_t npages = g_drag_buf_bytes / PAGE_SIZE;
+        for (uint64_t i = 0; i < npages; i++)
+            phys_free_page((void *)((uint64_t)g_drag_buf + i * PAGE_SIZE));
+        g_drag_buf = NULL;
+    }
+    g_drag_buf_bytes = 0;
+    g_drag_buf_w = 0;
+    g_drag_buf_h = 0;
+}
+
+// Capture the window's rendered appearance into the backing store. Falls back
+// to a NULL store (the caller then uses the full-union redraw path) when the
+// window is not fully on-screen or too large to back.
+static void drag_capture_store(wnd_t *w) {
+    if (!w || !w->visible || w->w <= 0 || w->h <= 0) return;
+    if (w->x < 0 || w->y < 0 ||
+        w->x + w->w > (int)fb_width() || w->y + w->h > (int)fb_height())
+        return;   // not fully on-screen: no backing store this drag
+    uint64_t nbytes = (uint64_t)w->w * w->h * FB_SCALE * FB_SCALE * 4;
+    uint64_t npages = (nbytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (npages == 0) return;
+    if (g_drag_buf && g_drag_buf_bytes < nbytes) drag_release_store();
+    if (!g_drag_buf) {
+        if (npages > 4096) return;   // >16 MB: too big to back, fall back
+        g_drag_buf = (uint32_t *)phys_alloc_pages(npages);
+        if (!g_drag_buf) return;
+        g_drag_buf_bytes = npages * PAGE_SIZE;
+    }
+    g_drag_buf_w = w->w;
+    g_drag_buf_h = w->h;
+    cursor_hide();
+    fb_get_pixels(w->x, w->y, w->w, w->h, g_drag_buf);
+    cursor_show();
+}
+
+// While a backing-store drag is in progress, redraw_damage() suspends cursor
+// toggling (the drag loop hides the cursor once and re-shows it after the
+// backing-store blit) and wm_draw_all() skips the dragged window's content
+// (draw_content) so the expensive glyph re-render never happens per mouse-move
+// — the cached appearance is blitted instead.
+static int g_suspend_cursor = 0;
+
+// Redraw the scene over the union of the window's old and new rectangles
+// (expanded by a shadow margin), WITHOUT the dragged window's content and
+// WITHOUT touching the cursor. The dragged window's frame + soft shadow are
+// still drawn (they are cheap fills) at the new position, so the shadow follows
+// the window; the content is re-applied by the backing-store blit that the
+// caller performs afterwards.
+static void redraw_damage(int x0, int y0, int x1, int y1);
+static void drag_scene_redraw(int ox, int oy, int ow, int oh, int nx, int ny) {
+    int x0 = ox < nx ? ox : nx;
+    int y0 = oy < ny ? oy : ny;
+    int x1 = (ox + ow) > (nx + ow) ? (ox + ow) : (nx + ow);
+    int y1 = (oy + oh) > (ny + oh) ? (oy + oh) : (ny + oh);
+    redraw_damage(x0 - 14, y0 - 14, x1 + 14, y1 + 14);
+}
 
 
 static int        g_resize_active = 0;
@@ -380,13 +452,13 @@ static void full_redraw(void) {
 
 static void redraw_damage(int x0, int y0, int x1, int y1) {
     if (x1 <= x0 || y1 <= y0) return;
-    cursor_hide();
+    if (!g_suspend_cursor) cursor_hide();
     fb_set_clip(x0, y0, x1 - x0, y1 - y0);
     draw_desktop();
     wm_draw_all(draw_content);
     startmenu_draw(g_mouse_x, g_mouse_y);
     fb_reset_clip();
-    cursor_show();
+    if (!g_suspend_cursor) cursor_show();
 }
 
 static void redraw_focused_content(void) {
@@ -456,13 +528,32 @@ static void ui_handle_mouse(void) {
             if (new_y > max_y) new_y = max_y;
             if (new_x != w->x || new_y != w->y) {
                 w->x = new_x; w->y = new_y;
-                int x0 = ox < new_x ? ox : new_x;
-                int y0 = oy < new_y ? oy : new_y;
-                int x1 = (ox + ow) > (new_x + w->w) ? (ox + ow) : (new_x + w->w);
-                int y1 = (oy + oh) > (new_y + w->h) ? (oy + oh) : (new_y + w->h);
-                cursor_hide();
                 g_mouse_x = nx; g_mouse_y = ny;
-                redraw_damage(x0 - 16, y0 - 16, x1 + 16, y1 + 16);
+                if (g_drag_buf && g_drag_buf_w == ow && g_drag_buf_h == oh) {
+                    // Backing-store drag. The expensive part of the old path was
+                    // re-rendering the window content (terminal glyphs) on every
+                    // mouse-move. Instead: redraw the scene over the old/new
+                    // union WITHOUT the dragged window's content (its frame and
+                    // shadow are cheap fills and still follow the window), then
+                    // blit the cached appearance on top and re-draw the cursor.
+                    cursor_hide();
+                    g_suspend_cursor = 1;
+                    wm_set_skip_content(g_drag_win_id);
+                    drag_scene_redraw(ox, oy, ow, oh, new_x, new_y);
+                    wm_set_skip_content(-1);
+                    g_suspend_cursor = 0;
+                    fb_blit_pixels(new_x, new_y, ow, oh, g_drag_buf);
+                    cursor_show();
+                } else {
+                    // No store (window off-screen / too big / alloc failed):
+                    // full-union redraw as before.
+                    cursor_hide();
+                    int x0 = ox < new_x ? ox : new_x;
+                    int y0 = oy < new_y ? oy : new_y;
+                    int x1 = (ox + ow) > (new_x + w->w) ? (ox + ow) : (new_x + w->w);
+                    int y1 = (oy + oh) > (new_y + w->h) ? (oy + oh) : (new_y + w->h);
+                    redraw_damage(x0 - 16, y0 - 16, x1 + 16, y1 + 16);
+                }
                 fb_flush_dirty();
                 return;
             }
@@ -740,6 +831,7 @@ static void gui_frame(void) {
                         g_drag_off_y = cy - w->y;
                     }
                     full_redraw(); cursor_show();
+                    if (w) drag_capture_store(w);
                 } else if (content_id >= 0) {
                     wnd_t *w = wm_get(content_id);
                     wm_raise(content_id);
@@ -791,8 +883,13 @@ static void gui_frame(void) {
 
     if (!mouse_left_down()) {
         int was_moving = g_drag_active || g_resize_active;
+        if (g_drag_active) drag_release_store();
         g_drag_active = 0; g_drag_win_id = -1;
         g_resize_active = 0; g_resize_win_id = -1;
+        // Defensive reset: a drag should never leave these set, but if it did
+        // (e.g. a move was interrupted), clear them so the next redraw is normal.
+        g_suspend_cursor = 0;
+        wm_set_skip_content(-1);
         if (was_moving) full_redraw();
     }
     ui_handle_mouse();

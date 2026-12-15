@@ -871,6 +871,35 @@ void fb_put_pixels(int x, int y, int w, int h, const uint32_t *in) {
     fb_mark_dirty(x, y, w, h);
 }
 
+// Clip-safe raw pixel blit: copies the w*h logical pixels (w*FB_SCALE ×
+// h*FB_SCALE physical, as captured by fb_get_pixels) to (x, y), clipping to the
+// screen. Unlike fb_put_pixels — which refuses to write if *any* part is out of
+// bounds and would make a window vanish at the screen edge — this writes the
+// in-bounds portion, so a window dragged partially off-screen stays visible.
+void fb_blit_pixels(int x, int y, int w, int h, const uint32_t *in) {
+    if (!g_base || !in || w <= 0 || h <= 0) return;
+    int px = x * FB_SCALE;
+    int py = y * FB_SCALE;
+    int pw = w * FB_SCALE;
+    int ph = h * FB_SCALE;
+    // Source window (in physical pixels) clipped to the screen.
+    int sx0 = 0, sy0 = 0;
+    int sx1 = pw, sy1 = ph;
+    if (px < 0) sx0 = -px;
+    if (py < 0) sy0 = -py;
+    if (px + pw > (int)g_w_phys) sx1 = (int)g_w_phys - px;
+    if (py + ph > (int)g_h_phys) sy1 = (int)g_h_phys - py;
+    if (sx0 >= sx1 || sy0 >= sy1) return;
+    for (int j = sy0; j < sy1; j++) {
+        uint32_t *dst_row = g_base + (uint32_t)(py + j) * g_stride_phys + px;
+        const uint32_t *src_row = in + (uint64_t)j * pw;
+        for (int i = sx0; i < sx1; i++) dst_row[i] = src_row[i];
+    }
+    // Mark the in-bounds logical portion dirty.
+    fb_mark_dirty(x + sx0 / FB_SCALE, y + sy0 / FB_SCALE,
+                  (sx1 - sx0) / FB_SCALE, (sy1 - sy0) / FB_SCALE);
+}
+
 void fb_flush(void) {
     if (!g_ready) return;
     if (gpu_flush()) { g_dirty = 0; g_nrects = 0; }
