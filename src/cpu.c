@@ -151,6 +151,9 @@ void uaccess_end(void) {
 // on the boot CPU and on every secondary CPU, before any kernel code executes
 // an FP instruction. Only fb.c uses NEON (SIMD pixel primitives, task context
 // only); userland is compiled -mgeneral-regs-only and never touches FP.
+// Kernel-only: cpu.c is also compiled for x86 host tests, where CPACR_EL1
+// does not exist.
+#ifndef CPU_HOST_TEST
 void cpu_enable_fp(void) {
     uint64_t cpacr;
     __asm__ volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
@@ -158,3 +161,4 @@ void cpu_enable_fp(void) {
     __asm__ volatile("msr cpacr_el1, %0" :: "r"(cpacr));
     __asm__ volatile("isb");
 }
+#endif
