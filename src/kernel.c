@@ -447,10 +447,14 @@ static void ui_handle_mouse(void) {
             int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
             int new_x = nx - g_drag_off_x;
             int new_y = ny - g_drag_off_y;
+            int max_x = (int)fb_width()  - w->w;
+            int max_y = (int)fb_height() - w->h;
+            if (max_x < 0) max_x = 0;   // window wider than the screen
+            if (max_y < 0) max_y = 0;   // window taller than the screen
             if (new_x < 0) new_x = 0;
             if (new_y < 0) new_y = 0;
-            if (new_x > (int)fb_width()  - w->w) new_x = (int)fb_width()  - w->w;
-            if (new_y > (int)fb_height() - w->h) new_y = (int)fb_height() - w->h;
+            if (new_x > max_x) new_x = max_x;
+            if (new_y > max_y) new_y = max_y;
             if (new_x != w->x || new_y != w->y) {
                 w->x = new_x; w->y = new_y;
                 int x0 = ox < new_x ? ox : new_x;

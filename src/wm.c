@@ -69,6 +69,18 @@ void wm_init(void) {
 
 int wm_create(wnd_type_t type, int x, int y, int w, int h, const char *title) {
     if (g_count >= WM_MAX) return -1;
+    // Clamp the requested geometry to the live screen so a window opened on a
+    // display smaller than the layout assumes still has its title bar on
+    // screen and stays reachable. On 1280x800 this is a no-op.
+    int scr_w = (int)fb_width(), scr_h = (int)fb_height();
+    if (w > scr_w) w = scr_w;
+    if (h > scr_h - WM_TOPBAR_H) h = scr_h - WM_TOPBAR_H;
+    if (w < MIN_W) w = MIN_W;
+    if (h < MIN_H) h = MIN_H;
+    if (x > scr_w - w) x = scr_w - w;
+    if (y > scr_h - h) y = scr_h - h;
+    if (x < 0) x = 0;
+    if (y < WM_TOPBAR_H) y = WM_TOPBAR_H;
     int idx = g_count++;
     g_wnd[idx].type = type;
     g_wnd[idx].x = x; g_wnd[idx].y = y;
@@ -135,16 +147,25 @@ int wm_is_minimized_any(wnd_type_t type) {
 }
 void wm_set_size(int idx, int w, int h) {
     if (idx < 0 || idx >= g_count) return;
-    if (g_wnd[idx].maximized) return;
-    int max_w = (int)fb_width()  - g_wnd[idx].x;
-    int max_h = (int)fb_height() - g_wnd[idx].y - 2;
+    wnd_t *win = &g_wnd[idx];
+    if (win->maximized) return;
+    int scr_w = (int)fb_width(), scr_h = (int)fb_height();
+    // Keep the window's top-left corner on screen before computing the resize
+    // ceiling; otherwise the ceiling goes negative for a window dragged past
+    // the edge and the new size collapses to MIN_W/MIN_H at an off-screen x.
+    if (win->x > scr_w - MIN_W) win->x = scr_w - MIN_W;
+    if (win->x < 0) win->x = 0;
+    if (win->y > scr_h - (TITLEBAR_H + 40)) win->y = scr_h - (TITLEBAR_H + 40);
+    if (win->y < 0) win->y = 0;
+    int max_w = scr_w - win->x;
+    int max_h = scr_h - win->y - 2;
     if (w > max_w) w = max_w;
     if (h > max_h) h = max_h;
     if (w < MIN_W) w = MIN_W;
     if (h < MIN_H) h = MIN_H;
     if (h < TITLEBAR_H + 40) h = TITLEBAR_H + 40;
-    g_wnd[idx].w = w;
-    g_wnd[idx].h = h;
+    win->w = w;
+    win->h = h;
 }
 void wm_minimize(int idx) {
     if (idx < 0 || idx >= g_count) return;
@@ -158,14 +179,19 @@ void wm_maximize_toggle(int idx) {
     if (!w->maximized) {
         w->saved_x = w->x; w->saved_y = w->y;
         w->saved_w = w->w; w->saved_h = w->h;
+        int mh = (int)fb_height() - WM_TOPBAR_H - WM_DOCK_H - 12 - 8;
+        if (mh < MIN_H) mh = MIN_H;
         w->x = 0; w->y = WM_TOPBAR_H;
         w->w = (int)fb_width();
-        w->h = (int)fb_height() - WM_TOPBAR_H - WM_DOCK_H - 12 - 8;
+        w->h = mh;
         w->maximized = 1;
     } else {
+        // Restore the pre-maximize geometry, clamped in case the display
+        // changed size while the window was maximized.
         w->x = w->saved_x; w->y = w->saved_y;
         w->w = w->saved_w; w->h = w->saved_h;
         w->maximized = 0;
+        wm_set_size(idx, w->w, w->h);
     }
 }
 
