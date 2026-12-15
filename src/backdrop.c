@@ -6,17 +6,20 @@
 #include "fb.h"
 #include "physmem.h"
 
-#define SCR_W 1280
-#define SCR_H 800
-
 // Радиус размытия. Больше = мягче и «дороже».
 #define BLUR_RADIUS 14
 // Сколько раз прогнать (1 = box, 2 = приближение Гаусса).
 #define BLUR_PASSES 2
 
+// The blur buffers are sized from the live framebuffer, so a smaller display
+// (e.g. 1024x768) does not capture black rows beyond its height, and a wider
+// one is covered instead of leaving the right edge unfrosted.
+static int g_w = 0;              // logical width of the blur buffers
+static int g_h = 0;              // logical height of the blur buffers
 static uint32_t *g_src   = 0;    // снимок обоев (исходный)
 static uint32_t *g_tmp   = 0;    // промежуточный буфер
 static uint32_t *g_blur  = 0;    // результат (размытый)
+static uint32_t *g_row   = 0;    // scratch row for frosted output
 static int       g_ready = 0;
 static int       g_dirty = 1;    // нужен ли пересчёт
 
@@ -116,11 +119,19 @@ static void box_blur_v(const uint32_t *src, uint32_t *dst,
 
 // ----------------------------------------------------------------------------
 void backdrop_init(void) {
-    uint64_t pages = ((uint64_t)SCR_W * SCR_H * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
+    int w = (int)fb_width();
+    int h = (int)fb_height();
+    if (w <= 0 || h <= 0) { g_ready = 0; g_dirty = 1; return; }
+    g_w = w;
+    g_h = h;
+    uint64_t pixels = (uint64_t)g_w * (uint64_t)g_h;
+    uint64_t pages  = (pixels * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t row_pages = ((uint64_t)g_w * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
     g_src  = (uint32_t *)phys_alloc_pages(pages);
     g_tmp  = (uint32_t *)phys_alloc_pages(pages);
     g_blur = (uint32_t *)phys_alloc_pages(pages);
-    if (g_src && g_tmp && g_blur) g_ready = 1;
+    g_row  = (uint32_t *)phys_alloc_pages(row_pages);
+    g_ready = (g_src && g_tmp && g_blur && g_row) ? 1 : 0;
     g_dirty = 1;
 }
 
@@ -130,17 +141,17 @@ void backdrop_capture(void) {
     if (!g_ready || !g_dirty) return;
 
     // 1. Снимок обоев
-    for (int y = 0; y < SCR_H; y++) {
-        for (int x = 0; x < SCR_W; x++) {
-            g_src[(uint64_t)y * SCR_W + x] = fb_getpixel(x, y);
+    for (int y = 0; y < g_h; y++) {
+        for (int x = 0; x < g_w; x++) {
+            g_src[(uint64_t)y * (uint64_t)g_w + (uint64_t)x] = fb_getpixel(x, y);
         }
     }
 
     // 2. Размытие (2 прохода)
     uint32_t *in = g_src;
     for (int pass = 0; pass < BLUR_PASSES; pass++) {
-        box_blur_h(in, g_tmp, SCR_W, SCR_H, BLUR_RADIUS);
-        box_blur_v(g_tmp, g_blur, SCR_W, SCR_H, BLUR_RADIUS);
+        box_blur_h(in, g_tmp, g_w, g_h, BLUR_RADIUS);
+        box_blur_v(g_tmp, g_blur, g_w, g_h, BLUR_RADIUS);
         in = g_blur;
     }
 
@@ -150,19 +161,17 @@ void backdrop_capture(void) {
 // ----------------------------------------------------------------------------
 // Рисуем матовую панель
 // ----------------------------------------------------------------------------
-static uint32_t g_row[SCR_W];
-
 static void draw_frosted_row(int x, int y, int w,
                              uint32_t tint, uint32_t alpha)
 {
-    if (y < 0 || y >= SCR_H) return;
+    if (y < 0 || y >= g_h) return;
     int x0 = x;
     int x1 = x + w;
     if (x0 < 0) x0 = 0;
-    if (x1 > SCR_W) x1 = SCR_W;
+    if (x1 > g_w) x1 = g_w;
     if (x0 >= x1) return;
 
-    const uint32_t *src_row = g_blur + (uint64_t)y * SCR_W;
+    const uint32_t *src_row = g_blur + (uint64_t)y * (uint64_t)g_w;
     for (int xx = x0; xx < x1; xx++) {
         uint32_t bg = src_row[xx];
         g_row[xx - x0] = mix_u32(tint, bg, alpha);

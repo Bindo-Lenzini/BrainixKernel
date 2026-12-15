@@ -69,6 +69,7 @@ void fb_set_clip(int x, int y, int w, int h);
 void fb_reset_clip(void);
 void fb_push_clip(int x, int y, int w, int h);
 void fb_pop_clip(void);
+int  fb_clip_active(void);
 void fb_flush(void);
 void fb_flush_dirty(void);
 void fb_get_pixels(int x, int y, int w, int h, uint32_t *out);

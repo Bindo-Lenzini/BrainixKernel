@@ -50,6 +50,11 @@ void fb_set_clip(int x, int y, int w, int h) {
 }
 void fb_reset_clip(void) { g_clip_on = 0; g_clip_sp = 0; }
 
+// True while a clip is installed. Used by callers that must only sample the
+// framebuffer when the whole frame was just repainted (e.g. the backdrop
+// capture, which reads the live pixels).
+int fb_clip_active(void) { return g_clip_on; }
+
 void fb_push_clip(int x, int y, int w, int h) {
     if (g_clip_sp >= FB_CLIP_STACK) return;
 
@@ -83,6 +88,16 @@ void fb_pop_clip(void) {
     g_clip_on = s->on;
     g_clip_x0 = s->x0; g_clip_y0 = s->y0;
     g_clip_x1 = s->x1; g_clip_y1 = s->y1;
+}
+
+// Multiply a logical value by FB_SCALE with saturation. Window geometry is
+// clamped before it reaches fb, but a saturated multiply keeps a bogus
+// coordinate from overflowing int and wrapping into a "valid" rectangle.
+static inline int sat_scale(int64_t v) {
+    int64_t s = v * FB_SCALE;
+    if (s > 0x7FFFFFFF) return 0x7FFFFFFF;
+    if (s < -0x7FFFFFFF) return -0x7FFFFFFF;
+    return (int)s;
 }
 
 static int clip_phys(int *x0, int *y0, int *x1, int *y1) {
@@ -219,10 +234,10 @@ uint32_t fb_getpixel(int x, int y) {
 void fb_fill_rect(int x, int y, int w, int h, uint32_t color) {
     if (!g_base || w <= 0 || h <= 0) return;
     fb_mark_dirty(x, y, w, h);
-    int x0 = x * FB_SCALE;
-    int y0 = y * FB_SCALE;
-    int x1 = x0 + w * FB_SCALE;
-    int y1 = y0 + h * FB_SCALE;
+    int x0 = sat_scale(x);
+    int y0 = sat_scale(y);
+    int x1 = sat_scale((int64_t)x + w);
+    int y1 = sat_scale((int64_t)y + h);
     if (!clip_phys(&x0, &y0, &x1, &y1)) return;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = g_base + (uint32_t)yy * g_stride_phys;
@@ -247,10 +262,10 @@ void fb_fill_gradient_v(int x, int y, int w, int h, uint32_t top, uint32_t bot) 
 void fb_darken_rect(int x, int y, int w, int h, uint32_t factor) {
     if (!g_base) return;
     fb_mark_dirty(x, y, w, h);
-    int x0 = x * FB_SCALE;
-    int y0 = y * FB_SCALE;
-    int x1 = x0 + w * FB_SCALE;
-    int y1 = y0 + h * FB_SCALE;
+    int x0 = sat_scale(x);
+    int y0 = sat_scale(y);
+    int x1 = sat_scale((int64_t)x + w);
+    int y1 = sat_scale((int64_t)y + h);
     if (!clip_phys(&x0, &y0, &x1, &y1)) return;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = g_base + (uint32_t)yy * g_stride_phys;
@@ -640,10 +655,10 @@ void fb_fill_circle_aa(int cx, int cy, int r, uint32_t color) {
 void fb_blend_rect(int x, int y, int w, int h, uint32_t color, uint32_t alpha) {
     if (!g_base || alpha == 0 || w <= 0 || h <= 0) return;
     fb_mark_dirty(x, y, w, h);
-    int x0 = x * FB_SCALE;
-    int y0 = y * FB_SCALE;
-    int x1 = x0 + w * FB_SCALE;
-    int y1 = y0 + h * FB_SCALE;
+    int x0 = sat_scale(x);
+    int y0 = sat_scale(y);
+    int x1 = sat_scale((int64_t)x + w);
+    int y1 = sat_scale((int64_t)y + h);
     if (!clip_phys(&x0, &y0, &x1, &y1)) return;
 
     if (alpha >= 255) {
@@ -820,8 +835,7 @@ void fb_blit_rgb(int x, int y, int w, int h, const uint32_t *pixels) {
             uint32_t *dst = dst_row + (x0 * FB_SCALE);
             for (int i = 0; i < cols; i++) {
                 uint32_t c = src_row[i];
-                dst[0] = c;
-                dst[1] = c;
+                for (int k = 0; k < FB_SCALE; k++) dst[k] = c;
                 dst += FB_SCALE;
             }
         }
