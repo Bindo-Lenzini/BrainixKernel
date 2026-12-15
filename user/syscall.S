@@ -40,6 +40,10 @@
 .global dev_irq_count
 .global service_gen
 .global cap_find
+.global cap_derive
+.global cap_revoke
+.global cap_delete
+.global cap_rights
 .global dev_log
 .global net_ring_register
 .global net_ctrl_get
@@ -312,6 +316,26 @@ dev_irq_count:
 
 service_gen:
     mov x8, #65
+    svc #0
+    ret
+
+cap_derive:
+    mov x8, #44
+    svc #0
+    ret
+
+cap_revoke:
+    mov x8, #45
+    svc #0
+    ret
+
+cap_delete:
+    mov x8, #46
+    svc #0
+    ret
+
+cap_rights:
+    mov x8, #47
     svc #0
     ret
 

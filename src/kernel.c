@@ -1333,6 +1333,7 @@ void kernel_main(uint64_t dtb) {
     task_t *uartd_task = 0;
     task_t *netd_task = 0;
     task_t *blkd_task = 0;
+    task_t *captest_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1577,6 +1578,52 @@ void kernel_main(uint64_t dtb) {
             }
         }
 
+        // Runtime CSpace/revocation validation gate (captest). The kernel mints
+        // a benign CAP_TYPE_SERVICE capability (full rights) into captest's
+        // CSpace; captest then derives an attenuated child, proves derivation
+        // cannot escalate, revokes a subtree (cascade) and verifies the
+        // generation-tagged handles go stale — all through the user syscall
+        // interface. This is the user-visible half of the CSpace validation
+        // gates; the host cap tests cover the model in depth.
+        {
+            const initrd_file_t *captest_file = initrd_find("captest.elf");
+            if (captest_file) {
+                task_t *ct = task_create_from_elf(
+                    "captest", captest_file->data, captest_file->size);
+                if (!ct) {
+                    uart_puts("  [captest] task_create_from_elf failed\n");
+                } else {
+                    svc_authority_t ct_auth;
+                    ct_auth.cap_count = 1;
+                    ct_auth.caps[0].type = CAP_TYPE_SERVICE;
+                    ct_auth.caps[0].object_ptr = 0x1;   // opaque object id
+                    ct_auth.caps[0].range_len = 0;
+                    ct_auth.caps[0].rights =
+                        CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXEC |
+                        CAP_RIGHT_DERIVE | CAP_RIGHT_REVOKE | CAP_RIGHT_DELEGATE;
+                    ct_auth.ipc_count = 0;
+                    if (cap_mint_template(ct->cspace, ct_auth.caps,
+                                          ct_auth.cap_count) != 0) {
+                        uart_puts("  [captest] cap_mint_template failed\n");
+                        task_destroy(ct);
+                    } else if (task_install_ipc_endpoint(
+                                   ct, console_ipc, 1,
+                                   IPC_RIGHT_SEND) < 0) {
+                        // captest prints its marker with puts (fd 1), which the
+                        // kernel routes to the console service; give it the
+                        // console send right like the shell has.
+                        uart_puts("  [captest] console endpoint failed\n");
+                        task_destroy(ct);
+                    } else {
+                        captest_task = ct;
+                        uart_puts("  [captest] minted SERVICE cap\n");
+                    }
+                }
+            } else {
+                uart_puts("  [captest] captest.elf missing from initrd\n");
+            }
+        }
+
         uart_puts("  [elf] sh.elf size=");
         uart_putu(elf_file->size);
         uart_puts(" entry-loading...\n");
@@ -1614,6 +1661,7 @@ void kernel_main(uint64_t dtb) {
     if (uartd_task) sched_add(uartd_task);
     if (netd_task) sched_add(netd_task);
     if (blkd_task) sched_add(blkd_task);
+    if (captest_task) sched_add(captest_task);
     sched_add(task_create("netboot", netboot_task));
     sched_add(task_create("blkboot", blkboot_task));
     sched_add(ue);
