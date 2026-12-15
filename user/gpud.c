@@ -28,6 +28,7 @@
 #include <gpud_proto.h>
 
 #define CAP_TYPE_MMIO      7
+#define CAP_TYPE_DMA_BUF   8
 #define CAP_TYPE_SBUF      10
 #define CAP_RIGHT_READ     0x01
 #define CAP_RIGHT_WRITE    0x02
@@ -204,6 +205,7 @@ static uint64_t g_dma_pa = 0;
 static uint32_t g_resource_id = 1;
 static uint16_t g_last_used = 0;
 static gpud_ctrl_t g_ctrl;
+static uint64_t g_fb_pa = 0;   // framebuffer PA resolved from the swapchain cap
 
 static int wait_response(uint32_t resp_len) {
     uint64_t timeout = 20000000;
@@ -319,7 +321,7 @@ static int gpu_attach_resource(void) {
     ab->nr_entries = fb_pages;
     virtio_gpu_mem_entry_t *me = (virtio_gpu_mem_entry_t *)g_entries;
     for (uint32_t i = 0; i < fb_pages; i++) {
-        me[i].addr = g_ctrl.fb_pa + (uint64_t)i * 4096;
+        me[i].addr = g_fb_pa + (uint64_t)i * 4096;
         me[i].length = 4096;
         me[i].padding = 0;
     }
@@ -371,10 +373,30 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (g_ctrl.magic != GPUD_CTRL_MAGIC || !g_ctrl.fb_pa ||
-        g_ctrl.fb_w == 0 || g_ctrl.fb_h == 0) {
+        g_ctrl.fb_w == 0 || g_ctrl.fb_h == 0 || g_ctrl.fb_buffers == 0) {
         dlog("[gpud] bad control block\n");
         return 1;
     }
+
+    // Capability-mediated zero-copy swapchain: the framebuffer is a bounded
+    // CAP_TYPE_DMA_BUF the kernel minted into our CSpace. Resolve its physical
+    // address with SYS_CAP_PA (the capability is the only authority — the
+    // control block's fb_pa is a boot-time record, not the backing source), so
+    // the scanout backing is capability-derived rather than a trusted raw
+    // address.
+    int fb_cap = (int)cap_find_n(CAP_TYPE_DMA_BUF, 0);
+    if (fb_cap < 0) {
+        dlog("[gpud] no swapchain CAP_TYPE_DMA_BUF\n");
+        return 1;
+    }
+    int64_t fb_pa = cap_pa((unsigned)fb_cap, 0,
+                           (uint64_t)g_ctrl.fb_pages * 4096,
+                           CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    if (fb_pa < 0 || (uint64_t)fb_pa != g_ctrl.fb_pa) {
+        dlog("[gpud] swapchain cap PA resolution failed\n");
+        return 1;
+    }
+    g_fb_pa = (uint64_t)fb_pa;
 
     int cap = (int)cap_find(CAP_TYPE_MMIO);
     if (cap < 0) { dlog("[gpud] no CAP_TYPE_MMIO\n"); return 1; }

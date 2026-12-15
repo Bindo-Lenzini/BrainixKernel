@@ -1756,8 +1756,9 @@ void kernel_main(uint64_t dtb) {
         // gpu_init and allocated the framebuffer in gpu_create_framebuffer,
         // filling the write-once gpud_ctrl_t with the BAR physical base + virtio
         // region offsets and the kernel-owned framebuffer PA/geometry. gpud maps
-        // the BAR through a bounded CAP_TYPE_MMIO capability, attaches the
-        // framebuffer as the scanout backing, and services flush requests the
+        // the BAR through a bounded CAP_TYPE_MMIO capability, resolves the
+        // framebuffer through its bounded CAP_TYPE_DMA_BUF swapchain capability,
+        // attaches it as the scanout backing, and services flush requests the
         // GUI posts to a registered gpud_ring_t. It is supervised like the other
         // EL0 drivers: a crash reincarnates it, and because the framebuffer
         // stays kernel-owned only the flush ring swaps.
@@ -1775,11 +1776,21 @@ void kernel_main(uint64_t dtb) {
                 } else {
                     gpud_task = gt;
                     svc_authority_t gpud_auth;
-                    gpud_auth.cap_count = 1;
+                    gpud_auth.cap_count = 2;
                     gpud_auth.caps[0].type = CAP_TYPE_MMIO;
                     gpud_auth.caps[0].object_ptr = g_gpud_ctrl.bar_pa;
                     gpud_auth.caps[0].range_len = g_gpud_ctrl.bar_size;
                     gpud_auth.caps[0].rights =
+                        CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    // Capability-mediated zero-copy swapchain: the framebuffer
+                    // is exposed as a bounded CAP_TYPE_DMA_BUF so gpud derives
+                    // its physical address (SYS_CAP_PA) from the capability
+                    // instead of trusting a raw address in the control block.
+                    gpud_auth.caps[1].type = CAP_TYPE_DMA_BUF;
+                    gpud_auth.caps[1].object_ptr = g_gpud_ctrl.fb_pa;
+                    gpud_auth.caps[1].range_len =
+                        (uint64_t)g_gpud_ctrl.fb_pages * 4096;
+                    gpud_auth.caps[1].rights =
                         CAP_RIGHT_READ | CAP_RIGHT_WRITE;
                     gpud_auth.ipc_count = 0;
                     if (cap_mint_template(gpud_task->cspace,
@@ -1795,7 +1806,7 @@ void kernel_main(uint64_t dtb) {
                         if (gpud_svc >= 0) {
                             service_track_started("gpud", gpud_task->id);
                             uart_puts("  [gpud] EL0 driver registered "
-                                      "(MMIO cap)\n");
+                                      "(MMIO + swapchain DMA_BUF caps)\n");
                         } else {
                             uart_puts("  [gpud] service_register failed\n");
                         }

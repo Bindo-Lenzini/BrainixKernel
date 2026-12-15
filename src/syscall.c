@@ -2054,6 +2054,22 @@ static uint64_t sys_sbuf_access(uint64_t cap_idx, uint64_t offset,
     return base < 0 ? (uint64_t)-1 : (uint64_t)base;
 }
 
+// Resolve the physical address of a live CAP_TYPE_MMIO / CAP_TYPE_DMA_BUF
+// capability for the calling task (SYS_CAP_PA). The capability is the only
+// authority: the kernel validates it is live, grants the requested right, and
+// that [offset, offset+len) lies inside its bounded range, then returns
+// object_ptr + offset. This lets an EL0 driver (gpud) derive the physical
+// address of a kernel-owned DMA buffer it holds a capability for, so buffer
+// access is capability-mediated rather than a raw address in a control block.
+static uint64_t sys_cap_pa(uint64_t cap_idx, uint64_t offset,
+                           uint64_t len, uint64_t access_right) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    uint64_t pa = cap_resource_access(cur->cspace, (uint32_t)cap_idx, offset,
+                                      len, (uint32_t)access_right);
+    return pa == UINT64_MAX ? (uint64_t)-1 : pa;
+}
+
 static uint64_t sys_sbuf_destroy(uint64_t cap_idx) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace) return (uint64_t)-1;
@@ -2469,6 +2485,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_GPU_RING_REGISTER) ret = sys_gpu_ring_register(a0);
     if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
+    if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

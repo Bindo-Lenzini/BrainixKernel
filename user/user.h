@@ -124,6 +124,8 @@ long dev_irq_count(void);
 long service_gen(void);
 long cap_find(unsigned int type);
 long cap_find_n(unsigned int type, unsigned int index);
+long cap_pa(unsigned int cap_idx, unsigned long offset,
+            unsigned long len, unsigned int access_right);
 long cap_derive(unsigned int cap_idx, unsigned int rights);
 long cap_revoke(unsigned int cap_idx);
 long cap_delete(unsigned int cap_idx);

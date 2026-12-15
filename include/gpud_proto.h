@@ -36,6 +36,14 @@
 // Device control block (kernel -> gpud, write-once, fetched via
 // SYS_GPU_CTRL_GET). All offsets are byte offsets within the virtio-gpu BAR;
 // bar_pa is the BAR's physical base.
+//
+// The framebuffer is a capability-mediated zero-copy swapchain buffer: the
+// kernel owns the pages, mints a bounded CAP_TYPE_DMA_BUF into gpud's CSpace
+// (alongside the BAR CAP_TYPE_MMIO), and gpud derives the backing physical
+// address from that capability with SYS_CAP_PA rather than trusting a raw
+// address. Present stays zero-copy: the device DMA-reads the guest pages
+// directly through the backing entries. fb_buffers is the swapchain buffer
+// count (1 today; the protocol is shaped so a front/back pair can be added).
 typedef struct {
     uint32_t magic;         // GPUD_CTRL_MAGIC
     uint32_t bar_size;      // BAR window size (bytes)
@@ -46,11 +54,11 @@ typedef struct {
     uint64_t isr_off;       // isr status region offset in BAR
     uint32_t notify_mult;   // notify region stride multiplier
     uint32_t reserved;
-    uint64_t fb_pa;         // kernel-owned framebuffer physical base
+    uint64_t fb_pa;         // swapchain buffer physical base (boot-time record)
     uint32_t fb_w;          // framebuffer width (pixels)
     uint32_t fb_h;          // framebuffer height (pixels)
     uint32_t fb_pages;      // framebuffer page count
-    uint32_t reserved2;
+    uint32_t fb_buffers;    // swapchain buffer count (1 = single-buffer)
 } gpud_ctrl_t;
 
 // Flush request/response channel (gpud -> kernel registration). Single

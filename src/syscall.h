@@ -82,6 +82,7 @@
 #define SYS_GPU_RING_REGISTER 76
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
+#define SYS_CAP_PA            79
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

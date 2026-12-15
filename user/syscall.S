@@ -381,6 +381,12 @@ cap_find_n:
     svc #0
     ret
 
+.global cap_pa
+cap_pa:
+    mov x8, #79
+    svc #0
+    ret
+
 input_ctrl_get:
     mov x8, #73
     svc #0

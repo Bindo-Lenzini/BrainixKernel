@@ -6,7 +6,8 @@
 // CAP_TYPE_MMIO over the BAR for the gpud task, fills a write-once gpud_ctrl_t
 // (BAR PA + offsets + kernel-owned framebuffer PA/geometry), and hands it to
 // gpud through SYS_GPU_CTRL_GET. gpud maps the BAR, attaches the framebuffer
-// backing (the fb pages the kernel owns), and services flush requests on a
+// backing (the fb pages the kernel owns — resolved through the CAP_TYPE_DMA_BUF
+// swapchain capability, see gpud_proto.h), and services flush requests on a
 // gpud_ring_t it allocates and registers with SYS_GPU_RING_REGISTER; the kernel
 // reaches it through PA_TO_KVA (all physical RAM is mapped in the high half,
 // inner-shareable coherent with the user mapping).
@@ -151,6 +152,7 @@ uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h) {
     g_gpud_ctrl.fb_w = w;
     g_gpud_ctrl.fb_h = h;
     g_gpud_ctrl.fb_pages = fb_pages;
+    g_gpud_ctrl.fb_buffers = 1;   // single-buffer capability swapchain
     uart_puts("  [gpu] fb at ");
     uart_puthex((uint64_t)g_fb);
     uart_puts(" pages=");
