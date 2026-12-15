@@ -299,11 +299,17 @@ void service_poll(void) {
         task_t *t = task_create_from_elf_ex(svc->name, svc->elf,
                                             svc->elf_size, svc->argc, svc->argv);
         if (!t) {
+            uart_puts("[svc] restart ");
+            uart_puts(svc->name);
+            uart_puts(" failed: no task\n");
             svc->inst.state = SVC_STOPPED;
             continue;
         }
         // Grant exactly the bounded authority: never more than registered.
         if (cap_mint_template(t->cspace, auth->caps, auth->cap_count) != 0) {
+            uart_puts("[svc] restart ");
+            uart_puts(svc->name);
+            uart_puts(" failed: no authority\n");
             task_destroy(t);
             svc->inst.state = SVC_STOPPED;
             continue;
@@ -332,6 +338,9 @@ void service_poll(void) {
             }
         }
         if (!ok) {
+            uart_puts("[svc] restart ");
+            uart_puts(svc->name);
+            uart_puts(" failed: no ipc\n");
             task_destroy(t);
             svc->inst.state = SVC_STOPPED;
             continue;
