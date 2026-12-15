@@ -12,8 +12,8 @@ extern void uart_puts(const char *s);
 #define RESIZE_SIZE 14
 #define MIN_W      200
 #define MIN_H      120
-#define RADIUS     8
-#define TITLE_R    6
+#define RADIUS     12
+#define TITLE_R    8
 
 #define CLR_BORDER      g_theme.window_border
 #define CLR_BORDER_NF   g_theme.window_border_inactive

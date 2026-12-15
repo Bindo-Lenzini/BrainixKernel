@@ -47,6 +47,13 @@ uint64_t cpu_hw_id(uint32_t logical_id);
 // boot CPU and every secondary CPU, before any kernel code uses NEON.
 void cpu_enable_fp(void);
 
+// Monotonic wall-clock in milliseconds from CNTPCT_EL0/CNTFRQ_EL0. Kernel-only
+// (cntpct_el0 does not exist on x86 host-test builds). Used for easing-based
+// UI animations so they are independent of the GUI timer rate.
+#ifndef CPU_HOST_TEST
+uint64_t now_ms(void);
+#endif
+
 #ifdef CPU_HOST_TEST
 void cpu_test_set_id(uint32_t logical_id);
 #endif

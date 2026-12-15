@@ -224,6 +224,23 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — Ease-out start-menu slide (CNTPCT-timed) + 8px design grid
+
+The start menu appeared and vanished instantly, which felt static and dated.
+It now slides up from the dock with an ease-out cubic animation timed by the
+ARM64 architectural counter (CNTPCT_EL0 via `now_ms()`), not by frame count —
+so the animation speed is independent of the 60Hz GUI timer (the plan's
+"no FPS binding" requirement). Duration 180ms, fast start, soft landing,
+computed entirely in integer math (`-mgeneral-regs-only` kernel, no floating
+point). `startmenu_animating()` drives a per-frame redraw in `gui_frame` so
+the slide is visible even without input; the existing NEON alpha-blend draws
+the menu's soft shadow.
+
+Design grid (point 3b): window corner radius 8→12, titlebar 28→32 (8px grid),
+start-menu header 28→32, title-bar corner 6→8 — rounder, more modern chrome.
+
+Validated: clean build, host tests 638 PASS/0 FAIL, smoke OK x2.
+
 ### 2026-12-15 — SIMD alpha-blend (exact NEON constant-alpha run blend)
 
 `fb_blend_rect` — the semi-transparent panel/overlay path (backdrop tint,

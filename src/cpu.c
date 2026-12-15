@@ -161,4 +161,16 @@ void cpu_enable_fp(void) {
     __asm__ volatile("msr cpacr_el1, %0" :: "r"(cpacr));
     __asm__ volatile("isb");
 }
+
+// Monotonic wall-clock in milliseconds, from CNTPCT_EL0 (the ARM64
+// architectural counter) and CNTFRQ_EL0. UI animations (point 4: easing by
+// real time, not frame count) use this so their speed is independent of the
+// 60Hz GUI timer. Kernel-only (cntpct_el0 does not exist on x86 host tests).
+uint64_t now_ms(void) {
+    uint64_t freq, cnt;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    if (freq == 0) freq = 24000000ull;
+    return (cnt * 1000ull) / freq;
+}
 #endif
