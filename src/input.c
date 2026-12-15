@@ -168,6 +168,16 @@ int inputd_ready(void) {
     return r;
 }
 
+int inputd_crash_test(void) {
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
+    inputd_ring_t *r = g_ring;
+    if (!r) { spinlock_unlock_irqrestore(&g_ring_lock, st); return 0; }
+    r->ctrl.crash_req = 1;
+    cache_clean(&r->ctrl, sizeof(inputd_ring_ctrl_t));
+    spinlock_unlock_irqrestore(&g_ring_lock, st);
+    return 1;
+}
+
 // Drain the event ring into kernel state. Called from gui_frame (once per
 // frame, via kbd_poll/mouse_poll). Non-blocking: publishes whatever inputd has
 // produced so far.

@@ -64,8 +64,8 @@ typedef struct {
     volatile uint32_t type;      // BLK_REQ_READ / BLK_REQ_WRITE
     volatile uint32_t sector;    // 512-byte sector number
     volatile uint32_t status;    // 0 OK, 1 IOERR, 2 UNSUPP; 0xFF in-flight
-    volatile uint32_t reserved;
-    uint8_t pad[24];             // pad to 64 bytes (one cache line)
+    volatile uint32_t crash_req; // 1 = supervisor crash test: blkd self-faults
+    uint8_t pad[20];             // pad to 64 bytes (one cache line)
 } blkd_ring_ctrl_t;
 
 typedef struct {

@@ -68,8 +68,8 @@ typedef struct {
     volatile uint32_t type;      // GPUD_REQ_FLUSH
     volatile uint32_t x, y, w, h;// flush rectangle (pixels)
     volatile uint32_t status;    // 0 OK, 1 IOERR, 0xFF in-flight
-    volatile uint32_t reserved;
-    uint8_t pad[24];             // pad to 64 bytes (one cache line)
+    volatile uint32_t crash_req; // 1 = supervisor crash test: gpud self-faults
+    uint8_t pad[20];             // pad to 64 bytes (one cache line)
 } gpud_ring_t;
 
 #endif // BRAINIX_GPUD_PROTO_H

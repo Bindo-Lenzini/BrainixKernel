@@ -121,6 +121,10 @@ void service_on_task_exit(struct task *task, uint64_t exit_code);
 // first start.
 uint64_t service_gen_for_task(uint64_t task_id);
 
+// Return the current instance generation of the managed service `name` (0 if
+// not registered). The crash-test task uses this to detect a reincarnation.
+uint64_t service_gen_for_name(const char *name);
+
 // Restart any service that has a pending, claimed restart. Called from the idle
 // loop. No-op when nothing is pending.
 void service_poll(void);

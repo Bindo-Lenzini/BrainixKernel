@@ -496,7 +496,7 @@ int main(int argc, char **argv) {
     ring->state = 0;
     ring->req_idx = ring->resp_idx = 0;
     ring->type = 0; ring->x = ring->y = ring->w = ring->h = 0;
-    ring->status = 0; ring->reserved = 0;
+    ring->status = 0; ring->crash_req = 0;
     cache_clean(ring, sizeof(gpud_ring_t));
 
     if (gpu_ring_register((unsigned long)ring_pa) != 0) {
@@ -509,6 +509,14 @@ int main(int argc, char **argv) {
     int logged_flush = 0;
     for (;;) {
         cache_invalidate(ring, sizeof(gpud_ring_t));
+        // Supervisor crash test: when the kernel arms crash_req, self-fault to
+        // prove a faulting EL0 driver is isolated and restarted with the same
+        // bounded authority (the reincarnation cycle).
+        if (ring->crash_req) {
+            volatile int *bad = (int *)0x1000;   // unmapped user address
+            *bad = 1;
+            return 1;                            // unreachable if isolated
+        }
         uint64_t req = ring->req_idx;
         uint64_t resp = ring->resp_idx;
         if (req == resp) { yield(); continue; }

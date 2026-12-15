@@ -24,7 +24,7 @@ feature is complete or fully validated.
 | --- | --- |
 | Six-stage roadmap | **Target: through February 2027** — approximate planning window, not a release commitment |
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
-| Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and the runtime CSpace/revocation model is gated by `captest` in the smoke test |
+| Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -223,6 +223,30 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-15 — Per-driver crash/reincarnation gate (EL0 drivers)
+
+- Give every EL0 driver a supervisor crash-test hook: `netd`, `blkd`, `inputd`
+  and `gpud` each carry a `crash_req` word in their shared ring/control block;
+  when the kernel sets it the driver self-faults on its next loop iteration
+  (same unmapped-address fault the `uartd` pilot uses). The kernel-side
+  `*_crash_test()` setters (`vnet_crash_test`, `blkd_crash_test`,
+  `inputd_crash_test`, `gpud_crash_test`) write it under the ring lock with a
+  cache clean, and each driver resets it to 0 when it initializes a fresh ring
+  (so a reincarnated instance never inherits a stale crash request from a
+  reused sbuf page).
+- Add a `drvcrash` kernel task that proves the full cycle per driver: it waits
+  for boot to stabilize (all drivers ready, netboot pings done), lets the early
+  smoke checks settle, then arms netd/blkd/inputd/gpud one at a time and waits
+  for the Reincarnation Supervisor to reincarnate each with an advanced
+  instance generation and a freshly registered ring. Because a restarted driver
+  must re-fetch its write-once control block, re-map the BAR and re-allocate +
+  re-register a fresh ring, reaching "ready" again is a runtime proof it was
+  re-granted exactly the bounded authority it needs (no escalation is asserted
+  separately by the host svc-reincarnate tests).
+- Smoke gates: `BRAINIX_DRV_CRASH_OK` (`_FAIL` = hard exit 16) now requires all
+  four drivers to survive a deliberate fault and be reincarnated (gen 2) with
+  unchanged authority, alongside the existing `uartd` pilot.
 
 ### 2026-12-15 — Remaining EL0 driver ports + runtime CSpace validation gate
 
@@ -869,8 +893,8 @@ precedence over the calendar.
 | --- | --- | --- | --- |
 | 1 | SMP: complete lock-order and task-lifecycle audit, safely schedule work on APs, and validate with multi-core QEMU stress | December 2026 | Completed
 | 2 | Capability security: complete per-task CSpace, authorization, attenuation, and revocation | January 2027 | **Completed** — per-task CSpace, capability tokens, attenuation, cascade revocation, and routing IPC/VFS/syscall authorization through the CSpace implemented, audited, and host-fuzzed (cap-cspace-stress, libFuzzer 5M runs, 391 host-test PASS) |
-| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **In progress** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs, 335 host-test PASS); the EL0 driver framework (capability-routed MMIO map `SYS_DEV_MAP`, IRQ delivery `SYS_DEV_IRQ_REGISTER`, `SYS_DEV_LOG`) is proven by the `uartd` pilot (fault-isolated + reincarnated with bounded MMIO authority); the virtio-net/blk/gpu ports remain |
-| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **In progress** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs, 391 host-test PASS; IPC/VFS descriptor rights are now routed through the CSpace (Stage 5) |
+| 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **Completed** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs); all five EL0 drivers (`uartd` PL011, `netd` virtio-net, `blkd` virtio-blk, `inputd` virtio-input keyboard+tablet, `gpud` virtio-gpu) run as supervised EL0 services with bounded MMIO/SBUF authority, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate (`drvcrash`). The remaining devices (the media disk, device 1, and the console) are explicitly out of scope for 1.0: the console has a kernel PL011 fallback in its IRQ path and the media disk is reported "not present" |
+| 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **Completed** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs (svc-reincarnate-stress/fuzz, 391 host-test PASS); the smoke gate now arms every EL0 driver to self-fault and verifies the supervisor reincarnates it with a fresh ring and an advanced generation, so the crash→restart→same-rights cycle is proven per driver, not just for the uartd pilot |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | **Completed** — isolated kernel key store (ChaCha20 + HMAC-SHA256) gated on per-task `CAP_TYPE_CRYPTO_KEY` capabilities, cascade-purged on revoke/service death; implemented, audited, host-fuzzed (crypto-vault-stress 98 checks, libFuzzer 5M+ runs, 531 host-test PASS) |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
 

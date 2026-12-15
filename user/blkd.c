@@ -298,7 +298,7 @@ int main(int argc, char **argv) {
     ring->ctrl.state = 0;
     ring->ctrl.req_idx = ring->ctrl.resp_idx = 0;
     ring->ctrl.type = 0; ring->ctrl.sector = 0;
-    ring->ctrl.status = 0; ring->ctrl.reserved = 0;
+    ring->ctrl.status = 0; ring->ctrl.crash_req = 0;
     cache_clean(ring, sizeof(blkd_ring_t));
     if (blk_ring_register((unsigned long)ring_pa, capacity) != 0) {
         dlog("[blkd] blk_ring_register failed\n"); return 1;
@@ -310,6 +310,16 @@ int main(int argc, char **argv) {
 
     uint16_t last_used = vq.used->idx;
     for (;;) {
+        // Supervisor crash test: when the kernel arms crash_req on our ring,
+        // self-fault to prove a faulting EL0 driver is isolated and restarted
+        // with the same bounded authority (the reincarnation cycle).
+        cache_invalidate(&ring->ctrl, sizeof(blkd_ring_ctrl_t));
+        if (ring->ctrl.crash_req) {
+            volatile int *bad = (int *)0x1000;   // unmapped user address
+            *bad = 1;
+            return 1;                            // unreachable if isolated
+        }
+
         // Wait for a request: the kernel posts type/sector/data and publishes
         // req_idx; blkd completes it by publishing resp_idx.
         cache_invalidate(&ring->ctrl, sizeof(blkd_ring_ctrl_t));

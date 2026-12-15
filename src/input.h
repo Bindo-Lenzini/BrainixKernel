@@ -35,6 +35,10 @@ void inputd_ring_register(uint64_t ring_pa);
 void inputd_ring_clear(void);
 int  inputd_ready(void);
 
+// Supervisor crash test: arm inputd to self-fault on its next loop iteration
+// (crash_req=1 on the registered ring). Returns 1 if armed, 0 if no ring.
+int  inputd_crash_test(void);
+
 // Drain the ring: publish keyboard chars to the handler and update the cached
 // mouse position/buttons. Called from gui_frame (via kbd_poll/mouse_poll).
 void inputd_poll(void);

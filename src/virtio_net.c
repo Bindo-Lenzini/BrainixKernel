@@ -65,6 +65,16 @@ int vnet_ready(void) {
     return ready;
 }
 
+int vnet_crash_test(void) {
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
+    netd_ring_t *r = g_ring;
+    if (!r) { spinlock_unlock_irqrestore(&g_ring_lock, st); return 0; }
+    r->crash_req = 1;
+    cache_clean((void *)&r->crash_req, 4);
+    spinlock_unlock_irqrestore(&g_ring_lock, st);
+    return 1;
+}
+
 void vnet_get_mac(uint8_t *out) {
     if (!out) return;
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);

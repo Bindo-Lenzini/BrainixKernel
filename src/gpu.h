@@ -57,6 +57,10 @@ void     gpu_ring_register(uint64_t ring_pa);
 void     gpu_ring_clear(void);
 int      gpu_ready(void);
 
+// Supervisor crash test: arm gpud to self-fault on its next loop iteration
+// (crash_req=1 on the registered ring). Returns 1 if armed, 0 if no ring.
+int      gpud_crash_test(void);
+
 // The write-once gpud device control block (BAR physical base + virtio region
 // offsets + kernel-owned framebuffer PA/geometry), filled by gpu_init and
 // gpu_create_framebuffer, copied to gpud by SYS_GPU_CTRL_GET.

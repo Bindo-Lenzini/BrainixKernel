@@ -68,6 +68,15 @@ GPUD_RUNNING = b"BRAINIX_GPUD_RUNNING"
 GPUD_FLUSH_OK = b"BRAINIX_GPUD_FLUSH_OK"
 GPUD_FLUSH_FAIL = b"BRAINIX_GPUD_FLUSH_FAIL"
 
+# Per-driver crash/reincarnation gate (drvcrash task): after boot is stable and
+# the early smoke checks have settled, the kernel arms netd/blkd/inputd/gpud to
+# self-fault one at a time and verifies the Reincarnation Supervisor reincarnates
+# each with the same bounded authority (fresh ring + advanced generation). This
+# proves every EL0 driver, not just uartd, survives a crash and restarts with
+# unchanged rights.
+DRV_CRASH_OK = b"BRAINIX_DRV_CRASH_OK"
+DRV_CRASH_FAIL = b"BRAINIX_DRV_CRASH_FAIL"
+
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
 # they genuinely never appeared; they are never expected to co-occur.
@@ -87,6 +96,7 @@ MARKERS = [
     ("gpud", GPUD_RUNNING),
     ("gpud_flush", GPUD_FLUSH_OK),
     ("guest_ok", GUEST_SECURITY_OK),
+    ("drv_crash", DRV_CRASH_OK),
 ]
 
 
@@ -231,6 +241,10 @@ def run_smoke(args, log_path, serial_socket_path):
                 print("SMOKE_FAIL: GPU_FLUSH_TEST_FAILED", file=sys.stderr)
                 return 15
 
+            if DRV_CRASH_FAIL in log_data:
+                print("SMOKE_FAIL: DRV_CRASH_TEST_FAILED", file=sys.stderr)
+                return 16
+
             if SMP_STRESS_FAIL in log_data:
                 print("SMOKE_FAIL: SMP_STRESS_FAILED (no task ran on an AP)",
                       file=sys.stderr)
@@ -266,13 +280,14 @@ def run_smoke(args, log_path, serial_socket_path):
                     CAP_VALIDATION_OK in log_data and
                     INPUTD_RUNNING in log_data and
                     GPUD_RUNNING in log_data and
-                    GPUD_FLUSH_OK in log_data):
+                    GPUD_FLUSH_OK in log_data and
+                    DRV_CRASH_OK in log_data):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel; EL0 virtio-gpu driver (gpud) running and flushing the framebuffer through the shared ring")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel; EL0 virtio-gpu driver (gpud) running and flushing the framebuffer through the shared ring; all four EL0 drivers (netd/blkd/inputd/gpud) independently fault-isolated and reincarnated with the same bounded authority (drvcrash)")
                 return 0
 
             if process.poll() is not None:
@@ -334,6 +349,8 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "GPUD_PILOT_INCOMPLETE"
         elif GPUD_FLUSH_OK not in log_data:
             result = "GPU_FLUSH_INCOMPLETE"
+        elif DRV_CRASH_OK not in log_data:
+            result = "DRV_CRASH_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)
@@ -359,7 +376,7 @@ def main():
     parser.add_argument("--kernel", required=True, type=Path)
     parser.add_argument("--disk", required=True, type=Path)
     parser.add_argument("--serial-log", required=True, type=Path)
-    parser.add_argument("--timeout", type=float, default=90.0)
+    parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()
 
     if not args.kernel.is_file():

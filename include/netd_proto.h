@@ -64,6 +64,7 @@ typedef struct {
     volatile uint32_t rx_tail;  // kernel consumes RX (consumer)
     volatile uint32_t tx_drop;  // kernel dropped (ring full)
     volatile uint32_t rx_drop;  // netd dropped (ring full)
+    volatile uint32_t crash_req;// 1 = supervisor crash test: netd self-faults
     netd_frame_t tx_data[NETD_RING_ENTRIES];
     netd_frame_t rx_data[NETD_RING_ENTRIES];
 } netd_ring_t;

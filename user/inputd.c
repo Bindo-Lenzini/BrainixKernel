@@ -637,6 +637,7 @@ int main(int argc, char **argv) {
     g_ring->ctrl.state = 0;
     g_ring->ctrl.head = 0;
     g_ring->ctrl.layout_ru = 0;
+    g_ring->ctrl.crash_req = 0;
     g_ring->cons.tail = 0;
     cache_clean(&g_ring->ctrl, sizeof(inputd_ring_ctrl_t));
     cache_clean(&g_ring->cons, sizeof(inputd_ring_cons_t));
@@ -701,6 +702,15 @@ int main(int argc, char **argv) {
     }
 
     for (;;) {
+        // Supervisor crash test: when the kernel arms crash_req, self-fault to
+        // prove a faulting EL0 driver is isolated and restarted with the same
+        // bounded authority (the reincarnation cycle).
+        cache_invalidate(&g_ring->ctrl, sizeof(inputd_ring_ctrl_t));
+        if (g_ring->ctrl.crash_req) {
+            volatile int *bad = (int *)0x1000;   // unmapped user address
+            *bad = 1;
+            return 1;                            // unreachable if isolated
+        }
         for (uint32_t i = 0; i < ctrl.dev_count; i++) {
             cache_invalidate(vq[i].used, sizeof(vq_used_t));
             uint16_t cur = vq[i].used->idx;

@@ -340,6 +340,7 @@ int main(int argc, char **argv) {
     ring->tx_head = ring->tx_tail = 0;
     ring->rx_head = ring->rx_tail = 0;
     ring->tx_drop = ring->rx_drop = 0;
+    ring->crash_req = 0;
     cache_clean(ring, sizeof(netd_ring_t));
     if (net_ring_register((unsigned long)ring_pa, mac) != 0) {
         dlog("[netd] net_ring_register failed\n"); return 1;
@@ -363,6 +364,15 @@ int main(int argc, char **argv) {
     uint16_t tx_last_used = g_txq.used->idx;
     int tx_inflight = 0;   // a TX descriptor is posted and not yet consumed
     for (;;) {
+        // Supervisor crash test: when the kernel arms crash_req, self-fault to
+        // prove a faulting EL0 driver is isolated and restarted with the same
+        // bounded authority (the reincarnation cycle).
+        cache_invalidate((void *)&ring->crash_req, 4);
+        if (ring->crash_req) {
+            volatile int *bad = (int *)0x1000;   // unmapped user address
+            *bad = 1;
+            return 1;                            // unreachable if isolated
+        }
         // Drain TX: kernel posted a frame, send it on the device. The single TX
         // buffer is only reused after the device has consumed the previous
         // descriptor (bounded wait, mirroring the kernel driver's busy-wait).

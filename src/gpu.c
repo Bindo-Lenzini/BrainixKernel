@@ -182,6 +182,16 @@ int gpu_ready(void) {
     return r;
 }
 
+int gpud_crash_test(void) {
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
+    gpud_ring_t *r = g_ring;
+    if (!r) { spinlock_unlock_irqrestore(&g_ring_lock, st); return 0; }
+    r->crash_req = 1;
+    cache_clean((void *)&r->crash_req, 4);
+    spinlock_unlock_irqrestore(&g_ring_lock, st);
+    return 1;
+}
+
 // Post one flush request to the ring and wait (bounded) for gpud to complete.
 static int gpu_submit_flush(int x, int y, int w, int h) {
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);

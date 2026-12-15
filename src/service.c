@@ -299,6 +299,23 @@ uint64_t service_gen_for_task(uint64_t task_id) {
     return gen;
 }
 
+// Return the current instance generation of the managed service `name` (0 if
+// not registered). The crash-test task uses this to detect a reincarnation
+// (the generation advances on every start/restart).
+uint64_t service_gen_for_name(const char *name) {
+    if (!name) return 0;
+    uint64_t gen = 0;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_service_lock);
+    for (int i = 0; i < g_service_count; i++) {
+        if (name_eq(g_services[i].name, name)) {
+            gen = g_services[i].inst.instance_gen;
+            break;
+        }
+    }
+    spinlock_unlock_irqrestore(&g_service_lock, st);
+    return gen;
+}
+
 void service_poll(void) {
     for (int i = 0; i < g_service_count; i++) {
         service_t *svc = &g_services[i];

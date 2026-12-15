@@ -69,6 +69,16 @@ void blkd_ring_clear(void) {
     spinlock_unlock(&g_ring_lock);
 }
 
+int blkd_crash_test(void) {
+    spinlock_lock(&g_ring_lock);
+    blkd_ring_t *r = g_ring;
+    if (!r) { spinlock_unlock(&g_ring_lock); return 0; }
+    r->ctrl.crash_req = 1;
+    cache_clean(&r->ctrl, sizeof(blkd_ring_ctrl_t));
+    spinlock_unlock(&g_ring_lock);
+    return 1;
+}
+
 int blkd_ready(void) {
     spinlock_lock(&g_ring_lock);
     blkd_ring_t *r = g_ring;

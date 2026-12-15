@@ -76,7 +76,8 @@ typedef struct {
     volatile uint32_t state;     // 0 = init, 1 = ready, 2 = error
     volatile uint32_t head;      // inputd producer index
     volatile uint32_t layout_ru; // 1 if RU keyboard layout active
-    uint8_t pad[48];             // pad to exactly one 64-byte cache line
+    volatile uint32_t crash_req; // 1 = supervisor crash test: inputd self-faults
+    uint8_t pad[44];             // pad to exactly one 64-byte cache line
 } inputd_ring_ctrl_t;
 
 // Line B (64 bytes, one cache line): written by the kernel (consumer), read by

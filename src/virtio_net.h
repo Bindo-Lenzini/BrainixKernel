@@ -46,6 +46,9 @@ int  vnet_recv(void *frame, uint32_t max, uint32_t *out_len);
 int vnet_pci_probe(uint64_t ecam_base);
 void vnet_ring_register(uint64_t ring_pa, const uint8_t mac[6]);
 void vnet_ring_clear(void);
+// Supervisor crash test: arm netd to self-fault on its next loop iteration
+// (crash_req=1 on the registered ring). Returns 1 if armed, 0 if no ring.
+int vnet_crash_test(void);
 
 // The write-once netd device control block (BAR physical base + virtio region
 // offsets), filled by vnet_pci_probe and copied to netd by SYS_NET_CTRL_GET.

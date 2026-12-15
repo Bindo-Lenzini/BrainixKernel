@@ -36,6 +36,10 @@ void     blkd_ring_register(uint64_t ring_pa, uint64_t capacity);
 void     blkd_ring_clear(void);
 int      blkd_ready(void);
 
+// Supervisor crash test: arm blkd to self-fault on its next loop iteration
+// (crash_req=1 on the registered ring). Returns 1 if armed, 0 if no ring.
+int      blkd_crash_test(void);
+
 // The write-once blkd device control block (BAR physical base + virtio region
 // offsets), filled by blk_init and copied to blkd by SYS_BLK_CTRL_GET.
 extern blkd_ctrl_t g_blkd_ctrl;
