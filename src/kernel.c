@@ -793,14 +793,16 @@ static void gui_frame(void) {
                     else if (w->type == WND_PERSONALIZE) { pers_close(&g_pers); wm_show(close_id, 0); }
                     else wm_show(close_id, 0);
                 }
+                // Closing the focused window must not leave the GUI with no
+                // keyboard focus: pass it to the topmost window that remains.
+                wm_focus_top();
                 full_redraw(); cursor_show();
             } else if (max_id >= 0) {
                 wm_raise(max_id); wm_maximize_toggle(max_id);
                 full_redraw(); cursor_show();
             } else if (min_id >= 0) {
                 wm_minimize(min_id);
-                if (g_win_ksh_id >= 0 && g_win_ksh_id != min_id)
-                    wm_raise(g_win_ksh_id);
+                wm_focus_top();
                 full_redraw(); cursor_show();
             } else if (resize_id >= 0) {
                 wm_raise(resize_id);
@@ -812,9 +814,6 @@ static void gui_frame(void) {
                     g_resize_start_w  = w->w; g_resize_start_h = w->h;
                 }
                 full_redraw(); cursor_show();
-            } else if (dock_cell >= 0) {
-                handle_dock_click(dock_cell);
-                full_redraw(); cursor_show();
             } else {
                 int title_id   = wm_hit_title(cx, cy);
                 int content_id = wm_hit_content(cx, cy);
@@ -824,14 +823,14 @@ static void gui_frame(void) {
                 if (title_id >= 0) {
                     wm_raise(title_id);
                     wnd_t *w = wm_get(title_id);
-                    if (w) {
+                    if (w && !w->maximized) {
                         g_drag_active = 1;
                         g_drag_win_id = title_id;
                         g_drag_off_x = cx - w->x;
                         g_drag_off_y = cy - w->y;
                     }
                     full_redraw(); cursor_show();
-                    if (w) drag_capture_store(w);
+                    if (w && g_drag_active) drag_capture_store(w);
                 } else if (content_id >= 0) {
                     wnd_t *w = wm_get(content_id);
                     wm_raise(content_id);
@@ -859,6 +858,12 @@ static void gui_frame(void) {
                     full_redraw(); cursor_show();
                 } else if (body_id >= 0) {
                     wm_raise(body_id); full_redraw(); cursor_show();
+                } else if (dock_cell >= 0) {
+                    // The dock is drawn *below* windows (in draw_desktop), so a
+                    // window that overlaps it must win the click. Only when no
+                    // window covers the point is the dock clickable.
+                    handle_dock_click(dock_cell);
+                    full_redraw(); cursor_show();
                 } else if (di >= 0) {
                     int prev_icon = g_last_click_icon;
                     uint32_t prev_tick = g_last_click_tick;
@@ -1256,7 +1261,7 @@ static void on_key(char c) {
         editor_key(&g_edit, c);
         if (!editor_is_open(&g_edit) && g_win_edit_id >= 0) {
             wm_show(g_win_edit_id, 0);
-            if (g_win_ksh_id >= 0) wm_raise(g_win_ksh_id);
+            wm_focus_top();
         }
     } else if (f->type == WND_FILES) {
         files_key(&g_files, c);

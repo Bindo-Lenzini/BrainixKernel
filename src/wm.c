@@ -123,6 +123,19 @@ wnd_t *wm_focused(void) {
         if (g_wnd[i].focused && g_wnd[i].visible) return &g_wnd[i];
     return 0;
 }
+// Focus the topmost visible, non-minimized window without moving it in the
+// z-order or un-minimizing anything. Used when the focused window is closed or
+// minimized so keyboard focus passes to the window that remains on top.
+void wm_focus_top(void) {
+    int best_z = -1, best_i = -1;
+    for (int i = 0; i < g_count; i++) {
+        wnd_t *w = &g_wnd[i];
+        if (!w->visible || w->minimized) continue;
+        if (w->z > best_z) { best_z = w->z; best_i = i; }
+    }
+    for (int i = 0; i < g_count; i++) g_wnd[i].focused = 0;
+    if (best_i >= 0) g_wnd[best_i].focused = 1;
+}
 wnd_t *wm_get(int idx) {
     if (idx < 0 || idx >= g_count) return 0;
     return &g_wnd[idx];

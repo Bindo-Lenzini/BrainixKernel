@@ -224,6 +224,26 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — Window manager bug fixes (focus, z-order, dock hit-testing)
+
+- Focus was lost after closing or minimizing the focused window: `wm_show(close,
+  0)` and `wm_minimize` cleared focus without handing it to a remaining window,
+  so `wm_focused()` returned NULL and keyboard input was dropped until the user
+  clicked again. Add `wm_focus_top()` (focuses the topmost visible, non-minimized
+  window without moving it in z-order or un-minimizing anything) and call it from
+  the close, minimize, and editor-keyboard-close paths.
+- The minimize handler auto-raised the KSH window, which un-minimized it even if
+  the user had deliberately minimized it. Replaced with `wm_focus_top()`.
+- The dock is drawn *below* windows (in `draw_desktop`), but the click handler
+  tested `dock_hit` before the window body, so a window overlapping the dock was
+  unclickable in the overlap area (clicks triggered the dock cell instead).
+  Reordered the handler so titlebar/content/body hits win, then dock, then
+  desktop.
+- Dragging a maximized window was allowed (the drag clamp pins it horizontally
+  but lets it drift vertically), leaving a "maximized" window displaced from the
+  top. Titlebar clicks on a maximized window now just raise/focus it (no drag),
+  and the drag backing store is not captured.
+
 ### 2026-12-15 — Smooth backing-store window drag (BKOS userland)
 
 - Replace the per-mouse-move full window re-render with a backing-store drag:

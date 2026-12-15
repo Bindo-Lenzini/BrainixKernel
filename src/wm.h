@@ -39,6 +39,7 @@ int  wm_create(wnd_type_t type, int x, int y, int w, int h, const char *title);
 void wm_show(int idx, int show);
 void wm_raise(int idx);
 wnd_t *wm_focused(void);
+void wm_focus_top(void);
 wnd_t *wm_get(int idx);
 int  wm_find_type(wnd_type_t type);
 int  wm_find_type_visible(wnd_type_t type);
