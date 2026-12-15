@@ -40,6 +40,8 @@
 #define VIRTIO_GPU_CMD_RESOURCE_FLUSH          0x0104
 #define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D     0x0105
 #define VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106
+#define VIRTIO_GPU_CMD_UPDATE_CURSOR           0x0300
+#define VIRTIO_GPU_CMD_MOVE_CURSOR             0x0301
 
 #define VIRTIO_GPU_RESP_OK_NODATA              0x1100
 #define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM       1
@@ -94,6 +96,23 @@ typedef struct __attribute__((packed)) {
 } virtio_gpu_resource_flush_t;
 
 typedef struct __attribute__((packed)) {
+    uint32_t x, y;
+} virtio_gpu_cursor_pos_t;
+
+typedef struct __attribute__((packed)) {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_cursor_pos_t pos;
+    uint32_t resource_id;
+    uint32_t hot_x, hot_y;
+    uint32_t padding;
+} virtio_gpu_update_cursor_t;
+
+typedef struct __attribute__((packed)) {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_cursor_pos_t pos;
+} virtio_gpu_move_cursor_t;
+
+typedef struct __attribute__((packed)) {
     uint64_t addr;
     uint32_t len;
     uint16_t flags;
@@ -142,6 +161,17 @@ typedef struct {
 #define DMA_CMD_OFF     0x3000
 #define DMA_RESP_OFF    0x4000
 #define DMA_ENTRIES_OFF 0x5000
+
+// Cursor-queue region, placed after the backing entries (its offset is the
+// runtime PAGE_ROUND(DMA_ENTRIES_OFF + entries_bytes)). The cursor commands
+// are fire-and-forget (no device response), so they run on the dedicated
+// cursor queue (index 1) to avoid corrupting the control queue's used-ring
+// tracking.
+#define CURS_DESC_OFF   0x000
+#define CURS_AVAIL_OFF  0x400
+#define CURS_USED_OFF   0x800
+#define CURS_CMD_OFF    0x1000
+#define CURS_RING_SIZE  0x2000
 
 #define BAR_VA      ((void *)0x0000000070000000ULL)
 #define DMA_VA      ((void *)0x0000000061000000ULL)
@@ -198,14 +228,19 @@ static void queue_notify(gpud_io_t *io, vq_t *vq) {
 }
 
 static vq_t vq;
+static vq_t vq_cur;   // cursor queue (index 1), fire-and-forget commands
 static gpud_io_t io;
 static uint8_t *g_cmd_buf = 0, *g_resp_buf = 0, *g_entries = 0;
 static uint8_t *g_dma = 0;
 static uint64_t g_dma_pa = 0;
 static uint32_t g_resource_id = 1;
+static uint32_t g_cursor_resource_id = 2;
 static uint16_t g_last_used = 0;
 static gpud_ctrl_t g_ctrl;
 static uint64_t g_fb_pa = 0;   // framebuffer PA resolved from the swapchain cap
+static uint8_t *g_cur_cmd = 0; // cursor command buffer (DMA region)
+static uint64_t g_curs_off = 0;// cursor-queue region offset in the DMA region
+static int g_cur_ready = 0;    // cursor queue + resource set up successfully
 
 static int wait_response(uint32_t resp_len) {
     uint64_t timeout = 20000000;
@@ -365,6 +400,132 @@ static int gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Hardware cursor (gated: the kernel only sends GPUD_REQ_CURSOR when the GUI
+// enables the hardware cursor with `hwcursor on`). The cursor commands are
+// fire-and-forget (no device response), so they are posted to the dedicated
+// cursor queue (index 1) and never touch the control queue's used-ring
+// tracking. The cursor resource is created/attached/transferred on the control
+// queue (with responses) and then driven by UPDATE_CURSOR on the cursor queue.
+// ---------------------------------------------------------------------------
+
+// Fire-and-forget command on the cursor queue. The command buffer is a small
+// 8-slot ring so consecutive cursor updates cannot overwrite a command the
+// device has not yet read (commands are consumed in queue order).
+static void send_cursor_nf(void *cmd, uint32_t cmd_len) {
+    if (!cmd || cmd_len == 0 || cmd_len > 64 || !g_cur_cmd) return;
+    static uint32_t slot = 0;
+    slot = (slot + 1) & 7;
+    uint8_t *dst = g_cur_cmd + slot * 64;
+    for (uint32_t i = 0; i < cmd_len; i++) dst[i] = ((uint8_t *)cmd)[i];
+    cache_clean(dst, 64);
+    vq_cur.desc[0].addr  = g_dma_pa + (uint64_t)(dst - g_dma);
+    vq_cur.desc[0].len   = cmd_len;
+    vq_cur.desc[0].flags = 0;   // no NEXT, no WRITE (no response)
+    vq_cur.desc[0].next  = 0;
+    cache_clean(vq_cur.desc, sizeof(vq_desc_t) * vq_cur.queue_size);
+    uint16_t aidx = vq_cur.avail->idx;
+    vq_cur.avail->ring[aidx % vq_cur.queue_size] = 0;
+    dsb_sy();
+    vq_cur.avail->idx = aidx + 1;
+    cache_clean(vq_cur.avail, sizeof(vq_avail_t));
+    queue_notify(&io, &vq_cur);
+}
+
+// Position the hardware cursor (UPDATE_CURSOR also (re)binds the resource and
+// hotspot). hide != 0 parks the plane off-screen so the software cursor can
+// take over without a stale hardware cursor ghost.
+static void cursor_update(uint32_t x, uint32_t y, int hide) {
+    virtio_gpu_update_cursor_t u;
+    for (int i = 0; i < (int)sizeof(u); i++) ((uint8_t *)&u)[i] = 0;
+    u.hdr.type = VIRTIO_GPU_CMD_UPDATE_CURSOR;
+    u.pos.x = hide ? 0xFFFFFFu : x;
+    u.pos.y = hide ? 0xFFFFFFu : y;
+    u.resource_id = g_cursor_resource_id;
+    u.hot_x = g_ctrl.cursor_hot_x;
+    u.hot_y = g_ctrl.cursor_hot_y;
+    send_cursor_nf(&u, sizeof(u));
+}
+
+// Create + attach + transfer the cursor resource backing (control queue).
+static int gpu_cursor_resource_setup(void) {
+    uint32_t w = g_ctrl.cursor_w, h = g_ctrl.cursor_h;
+    if (!w || !h || !g_ctrl.cursor_pa) return 0;
+    uint32_t pages = ((uint32_t)w * h * 4 + 4095) / 4096;
+    if (pages == 0) pages = 1;
+
+    virtio_gpu_resource_create_2d_t *rc =
+        (virtio_gpu_resource_create_2d_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    rc->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
+    rc->resource_id = g_cursor_resource_id;
+    rc->format = VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
+    rc->width = w; rc->height = h;
+    if (!send2(rc, sizeof(*rc), 24) || !resp_ok()) return 0;
+
+    virtio_gpu_resource_attach_backing_t *ab =
+        (virtio_gpu_resource_attach_backing_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    ab->hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    ab->resource_id = g_cursor_resource_id;
+    ab->nr_entries = pages;
+    virtio_gpu_mem_entry_t *me = (virtio_gpu_mem_entry_t *)g_entries;
+    for (uint32_t i = 0; i < pages; i++) {
+        me[i].addr = g_ctrl.cursor_pa + (uint64_t)i * 4096;
+        me[i].length = 4096;
+        me[i].padding = 0;
+    }
+    if (!send3(ab, sizeof(*ab), g_entries, pages * 16, 24) || !resp_ok())
+        return 0;
+
+    virtio_gpu_transfer_to_host_2d_t *tr =
+        (virtio_gpu_transfer_to_host_2d_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    tr->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    tr->r.x = 0; tr->r.y = 0; tr->r.width = w; tr->r.height = h;
+    tr->offset = 0;
+    tr->resource_id = g_cursor_resource_id;
+    if (!send2(tr, sizeof(*tr), 24) || !resp_ok()) return 0;
+    return 1;
+}
+
+// Set up the dedicated cursor queue (index 1). Cursor commands are fire-and-
+// forget, so they must not share the control queue's response tracking.
+static int setup_cursor_queue(void) {
+    vq_cur.queue_index = 1;
+    vq_cur.queue_size = VIRTQ_SIZE;
+    vq_cur.desc  = (vq_desc_t  *)(g_dma + g_curs_off + CURS_DESC_OFF);
+    vq_cur.avail = (vq_avail_t *)(g_dma + g_curs_off + CURS_AVAIL_OFF);
+    vq_cur.used  = (vq_used_t  *)(g_dma + g_curs_off + CURS_USED_OFF);
+    vq_cur.desc_phys  = g_dma_pa + g_curs_off + CURS_DESC_OFF;
+    vq_cur.avail_phys = g_dma_pa + g_curs_off + CURS_AVAIL_OFF;
+    vq_cur.used_phys  = g_dma_pa + g_curs_off + CURS_USED_OFF;
+    for (int i = 0; i < VIRTQ_SIZE; i++) {
+        vq_cur.desc[i].addr = 0; vq_cur.desc[i].len = 0;
+        vq_cur.desc[i].flags = 0; vq_cur.desc[i].next = 0;
+    }
+    vq_cur.avail->flags = 0; vq_cur.avail->idx = 0;
+    vq_cur.used->flags = 0; vq_cur.used->idx = 0;
+
+    io_write16(&io, C_Q_SELECT, 1);
+    uint16_t cur_max = io_read16(&io, C_Q_SIZE);
+    if (cur_max == 0) { dlog("[gpud] cursor queue max 0\n"); return 0; }
+    if (cur_max < vq_cur.queue_size) vq_cur.queue_size = cur_max;
+    if (vq_cur.queue_size < 3) { dlog("[gpud] cursor queue too small\n"); return 0; }
+    io_write16(&io, C_Q_SIZE, vq_cur.queue_size);
+    io_write16(&io, C_Q_MSIX, 0);
+    io_write32(&io, C_Q_DESC,    (uint32_t)vq_cur.desc_phys);
+    io_write32(&io, C_Q_DESC+4,  (uint32_t)(vq_cur.desc_phys >> 32));
+    io_write32(&io, C_Q_DRIVER,  (uint32_t)vq_cur.avail_phys);
+    io_write32(&io, C_Q_DRIVER+4,(uint32_t)(vq_cur.avail_phys >> 32));
+    io_write32(&io, C_Q_DEVICE,  (uint32_t)vq_cur.used_phys);
+    io_write32(&io, C_Q_DEVICE+4,(uint32_t)(vq_cur.used_phys >> 32));
+    vq_cur.notify_off = io_read16(&io, C_Q_NOFF);
+    io_write16(&io, C_Q_ENABLE, 1);
+    cache_invalidate(vq_cur.used, sizeof(vq_used_t));
+    return 1;
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
 
@@ -411,9 +572,10 @@ int main(int argc, char **argv) {
     io.notify_mult = g_ctrl.notify_mult;
 
     // DMA region: rings + cmd/resp + backing entries (fb_pages * 16 rounded to
-    // a page).
+    // a page) + the cursor-queue rings/cmd buffer.
     uint64_t entries_bytes = PAGE_ROUND((uint64_t)g_ctrl.fb_pages * 16);
-    uint64_t dma_size = PAGE_ROUND(DMA_ENTRIES_OFF + entries_bytes);
+    g_curs_off = PAGE_ROUND(DMA_ENTRIES_OFF + entries_bytes);
+    uint64_t dma_size = PAGE_ROUND(g_curs_off + CURS_RING_SIZE);
     unsigned int dma_cap = 0;
     if (sbuf_create(dma_size, CAP_RIGHT_READ | CAP_RIGHT_WRITE,
                     &dma_cap) != 0) {
@@ -432,6 +594,7 @@ int main(int argc, char **argv) {
     g_cmd_buf  = g_dma + DMA_CMD_OFF;
     g_resp_buf = g_dma + DMA_RESP_OFF;
     g_entries  = g_dma + DMA_ENTRIES_OFF;
+    g_cur_cmd  = g_dma + g_curs_off + CURS_CMD_OFF;
     for (int i = 0; i < 4096; i++) { g_cmd_buf[i] = 0; g_resp_buf[i] = 0; }
 
     // Reset + acknowledge device.
@@ -500,6 +663,20 @@ int main(int argc, char **argv) {
         dlog("[gpud] attach failed\n"); return 1;
     }
 
+    // Hardware cursor (gated, off by default in the kernel): set up the
+    // dedicated cursor queue and the cursor resource backing so the GUI can
+    // move the virtio-gpu cursor plane with `hwcursor on`. Non-fatal: if the
+    // device has no cursor queue or the resource setup fails, gpud keeps
+    // running with the software cursor (cursor requests report IOERR).
+    if (setup_cursor_queue() && gpu_cursor_resource_setup()) {
+        g_cur_ready = 1;
+        cursor_update(0, 0, 1);   // park off-screen until the GUI enables it
+        dlog("[gpud] hardware cursor ready (queue 1)\n");
+    } else {
+        g_cur_ready = 0;
+        dlog("[gpud] hardware cursor unavailable (software cursor)\n");
+    }
+
     // Create and register the flush channel.
     unsigned int ring_cap = 0;
     if (sbuf_create(PAGE_ROUND(sizeof(gpud_ring_t)),
@@ -543,7 +720,15 @@ int main(int argc, char **argv) {
         uint64_t resp = ring->resp_idx;
         if (req == resp) { yield(); continue; }
         uint32_t status = 0;
-        if (ring->type != GPUD_REQ_FLUSH) {
+        if (ring->type == GPUD_REQ_CURSOR) {
+            if (!g_cur_ready) {
+                status = 1;   // IOERR: hardware cursor not available
+            } else {
+                uint32_t cx = ring->x, cy = ring->y;
+                int hide = ring->w != 0;
+                cursor_update(cx, cy, hide);
+            }
+        } else if (ring->type != GPUD_REQ_FLUSH) {
             status = 1;   // IOERR
         } else {
             uint32_t x = ring->x, y = ring->y, w = ring->w, h = ring->h;

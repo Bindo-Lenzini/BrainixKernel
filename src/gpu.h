@@ -48,6 +48,16 @@ int gpu_recover(void);
 int gpu_flush(void);
 int gpu_flush_rect(int x, int y, int w, int h);
 
+// Hardware cursor (gated): the GUI enables it with `hwcursor on`; the software
+// cursor drawn into the framebuffer remains the default, so VNC and headless
+// CI are unaffected. gpu_cursor_setup registers the kernel-owned ARGB bitmap
+// (gpud attaches it as the virtio-gpu cursor resource backing); gpu_cursor_move
+// posts a position update (physical pixels) to the shared ring.
+int  gpu_cursor_setup(const uint32_t *bitmap, int w, int h,
+                      int hot_x, int hot_y);
+int  gpu_cursor_move(int x, int y);
+int  gpu_cursor_hide(void);
+
 // ---- Kernel-side EL0 driver wiring (see gpu.c) ----
 // gpu_ring_register / gpu_ring_clear attach/detach the flush channel gpud
 // registered (SYS_GPU_RING_REGISTER) / that died. gpu_ready reports whether a

@@ -267,3 +267,72 @@ int gpu_flush(void) {
     cache_clean(g_fb, (uint64_t)g_gpud_ctrl.fb_pages * 4096);
     return gpu_submit_flush(0, 0, (int)g_fb_w, (int)g_fb_h);
 }
+
+// ---------------------------------------------------------------------------
+// Hardware cursor (gated: the kernel only posts cursor requests when the GUI
+// enables the hardware cursor with `hwcursor on`; the software cursor drawn
+// into the framebuffer remains the default, so VNC and headless CI are
+// unaffected).
+// ---------------------------------------------------------------------------
+
+// Register the ARGB cursor bitmap the kernel owns. gpud attaches it as the
+// virtio-gpu cursor resource backing (zero-copy: the device DMA-reads it).
+// Returns 1 on success; the geometry must be non-zero and the bitmap resident.
+int gpu_cursor_setup(const uint32_t *bitmap, int w, int h,
+                     int hot_x, int hot_y) {
+    if (!bitmap || w <= 0 || h <= 0) return 0;
+    if (hot_x < 0) hot_x = 0;
+    if (hot_y < 0) hot_y = 0;
+    if (hot_x >= w) hot_x = w - 1;
+    if (hot_y >= h) hot_y = h - 1;
+    g_gpud_ctrl.cursor_pa = KVA_TO_PA(bitmap);
+    g_gpud_ctrl.cursor_w = (uint32_t)w;
+    g_gpud_ctrl.cursor_h = (uint32_t)h;
+    g_gpud_ctrl.cursor_hot_x = (uint32_t)hot_x;
+    g_gpud_ctrl.cursor_hot_y = (uint32_t)hot_y;
+    return 1;
+}
+
+// Post one hardware-cursor update to the ring and return immediately
+// (asynchronous, same single-slot protocol as a flush). Coordinates are
+// physical pixels; hide != 0 parks the cursor plane off-screen (used when the
+// GUI switches back to the software cursor). Returns 0 if gpud is still busy
+// with the previous request (the caller retries next frame; the cursor simply
+// lags a frame).
+static int gpu_submit_cursor(int x, int y, int hide) {
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
+    gpud_ring_t *r = g_ring;
+    if (!r) { spinlock_unlock_irqrestore(&g_ring_lock, st); return 0; }
+    cache_invalidate((void *)&r->magic, 64);
+    if (r->resp_idx != r->req_idx) {
+        spinlock_unlock_irqrestore(&g_ring_lock, st);
+        return 0;
+    }
+    if (!hide) {
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x > (int)g_fb_w) x = (int)g_fb_w;
+        if (y > (int)g_fb_h) y = (int)g_fb_h;
+    }
+    uint64_t req = r->req_idx;
+    r->type = GPUD_REQ_CURSOR;
+    r->x = (uint32_t)x; r->y = (uint32_t)y;
+    r->w = (uint32_t)(hide ? 1 : 0);   // 1 = park off-screen
+    r->h = 0;
+    r->status = 0xFF;                 // in-flight
+    r->req_idx = req + 1;
+    cache_clean((void *)&r->magic, 64);
+    dsb_sy();
+    spinlock_unlock_irqrestore(&g_ring_lock, st);
+    return 1;
+}
+
+int gpu_cursor_move(int x, int y) {
+    if (!g_ring) return 0;
+    return gpu_submit_cursor(x, y, 0);
+}
+
+int gpu_cursor_hide(void) {
+    if (!g_ring) return 0;
+    return gpu_submit_cursor(0, 0, 1);
+}

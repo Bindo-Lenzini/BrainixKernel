@@ -267,6 +267,11 @@ static int        g_mouse_x = 640;
 static int        g_mouse_y = 400;
 static uint32_t   g_saved_bg[MOUSE_W * FB_SCALE * MOUSE_H * FB_SCALE];
 static int        g_cursor_drawn = 0;
+// Hardware-cursor gate. Off by default: the software cursor (drawn into the
+// framebuffer, always last) is the known-good path and VNC/headless CI are
+// unaffected. `hwcursor on` (ksh) moves the cursor to the virtio-gpu cursor
+// plane driven through the shared ring.
+static int        g_hw_cursor = 0;
 static int        g_ui_ready = 0;
 
 static int        g_drag_active = 0;
@@ -407,12 +412,47 @@ static const uint8_t cursor_pattern[MOUSE_H][MOUSE_W] = {
     {0,0,0,0,0,0,0,0,0,1,0,0},
 };
 
+// Hardware-cursor bitmap (ARGB, physical resolution), attached by gpud as the
+// virtio-gpu cursor resource backing. Sized to hold the scaled arrow.
+#define HW_CURSOR_W 32
+#define HW_CURSOR_H 40
+static uint32_t g_hw_cursor_bmp[HW_CURSOR_W * HW_CURSOR_H];
+
+static void hw_cursor_build(void) {
+    for (int j = 0; j < HW_CURSOR_H; j++)
+        for (int i = 0; i < HW_CURSOR_W; i++)
+            g_hw_cursor_bmp[(size_t)j * HW_CURSOR_W + i] = 0;   // transparent
+    for (int j = 0; j < MOUSE_H; j++) {
+        for (int i = 0; i < MOUSE_W; i++) {
+            if (!cursor_pattern[j][i]) continue;
+            uint32_t col = 0xFFFFFFFF;
+            if (i == 0 || j == 0 || i == MOUSE_W - 1 ||
+                cursor_pattern[j][i - 1] == 0 || cursor_pattern[j][i + 1] == 0)
+                col = 0xFF000000;                     // black outline
+            for (int dy = 0; dy < FB_SCALE; dy++)
+                for (int dx = 0; dx < FB_SCALE; dx++) {
+                    int px = i * FB_SCALE + dx;
+                    int py = j * FB_SCALE + dy;
+                    g_hw_cursor_bmp[(size_t)py * HW_CURSOR_W + px] = col;
+                }
+        }
+    }
+}
+
 static void cursor_hide(void) {
+    if (g_hw_cursor) return;          // hw cursor is a separate plane; nothing in fb
     if (!g_cursor_drawn) return;
     fb_put_pixels(g_mouse_x, g_mouse_y, MOUSE_W, MOUSE_H, g_saved_bg);
     g_cursor_drawn = 0;
 }
 static void cursor_show(void) {
+    if (g_hw_cursor) {
+        // Move the hardware cursor plane to the current position. If the ring
+        // is busy (a frame flush in flight) the update is dropped and retried
+        // on the next frame — the cursor simply lags a frame.
+        gpu_cursor_move(g_mouse_x * FB_SCALE, g_mouse_y * FB_SCALE);
+        return;
+    }
     if (g_cursor_drawn) return;
     fb_get_pixels(g_mouse_x, g_mouse_y, MOUSE_W, MOUSE_H, g_saved_bg);
     for (int j = 0; j < MOUSE_H; j++) {
@@ -590,6 +630,42 @@ void kwin_cmd_help(win_t *w) {
     win_puts(w, "  edit <file> - open in editor");
     win_puts(w, "  wallpaper [preset|image]");
     win_puts(w, "  images - photos - personalize");
+    win_puts(w, "  hwcursor [on|off] - virtio-gpu cursor plane");
+}
+
+// Toggle the hardware cursor (virtio-gpu cursor plane) at runtime. Off by
+// default: the software cursor drawn into the framebuffer is the known-good
+// path (VNC and headless CI are unaffected). The hardware cursor is a separate
+// plane, so the framebuffer no longer carries the cursor while it is on.
+void kwin_cmd_hwcursor(win_t *w, const char *arg) {
+    int want = -1;
+    const char *a = arg ? arg : "";
+    int on  = (a[0] == 'o' && a[1] == 'n' && a[2] == 0);
+    int off = (a[0] == 'o' && a[1] == 'f' && a[2] == 'f' && a[3] == 0);
+    if (on) want = 1;
+    else if (off) want = 0;
+    if (want < 0) {
+        win_puts(w, "usage: hwcursor on|off (current: ");
+        win_puts(w, g_hw_cursor ? "on" : "off");
+        win_puts(w, ")");
+        return;
+    }
+    if (want == g_hw_cursor) {
+        win_puts(w, g_hw_cursor ? "hardware cursor already on" :
+                                "hardware cursor already off");
+        return;
+    }
+    if (want) {
+        cursor_hide();                       // clear the software cursor
+        g_hw_cursor = 1;
+        gpu_cursor_move(g_mouse_x * FB_SCALE, g_mouse_y * FB_SCALE);
+        win_puts(w, "hardware cursor: on (virtio-gpu cursor plane)");
+    } else {
+        g_hw_cursor = 0;
+        gpu_cursor_hide();                   // park the cursor plane off-screen
+        cursor_show();                       // software cursor returns
+        win_puts(w, "hardware cursor: off (software cursor)");
+    }
 }
 void kwin_cmd_ver(win_t *w) {
     win_puts(w, "BrainixKernel kernel v" BRAINIX_VERSION);
@@ -1376,6 +1452,13 @@ void kernel_main(uint64_t dtb) {
     uint32_t *fb = gpu_create_framebuffer(2560, 1600);
     if (!fb) panic("fb alloc failed");
     fb_init(fb, 2560, 1600, 2560);
+
+    // Hardware-cursor bitmap (gated, off by default): build the ARGB arrow and
+    // register it so gpud can attach it as the virtio-gpu cursor resource
+    // backing. The software cursor remains the default.
+    hw_cursor_build();
+    gpu_cursor_setup(g_hw_cursor_bmp, HW_CURSOR_W, HW_CURSOR_H, 0, 0);
+    uart_puts("  [gpu] hardware-cursor bitmap registered (gated, off)\n");
 
     uart_puts("[step 39] ttf_init (JetBrains Mono, TrueType)\n");
     ttf_init();

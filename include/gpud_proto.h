@@ -59,12 +59,22 @@ typedef struct {
     uint32_t fb_h;          // framebuffer height (pixels)
     uint32_t fb_pages;      // framebuffer page count
     uint32_t fb_buffers;    // swapchain buffer count (1 = single-buffer)
+    uint64_t cursor_pa;     // hardware-cursor ARGB bitmap physical base
+    uint32_t cursor_w;      // cursor bitmap width (pixels)
+    uint32_t cursor_h;      // cursor bitmap height (pixels)
+    uint32_t cursor_hot_x;  // cursor hotspot x (pixels)
+    uint32_t cursor_hot_y;  // cursor hotspot y (pixels)
 } gpud_ctrl_t;
 
 // Flush request/response channel (gpud -> kernel registration). Single
 // synchronous slot: the kernel posts one flush rectangle, gpud performs the
 // virtio-gpu transfer + flush and publishes the completion.
 #define GPUD_REQ_FLUSH   1
+// Hardware cursor: the kernel posts the cursor position (x,y) and gpud moves
+// the virtio-gpu cursor plane to it. Only used when the GUI's hardware cursor
+// is enabled (ksh `hwcursor on`); the software cursor (drawn into the
+// framebuffer) remains the default, so VNC and headless CI are unaffected.
+#define GPUD_REQ_CURSOR  2
 
 // Ring control fields, padded to exactly one 64-byte cache line so the
 // kernel's bounded wait (which invalidates only this line) never touches data.
@@ -73,8 +83,8 @@ typedef struct {
     volatile uint32_t state;     // 0 = init, 1 = ready, 2 = error
     volatile uint64_t req_idx;   // kernel submits (producer)
     volatile uint64_t resp_idx;  // gpud completes (producer)
-    volatile uint32_t type;      // GPUD_REQ_FLUSH
-    volatile uint32_t x, y, w, h;// flush rectangle (pixels)
+    volatile uint32_t type;      // GPUD_REQ_FLUSH or GPUD_REQ_CURSOR
+    volatile uint32_t x, y, w, h;// flush rect (pixels) or cursor pos (x,y)
     volatile uint32_t status;    // 0 OK, 1 IOERR, 0xFF in-flight
     volatile uint32_t crash_req; // 1 = supervisor crash test: gpud self-faults
     uint8_t pad[20];             // pad to 64 bytes (one cache line)
