@@ -1099,7 +1099,11 @@ static void draw_dock(void) {
 
 static void draw_desktop(void) {
     wallpaper_draw();
-    backdrop_capture();
+    // Only sample the blur source when the wallpaper was just repainted over
+    // the whole screen. During a damage redraw the clip is active and the rest
+    // of the framebuffer still holds the previous frame (windows included), so
+    // capturing here would smear window content into the frosted panels.
+    if (!fb_clip_active()) backdrop_capture();
     desktop_draw();
     draw_top_bar();
     draw_dock();
