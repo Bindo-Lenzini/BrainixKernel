@@ -42,7 +42,8 @@ static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
     TCR_IRGN1_WBWA | TCR_ORGN1_WBWA | TCR_SH1_IS | TCR_TG1_4K | \
     TCR_IPS_40BIT )
 
-#define MAIR_VALUE 0xFFull
+// TCR_EL1 / MAIR_EL1 values come from mmu.h (single source for the boot map
+// and mmu_init; see MAIR_IDX_* / MAIR_VALUE).
 
 // ---------- Descriptor bits ----------
 #define PTE_VALID       (1ull << 0)

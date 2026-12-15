@@ -96,6 +96,7 @@ C_SOURCES := \
     $(SRC_DIR)/virtio_net.c \
     $(SRC_DIR)/pci.c \
     $(SRC_DIR)/gpu.c \
+    $(SRC_DIR)/vmo.c \
     $(SRC_DIR)/fb.c \
     $(SRC_DIR)/input.c \
     $(SRC_DIR)/win.c \

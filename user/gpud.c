@@ -538,6 +538,11 @@ int main(int argc, char **argv) {
         dlog("[gpud] bad control block\n");
         return 1;
     }
+    dlog("[gpud] fb VMO: ");
+    dlog(g_ctrl.fb_attr == 0 ? "Normal-WB" :
+         g_ctrl.fb_attr == 1 ? "Device-nGnRnE" : "Normal-NC");
+    dlog((g_ctrl.fb_flags & 1) ? " DMA-coherent" : "");
+    dlog((g_ctrl.fb_flags & 2) ? " cacheable\n" : "\n");
 
     // Capability-mediated zero-copy swapchain: the framebuffer is a bounded
     // CAP_TYPE_DMA_BUF the kernel minted into our CSpace. Resolve its physical

@@ -24,6 +24,7 @@
 #include "pci.h"
 #include "physmem.h"
 #include "mmu.h"
+#include "vmo.h"
 #include "spinlock.h"
 
 extern void uart_puts(const char *s);
@@ -62,10 +63,14 @@ static gpud_ring_t *g_ring;       // KVA of the registered ring, or 0
 gpud_ctrl_t g_gpud_ctrl;
 
 // Kernel-owned framebuffer (the GUI draws here; gpud attaches it as backing).
+// Formalized as a VMO so the memory type (MAIR attribute) and coherence
+// contract (DMA-coherent: cache-clean before present) are part of the object,
+// not a bare page pointer. gpud reads the attribute/flags from the control
+// block so the device driver knows how to treat the swapchain buffer.
+static vmo_t *g_fb_vmo = 0;
 static uint32_t *g_fb = 0;
 static uint32_t  g_fb_w = 0;
 static uint32_t  g_fb_h = 0;
-static uint32_t  g_fb_pages = 0;
 
 int gpu_init(uint64_t ecam_base) {
     gpud_ctrl_t *ctrl = &g_gpud_ctrl;
@@ -139,25 +144,27 @@ int gpu_init(uint64_t ecam_base) {
 uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h) {
     uint32_t fb_pages, entries_pages;
     if (!gpu_framebuffer_layout(w, h, &fb_pages, &entries_pages)) return 0;
-    if (g_fb) {
-        for (uint32_t i = 0; i < g_fb_pages; i++)
-            phys_free_page((uint8_t *)g_fb + (uint64_t)i * 4096);
-    }
-    g_fb = (uint32_t *)phys_alloc_pages(fb_pages);
-    if (!g_fb) return 0;
+    if (g_fb_vmo) vmo_unref(g_fb_vmo);
+    g_fb_vmo = vmo_alloc_contig(fb_pages, VMO_ATTR_NORMAL_WB,
+                                VMO_FLAG_DMA_COHERENT | VMO_FLAG_CACHEABLE);
+    if (!g_fb_vmo) return 0;
+    g_fb = (uint32_t *)PA_TO_KVA(g_fb_vmo->pa);
     g_fb_w = w;
     g_fb_h = h;
-    g_fb_pages = fb_pages;
-    g_gpud_ctrl.fb_pa = KVA_TO_PA(g_fb);
+    g_gpud_ctrl.fb_pa = g_fb_vmo->pa;
     g_gpud_ctrl.fb_w = w;
     g_gpud_ctrl.fb_h = h;
     g_gpud_ctrl.fb_pages = fb_pages;
     g_gpud_ctrl.fb_buffers = 1;   // single-buffer capability swapchain
-    uart_puts("  [gpu] fb at ");
-    uart_puthex((uint64_t)g_fb);
+    g_gpud_ctrl.fb_attr = g_fb_vmo->attr;   // VMO_ATTR_NORMAL_WB (MAIR idx 0)
+    g_gpud_ctrl.fb_flags = g_fb_vmo->flags; // DMA-coherent cacheable
+    uart_puts("  [gpu] fb VMO: ");
+    uart_puthex(g_fb_vmo->pa);
     uart_puts(" pages=");
     uart_putu((uint64_t)fb_pages);
-    uart_puts("\n");
+    uart_puts(" attr=Normal-WB (MAIR idx ");
+    uart_putu((uint64_t)g_fb_vmo->attr);
+    uart_puts(") DMA-coherent\n");
     return g_fb;
 }
 

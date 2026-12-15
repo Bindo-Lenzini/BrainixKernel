@@ -1370,6 +1370,14 @@ void kernel_main(uint64_t dtb) {
     uart_puts("[step 1] logical CPUs: ");
     uart_putu((uint64_t)cpu_count());
     uart_puts(", boot CPU=0\n");
+    // MAIR_EL1 memory attributes (mmu.h): index 0 = Normal WB cacheable
+    // (RAM + framebuffer VMO), index 1 = Device-nGnRnE (MMIO), index 2 =
+    // Normal non-cacheable (reserved). This is the attribute table backing
+    // every stage-1 mapping; the zero-copy framebuffer VMO is index 0 and is
+    // DMA-coherent (cache-clean before present).
+    uart_puts("[step 3] MAIR_EL1=");
+    uart_puthex(MAIR_VALUE);
+    uart_puts("  [0]=Normal-WB [1]=Device-nGnRnE [2]=Normal-NC\n");
     uart_puts("[step 2] init GICv2 distributor\n");
     gic_init();
     ram_bank_t banks[DTB_MAX_RAM_BANKS];

@@ -7,6 +7,35 @@
 // Смещение ядра: KVA = PA + KERNEL_VA_OFFSET (верхняя половина VA).
 #define KERNEL_VA_OFFSET  0xFFFF000000000000ULL
 
+// ---------- MAIR_EL1 (memory attributes) ----------
+// Stage-1 MAIR_EL1 encodes an 8-bit attribute per AttrIndx. The kernel uses
+// three indices: index 0 for Normal Write-Back cacheable RAM (the linear map
+// and the framebuffer — the device DMA-reads the fb after a cache clean, so
+// WB + clean-before-present is the coherent zero-copy path), index 1 for
+// Device-nGnRnE MMIO (strongly-ordered, non-cacheable), and index 2 reserved
+// for Normal non-cacheable (write-combining / streaming DMA). Both the boot
+// map (_start.S) and mmu_init must agree, so these are the single source.
+#define MAIR_IDX_NORMAL_WB   0
+#define MAIR_IDX_DEVICE      1
+#define MAIR_IDX_NORMAL_NC   2
+
+#define MAIR_ATTR_NORMAL_WB  0x44ull   // Normal WB RA WA cacheable
+#define MAIR_ATTR_DEVICE     0x00ull   // Device-nGnRnE (strongly-ordered)
+#define MAIR_ATTR_NORMAL_NC  0x33ull   // Normal non-cacheable (0b0011 inner+outer)
+
+#define MAIR_VALUE ( \
+    (MAIR_ATTR_NORMAL_WB << (8 * MAIR_IDX_NORMAL_WB)) | \
+    (MAIR_ATTR_DEVICE    << (8 * MAIR_IDX_DEVICE))    | \
+    (MAIR_ATTR_NORMAL_NC << (8 * MAIR_IDX_NORMAL_NC)) )
+
+// A framebuffer VMO is Normal WB (index 0) and DMA-coherent: the kernel cache-
+// cleans it before present so the device's DMA reads see the latest pixels.
+#define VMO_ATTR_NORMAL_WB  MAIR_IDX_NORMAL_WB
+#define VMO_ATTR_DEVICE     MAIR_IDX_DEVICE
+#define VMO_ATTR_NORMAL_NC  MAIR_IDX_NORMAL_NC
+#define VMO_FLAG_DMA_COHERENT (1u << 0)
+#define VMO_FLAG_CACHEABLE     (1u << 1)
+
 #ifdef MMU_HOST_TEST
 #define PA_TO_KVA(pa)  ((void *)(uintptr_t)(pa))
 #define KVA_TO_PA(kva) ((uint64_t)(uintptr_t)(kva))

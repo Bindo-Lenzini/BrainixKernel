@@ -183,7 +183,12 @@ smp_secondary_park:
 // boot_mmu_setup — минимальная MMU: 1GB блоки, TTBR0 = TTBR1.
 // ============================================================
 boot_mmu_setup:
-    movz x0, #0xFF
+    // MAIR_EL1 = 0x00330044: AttrIndx0 = Normal WB (0x44), AttrIndx1 =
+    // Device-nGnRnE (0x00), AttrIndx2 = Normal non-cacheable (0x33). Matches
+    // mmu.h MAIR_VALUE — the boot map and mmu_init must agree (index 0 for
+    // RAM/fb, index 1 for MMIO).
+    movz x0, #0x44
+    movk x0, #0x33, lsl #16
     msr mair_el1, x0
 
     ldr x0, =0x2B5103510

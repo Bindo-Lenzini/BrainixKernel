@@ -59,6 +59,9 @@ typedef struct {
     uint32_t fb_h;          // framebuffer height (pixels)
     uint32_t fb_pages;      // framebuffer page count
     uint32_t fb_buffers;    // swapchain buffer count (1 = single-buffer)
+    uint32_t fb_attr;       // VMO MAIR attribute index (VMO_ATTR_*)
+    uint32_t fb_flags;      // VMO flags (VMO_FLAG_DMA_COHERENT | CACHEABLE)
+    uint32_t fb_reserved;
     uint64_t cursor_pa;     // hardware-cursor ARGB bitmap physical base
     uint32_t cursor_w;      // cursor bitmap width (pixels)
     uint32_t cursor_h;      // cursor bitmap height (pixels)
