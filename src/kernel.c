@@ -969,6 +969,13 @@ static void gui_task(void) {
 // check is still in flight (which would make the crash/restart timing racy).
 static volatile int g_netboot_pings_done = 0;
 
+// Set once blkboot_task has finished its bkfs_init/format (mount, format or
+// incompatible). The crash-test task waits for this so it never arms blkd to
+// self-fault while the kernel is still reading the disk through blkd (a crash
+// mid-initialization would corrupt the bkfs_init result and, on a fresh disk,
+// make BKFS report "incompatible" instead of formatting).
+static volatile int g_bkfs_init_done = 0;
+
 // Network bring-up, deferred to a kernel task because it needs the EL0 netd
 // driver to be running: netd probes the virtio-net device and registers the
 // frame channel (SYS_NET_RING_REGISTER) before the kernel stack can send/receive
@@ -1062,6 +1069,7 @@ static void blkboot_task(void) {
     } else {
         uart_puts("  [bkfs] incompatible or migration failed; not formatting\n");
     }
+    g_bkfs_init_done = 1;
     uart_puts("  [blkboot] disk ready\n");
     for (;;) yield_kernel();
 }
@@ -1087,14 +1095,17 @@ static void blkboot_task(void) {
 // do with the same bounded MMIO/SBUF authority, so reaching "ready" again is a
 // runtime proof it was re-granted at least the authority it needs.
 // ---------------------------------------------------------------------------
-#define DRVCRASH_SETTLE_TICKS (60 * 5)   // ~5s after the last driver is ready
+#define DRVCRASH_SETTLE_TICKS (60 * 8)   // ~8s after the last boot activity
 
 static int drvcrash_wait_stable(void) {
-    // Bounded wait for boot stability: the netboot pings are done and every
-    // EL0 driver has registered its ring.
+    // Bounded wait for boot stability: the netboot pings are done, blkboot has
+    // finished using blkd for bkfs_init/format, and every EL0 driver has
+    // registered its ring. Gating on g_bkfs_init_done is what stops the crash
+    // test from arming blkd while the kernel is still reading the disk through
+    // it (a crash mid-init corrupts the bkfs_init result).
     for (int i = 0; i < 400000; i++) {
-        if (g_netboot_pings_done && blkd_ready() && gpu_ready() &&
-            inputd_ready() && vnet_ready())
+        if (g_netboot_pings_done && g_bkfs_init_done && blkd_ready() &&
+            gpu_ready() && inputd_ready() && vnet_ready())
             return 1;
         yield_kernel();
     }

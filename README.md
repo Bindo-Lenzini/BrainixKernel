@@ -236,8 +236,10 @@ files. The service runs with the default unprivileged user credentials.
   (so a reincarnated instance never inherits a stale crash request from a
   reused sbuf page).
 - Add a `drvcrash` kernel task that proves the full cycle per driver: it waits
-  for boot to stabilize (all drivers ready, netboot pings done), lets the early
-  smoke checks settle, then arms netd/blkd/inputd/gpud one at a time and waits
+  for boot to stabilize (all drivers ready, netboot pings done, bkfs_init
+  complete — so it never arms blkd while the kernel is still reading the disk
+  through it), lets the early smoke checks settle, then arms
+  netd/blkd/inputd/gpud one at a time and waits
   for the Reincarnation Supervisor to reincarnate each with an advanced
   instance generation and a freshly registered ring. Because a restarted driver
   must re-fetch its write-once control block, re-map the BAR and re-allocate +
