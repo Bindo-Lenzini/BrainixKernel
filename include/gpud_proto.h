@@ -1,0 +1,75 @@
+// BrainixKernel — include/gpud_proto.h
+//
+// Shared protocol between the kernel and the EL0 virtio-gpu driver (gpud).
+// This is the ABI the kernel GPU/framebuffer layer and the user-space driver
+// agree on:
+//
+//  - gpud_ctrl_t: a write-once device control block the kernel fills (probe +
+//    framebuffer allocation) and gpud fetches with SYS_GPU_CTRL_GET on every
+//    start. It tells the driver where the virtio-gpu BAR lives and the virtio
+//    region offsets inside it, and where the kernel-owned framebuffer is (its
+//    physical base + dimensions). gpud maps the BAR through its bounded
+//    CAP_TYPE_MMIO capability and drives the device without re-parsing PCI.
+//
+//  - gpud_ring_t: the kernel<->gpud flush channel, owned by gpud (a CAP_TYPE_SBUF
+//    it creates), mapped into both sides. It is a single synchronous slot: the
+//    kernel posts a flush rectangle (x,y,w,h) after cache-cleaning the dirty
+//    framebuffer rows, gpud issues TRANSFER_TO_HOST_2D + RESOURCE_FLUSH on the
+//    device control queue (reading the framebuffer through the backing entries
+//    it attached, which point at the kernel-owned fb pages) and publishes the
+//    completion (resp_idx). req_idx/resp_idx follow the virtio-style ordering
+//    with cache clean/invalidate at the producer/consumer boundary.
+//
+// The framebuffer stays kernel-owned (allocated once at boot): only the ring
+// and the device control queue are gpud-owned, so a restarted instance
+// re-attaches a fresh ring and re-attaches the same fb backing without the
+// kernel remapping its framebuffer.
+
+#ifndef BRAINIX_GPUD_PROTO_H
+#define BRAINIX_GPUD_PROTO_H
+
+#include <stdint.h>
+
+#define GPUD_CTRL_MAGIC    0x47505544u            // "GPUD"
+#define GPUD_RING_MAGIC    0x47505552u            // "GPUR"
+
+// Device control block (kernel -> gpud, write-once, fetched via
+// SYS_GPU_CTRL_GET). All offsets are byte offsets within the virtio-gpu BAR;
+// bar_pa is the BAR's physical base.
+typedef struct {
+    uint32_t magic;         // GPUD_CTRL_MAGIC
+    uint32_t bar_size;      // BAR window size (bytes)
+    uint64_t bar_pa;        // virtio-gpu BAR physical base
+    uint64_t common_off;    // common cfg region offset in BAR
+    uint64_t notify_off;    // notify region offset in BAR
+    uint64_t device_off;    // device cfg region offset in BAR
+    uint64_t isr_off;       // isr status region offset in BAR
+    uint32_t notify_mult;   // notify region stride multiplier
+    uint32_t reserved;
+    uint64_t fb_pa;         // kernel-owned framebuffer physical base
+    uint32_t fb_w;          // framebuffer width (pixels)
+    uint32_t fb_h;          // framebuffer height (pixels)
+    uint32_t fb_pages;      // framebuffer page count
+    uint32_t reserved2;
+} gpud_ctrl_t;
+
+// Flush request/response channel (gpud -> kernel registration). Single
+// synchronous slot: the kernel posts one flush rectangle, gpud performs the
+// virtio-gpu transfer + flush and publishes the completion.
+#define GPUD_REQ_FLUSH   1
+
+// Ring control fields, padded to exactly one 64-byte cache line so the
+// kernel's bounded wait (which invalidates only this line) never touches data.
+typedef struct {
+    volatile uint32_t magic;     // GPUD_RING_MAGIC
+    volatile uint32_t state;     // 0 = init, 1 = ready, 2 = error
+    volatile uint64_t req_idx;   // kernel submits (producer)
+    volatile uint64_t resp_idx;  // gpud completes (producer)
+    volatile uint32_t type;      // GPUD_REQ_FLUSH
+    volatile uint32_t x, y, w, h;// flush rectangle (pixels)
+    volatile uint32_t status;    // 0 OK, 1 IOERR, 0xFF in-flight
+    volatile uint32_t reserved;
+    uint8_t pad[24];             // pad to 64 bytes (one cache line)
+} gpud_ring_t;
+
+#endif // BRAINIX_GPUD_PROTO_H

@@ -78,6 +78,8 @@
 #define SYS_CAP_FIND_N       72
 #define SYS_INPUT_CTRL_GET   73
 #define SYS_INPUT_RING_REGISTER 74
+#define SYS_GPU_CTRL_GET     75
+#define SYS_GPU_RING_REGISTER 76
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

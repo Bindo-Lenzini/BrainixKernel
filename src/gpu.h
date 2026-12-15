@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include "virtio.h"
+#include "gpud_proto.h"
 
 #define VIRTIO_GPU_CTRL_HDR_SIZE 24u
 
@@ -46,5 +47,19 @@ int gpu_recover(void);
 // Полный flush. Частичный, к сожалению, QEMU обрабатывает неверно.
 int gpu_flush(void);
 int gpu_flush_rect(int x, int y, int w, int h);
+
+// ---- Kernel-side EL0 driver wiring (see gpu.c) ----
+// gpu_ring_register / gpu_ring_clear attach/detach the flush channel gpud
+// registered (SYS_GPU_RING_REGISTER) / that died. gpu_ready reports whether a
+// live ring is attached (gpu_flush/gpu_flush_rect are no-ops until then). The
+// framebuffer stays kernel-owned; only the ring swaps on reincarnation.
+void     gpu_ring_register(uint64_t ring_pa);
+void     gpu_ring_clear(void);
+int      gpu_ready(void);
+
+// The write-once gpud device control block (BAR physical base + virtio region
+// offsets + kernel-owned framebuffer PA/geometry), filled by gpu_init and
+// gpu_create_framebuffer, copied to gpud by SYS_GPU_CTRL_GET.
+extern gpud_ctrl_t g_gpud_ctrl;
 
 #endif

@@ -24,7 +24,7 @@ feature is complete or fully validated.
 | --- | --- |
 | Six-stage roadmap | **Target: through February 2027** — approximate planning window, not a release commitment |
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
-| Capability security | Foundations exist: per-task CSpaces, attenuation, cascade revocation, device-resource (MMIO/DMA) capabilities, and the service reincarnation supervisor. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven by the `uartd` pilot; the complete revocation/CSpace model and remaining driver ports are in progress |
+| Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -223,6 +223,35 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-15 — Remaining EL0 driver ports + runtime CSpace validation gate
+
+- Port the virtio-input devices (keyboard + tablet) to a supervised EL0 driver
+  (`inputd`): the kernel probes both BARs and mints a bounded `CAP_TYPE_MMIO`
+  over each; `inputd` translates raw events (layout/modifiers, absolute
+  position + buttons) and posts them to an `inputd_ring_t` event channel the
+  GUI drains each frame. New `cap_find_n`/`SYS_CAP_FIND_N` (72) lets a driver
+  address several capabilities of one type; `SYS_INPUT_CTRL_GET`/`RING_REGISTER`
+  (73/74) mirror the blkd ctrl/ring pattern. The old in-kernel `kbd.c`/`mouse.c`
+  are removed; `src/input.c` exposes the same `kbd_*`/`mouse_*` API backed by
+  the ring.
+- Port the virtio-gpu device to a supervised EL0 driver (`gpud`): the kernel
+  keeps owning the framebuffer (allocated once at boot) and hands `gpud` its
+  physical base + geometry in a write-once `gpud_ctrl_t`; `gpud` maps the BAR,
+  attaches the fb as the scanout backing, and services flush rectangles the GUI
+  posts to a `gpud_ring_t`. `SYS_GPU_CTRL_GET`/`RING_REGISTER` (75/76). Because
+  the framebuffer stays kernel-owned, only the flush ring swaps on
+  reincarnation.
+- Add a runtime CSpace/revocation validation gate (`user/captest.c`): the kernel
+  mints a `CAP_TYPE_SERVICE` capability into captest, which derives an
+  attenuated child, proves derivation cannot escalate, revokes a subtree
+  (cascade) and verifies generation-tagged handles go stale — the user-visible
+  half of the CSpace gates (the host cap tests cover the model in depth).
+  `SYS_CAP_FIND/DERIVE/REVOKE/DELETE/RIGHTS` (44-47, 66) are now exercised end
+  to end in the live kernel.
+- Smoke gates: `BRAINIX_CAP_VALIDATION_OK`, `BRAINIX_INPUTD_RUNNING`,
+  `BRAINIX_GPUD_RUNNING` and `BRAINIX_GPUD_FLUSH_OK` (a first successful
+  framebuffer transfer, not just registration).
 
 ### 2026-12-15 — EL0 driver framework + uartd pilot (capability-routed MMIO/IRQ)
 

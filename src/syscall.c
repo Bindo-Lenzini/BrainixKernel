@@ -29,6 +29,7 @@
 #include "virtio_net.h"
 #include "blk.h"
 #include "input.h"
+#include "gpu.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -2218,6 +2219,26 @@ static uint64_t sys_input_ctrl_get(uint64_t user_buf, uint64_t len) {
     return sizeof(inputd_ctrl_t);
 }
 
+static uint64_t sys_gpu_ring_register(uint64_t ring_pa) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!ring_pa || (ring_pa & 0xFFF)) return (uint64_t)-1;
+    gpu_ring_register(ring_pa);
+    return 0;
+}
+
+static uint64_t sys_gpu_ctrl_get(uint64_t user_buf, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!user_buf || len < sizeof(gpud_ctrl_t)) return (uint64_t)-1;
+    if (copy_to_user((void *)user_buf, &g_gpud_ctrl,
+                     sizeof(gpud_ctrl_t)) < 0)
+        return (uint64_t)-1;
+    return sizeof(gpud_ctrl_t);
+}
+
 // Copy the write-once blkd device control block (BAR physical base + virtio
 // region offsets) to the caller. Gated on the caller holding a CAP_TYPE_MMIO,
 // so only the device driver blkd can fetch it; called by blkd on every start
@@ -2389,6 +2410,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_CAP_FIND_N) ret = sys_cap_find_n(a0, a1);
     if (nr == SYS_INPUT_CTRL_GET) ret = sys_input_ctrl_get(a0, a1);
     if (nr == SYS_INPUT_RING_REGISTER) ret = sys_input_ring_register(a0);
+    if (nr == SYS_GPU_CTRL_GET) ret = sys_gpu_ctrl_get(a0, a1);
+    if (nr == SYS_GPU_RING_REGISTER) ret = sys_gpu_ring_register(a0);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

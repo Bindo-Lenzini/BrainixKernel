@@ -153,7 +153,7 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/io.o \
     $(BUILD_DIR)/user/vfs_client.o
 
-USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo smpstress uartd netd blkd inputd captest
+USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo smpstress uartd netd blkd inputd gpud captest
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \

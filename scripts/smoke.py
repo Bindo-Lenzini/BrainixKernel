@@ -56,6 +56,18 @@ CAP_VALIDATION_FAIL = b"BRAINIX_CAP_VALIDATION_FAIL"
 # each frame; the driver is supervised like netd/blkd and reincarnates on crash.
 INPUTD_RUNNING = b"BRAINIX_INPUTD_RUNNING"
 
+# EL0 virtio-gpu driver (gpud): gpud must start, attach the kernel-owned
+# framebuffer as the scanout backing, register its flush channel with the
+# kernel, and post its RUNNING marker. The GUI draws into the framebuffer and
+# posts flush rectangles to the ring; the driver is supervised like the others.
+GPUD_RUNNING = b"BRAINIX_GPUD_RUNNING"
+
+# First successful framebuffer flush: proves gpud actually performs a
+# TRANSFER_TO_HOST_2D + RESOURCE_FLUSH (device responds OK), not merely that it
+# registered. A blank/dead GPU would hang on GPUD_FLUSH_OK.
+GPUD_FLUSH_OK = b"BRAINIX_GPUD_FLUSH_OK"
+GPUD_FLUSH_FAIL = b"BRAINIX_GPUD_FLUSH_FAIL"
+
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
 # they genuinely never appeared; they are never expected to co-occur.
@@ -72,6 +84,8 @@ MARKERS = [
     ("bkfs", BKFS_READY),
     ("cap_validation", CAP_VALIDATION_OK),
     ("inputd", INPUTD_RUNNING),
+    ("gpud", GPUD_RUNNING),
+    ("gpud_flush", GPUD_FLUSH_OK),
     ("guest_ok", GUEST_SECURITY_OK),
 ]
 
@@ -213,6 +227,10 @@ def run_smoke(args, log_path, serial_socket_path):
                 print("SMOKE_FAIL: CAP_VALIDATION_TEST_FAILED", file=sys.stderr)
                 return 14
 
+            if GPUD_FLUSH_FAIL in log_data:
+                print("SMOKE_FAIL: GPU_FLUSH_TEST_FAILED", file=sys.stderr)
+                return 15
+
             if SMP_STRESS_FAIL in log_data:
                 print("SMOKE_FAIL: SMP_STRESS_FAILED (no task ran on an AP)",
                       file=sys.stderr)
@@ -246,13 +264,15 @@ def run_smoke(args, log_path, serial_socket_path):
                     ping_ok and
                     BLKD_RUNNING in log_data and BKFS_READY in log_data and
                     CAP_VALIDATION_OK in log_data and
-                    INPUTD_RUNNING in log_data):
+                    INPUTD_RUNNING in log_data and
+                    GPUD_RUNNING in log_data and
+                    GPUD_FLUSH_OK in log_data):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel; EL0 virtio-gpu driver (gpud) running and flushing the framebuffer through the shared ring")
                 return 0
 
             if process.poll() is not None:
@@ -310,6 +330,10 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "CAP_VALIDATION_INCOMPLETE"
         elif INPUTD_RUNNING not in log_data:
             result = "INPUTD_PILOT_INCOMPLETE"
+        elif GPUD_RUNNING not in log_data:
+            result = "GPUD_PILOT_INCOMPLETE"
+        elif GPUD_FLUSH_OK not in log_data:
+            result = "GPU_FLUSH_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)

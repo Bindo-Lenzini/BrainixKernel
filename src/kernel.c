@@ -1333,6 +1333,7 @@ void kernel_main(uint64_t dtb) {
     task_t *blkd_task = 0;
     task_t *captest_task = 0;
     task_t *inputd_task = 0;
+    task_t *gpud_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1635,6 +1636,60 @@ void kernel_main(uint64_t dtb) {
             }
         }
 
+        // EL0 virtio-gpu driver (gpud). The kernel probed the virtio-gpu BAR in
+        // gpu_init and allocated the framebuffer in gpu_create_framebuffer,
+        // filling the write-once gpud_ctrl_t with the BAR physical base + virtio
+        // region offsets and the kernel-owned framebuffer PA/geometry. gpud maps
+        // the BAR through a bounded CAP_TYPE_MMIO capability, attaches the
+        // framebuffer as the scanout backing, and services flush requests the
+        // GUI posts to a registered gpud_ring_t. It is supervised like the other
+        // EL0 drivers: a crash reincarnates it, and because the framebuffer
+        // stays kernel-owned only the flush ring swaps.
+        {
+            const initrd_file_t *gpud_file = initrd_find("gpud.elf");
+            if (gpud_file) {
+                task_t *gt = task_create_from_elf(
+                    "gpud", gpud_file->data, gpud_file->size);
+                if (!gt) {
+                    uart_puts("  [gpud] task_create_from_elf failed\n");
+                } else if (g_gpud_ctrl.magic != GPUD_CTRL_MAGIC ||
+                           !g_gpud_ctrl.fb_pa) {
+                    uart_puts("  [gpud] control block not initialized\n");
+                    task_destroy(gt);
+                } else {
+                    gpud_task = gt;
+                    svc_authority_t gpud_auth;
+                    gpud_auth.cap_count = 1;
+                    gpud_auth.caps[0].type = CAP_TYPE_MMIO;
+                    gpud_auth.caps[0].object_ptr = g_gpud_ctrl.bar_pa;
+                    gpud_auth.caps[0].range_len = g_gpud_ctrl.bar_size;
+                    gpud_auth.caps[0].rights =
+                        CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    gpud_auth.ipc_count = 0;
+                    if (cap_mint_template(gpud_task->cspace,
+                                          gpud_auth.caps,
+                                          gpud_auth.cap_count) != 0) {
+                        uart_puts("  [gpud] cap_mint_template failed\n");
+                        task_destroy(gpud_task);
+                        gpud_task = 0;
+                    } else {
+                        int gpud_svc = service_register(
+                            "gpud", gpud_file->data, gpud_file->size,
+                            0, 0, &gpud_auth, 3);
+                        if (gpud_svc >= 0) {
+                            service_track_started("gpud", gpud_task->id);
+                            uart_puts("  [gpud] EL0 driver registered "
+                                      "(MMIO cap)\n");
+                        } else {
+                            uart_puts("  [gpud] service_register failed\n");
+                        }
+                    }
+                }
+            } else {
+                uart_puts("  [gpud] gpud.elf missing from initrd\n");
+            }
+        }
+
         // Runtime CSpace/revocation validation gate (captest). The kernel mints
         // a benign CAP_TYPE_SERVICE capability (full rights) into captest's
         // CSpace; captest then derives an attenuated child, proves derivation
@@ -1720,6 +1775,7 @@ void kernel_main(uint64_t dtb) {
     if (blkd_task) sched_add(blkd_task);
     if (captest_task) sched_add(captest_task);
     if (inputd_task) sched_add(inputd_task);
+    if (gpud_task) sched_add(gpud_task);
     sched_add(task_create("netboot", netboot_task));
     sched_add(task_create("blkboot", blkboot_task));
     sched_add(ue);

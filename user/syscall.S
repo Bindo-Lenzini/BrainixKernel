@@ -52,6 +52,8 @@
 .global blk_ctrl_get
 .global input_ring_register
 .global input_ctrl_get
+.global gpu_ring_register
+.global gpu_ctrl_get
 .global ipc_map
 .global dup2
 .global socket
@@ -384,5 +386,15 @@ input_ctrl_get:
 
 input_ring_register:
     mov x8, #74
+    svc #0
+    ret
+
+gpu_ctrl_get:
+    mov x8, #75
+    svc #0
+    ret
+
+gpu_ring_register:
+    mov x8, #76
     svc #0
     ret

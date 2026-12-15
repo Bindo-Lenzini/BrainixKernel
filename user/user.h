@@ -135,6 +135,8 @@ long blk_ring_register(unsigned long ring_pa, unsigned long capacity);
 long blk_ctrl_get(void *buf, unsigned long len);
 long input_ring_register(unsigned long ring_pa);
 long input_ctrl_get(void *buf, unsigned long len);
+long gpu_ring_register(unsigned long ring_pa);
+long gpu_ctrl_get(void *buf, unsigned long len);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);
