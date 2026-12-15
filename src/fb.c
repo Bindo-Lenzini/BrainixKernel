@@ -907,21 +907,27 @@ void fb_flush(void) {
 void fb_flush_dirty(void) {
     if (!g_ready || !g_dirty || g_nrects == 0) return;
 
-    int ok = 1;
+    // Asynchronous flush: post each dirty rect to the ring without blocking on
+    // gpud. A rect that could not be posted (gpud still busy on a previous
+    // request) stays pending and is retried next frame; the framebuffer is the
+    // source of truth, so a later flush always presents the latest content.
+    // This is what keeps the GUI responsive: the GUI task never spins waiting
+    // for the EL0 gpu driver to finish a virtio-gpu transfer.
+    int keep = 0;
     for (int i = 0; i < g_nrects; i++) {
         fb_rect_t *r = &g_rects[i];
         int px = r->x0 * FB_SCALE;
         int py = r->y0 * FB_SCALE;
         int pw = (r->x1 - r->x0) * FB_SCALE;
         int ph = (r->y1 - r->y0) * FB_SCALE;
-        if (pw > 0 && ph > 0 && !gpu_flush_rect(px, py, pw, ph)) {
-            ok = 0;
-            break;
+        if (pw > 0 && ph > 0 && gpu_flush_rect(px, py, pw, ph)) {
+            // Posted; gpud presents the current content of this region.
+            continue;
         }
+        // Could not post (gpud busy or no ring): keep for next frame.
+        if (keep != i) g_rects[keep] = g_rects[i];
+        keep++;
     }
-
-    if (!ok) return;
-
-    g_dirty = 0;
-    g_nrects = 0;
+    g_nrects = keep;
+    if (keep == 0) g_dirty = 0;
 }

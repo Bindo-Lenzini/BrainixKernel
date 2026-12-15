@@ -192,7 +192,18 @@ int gpud_crash_test(void) {
     return 1;
 }
 
-// Post one flush request to the ring and wait (bounded) for gpud to complete.
+// Post one flush request to the ring and return immediately (asynchronous).
+// gpud processes the request in the background and presents the framebuffer
+// when it gets to it; the GUI task never blocks on the GPU, so mouse moves and
+// window drags stay responsive even if gpud is momentarily slow. The
+// framebuffer is the single source of truth: whatever is in it when gpud runs
+// the transfer is what gets presented, so a newer frame simply supersedes an
+// older queued one.
+//
+// The ring is a single synchronous slot, so if gpud is still working on the
+// previous request (resp_idx != req_idx) we cannot overwrite it. In that case
+// the caller keeps its dirty region pending and retries next frame; the region
+// coalesces, so the eventual flush always presents the latest content.
 static int gpu_submit_flush(int x, int y, int w, int h) {
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
     gpud_ring_t *r = g_ring;
@@ -202,6 +213,11 @@ static int gpu_submit_flush(int x, int y, int w, int h) {
     }
     // Invalidate the control line so we read fresh req/resp indices.
     cache_invalidate((void *)&r->magic, 64);
+    if (r->resp_idx != r->req_idx) {
+        // gpud still busy; keep the damage pending (caller retries next frame).
+        spinlock_unlock_irqrestore(&g_ring_lock, st);
+        return 0;
+    }
     uint64_t req = r->req_idx;
     r->type = GPUD_REQ_FLUSH;
     r->x = (uint32_t)x; r->y = (uint32_t)y;
@@ -210,20 +226,8 @@ static int gpu_submit_flush(int x, int y, int w, int h) {
     r->req_idx = req + 1;
     cache_clean((void *)&r->magic, 64);
     dsb_sy();
-
-    // Bounded wait for gpud to complete the request.
-    uint64_t timeout = 20000000;
-    int ok = 0;
-    while (timeout > 0) {
-        cache_invalidate((void *)&r->magic, 64);
-        if (r->resp_idx == req + 1) {
-            ok = (r->status == 0);
-            break;
-        }
-        timeout--;
-    }
     spinlock_unlock_irqrestore(&g_ring_lock, st);
-    return ok;
+    return 1;
 }
 
 int gpu_flush_rect(int x, int y, int w, int h) {

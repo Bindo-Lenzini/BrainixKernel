@@ -224,6 +224,28 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — Responsive GUI: asynchronous GPU flush (remove busy-wait)
+
+The GUI task flushed the framebuffer by posting a request to the EL0 gpud
+driver and then busy-waiting (up to 20M iterations, IRQs masked) for gpud to
+complete the virtio-gpu transfer. gpud is a separate task that yields when
+idle, so it only picks up a request on its next scheduler tick — meaning every
+GUI frame (mouse move, window drag) could stall for most of a frame period, and
+if gui_task and gpud landed on the same CPU the wait could block gpud entirely.
+That serialized the GUI with the GPU and made the cursor and window dragging
+feel laggy.
+
+`gpu_submit_flush` is now asynchronous: it posts the flush rectangle and returns
+immediately. The ring is a single synchronous slot, so if gpud is still busy
+(`resp_idx != req_idx`) the kernel keeps the dirty region pending and retries
+next frame; the region coalesces, so the eventual flush always presents the
+latest framebuffer content. `fb_flush_dirty` drops only the rects that were
+actually posted and retains the rest. The GUI task never blocks on the GPU, so
+mouse moves and window drags stay smooth; the GPU presents a frame or two behind
+the CPU, which is invisible in practice.
+
+Validated: clean build, host tests 637 PASS/0 FAIL, smoke OK x3.
+
 ### 2026-12-15 — Window manager bug fixes (focus, z-order, dock hit-testing)
 
 - Focus was lost after closing or minimizing the focused window: `wm_show(close,
