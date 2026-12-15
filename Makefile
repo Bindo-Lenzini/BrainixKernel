@@ -136,7 +136,9 @@ GEN_C := \
     $(BUILD_DIR)/font8x16_aa.c \
     $(BUILD_DIR)/font8x14_aa.c \
     $(BUILD_DIR)/initrd_data.c \
-    $(BUILD_DIR)/font_jbm.c
+    $(BUILD_DIR)/font_jbm.c \
+    $(BUILD_DIR)/font_inter.c \
+    $(BUILD_DIR)/font_cantarell.c
 
 ASM_OBJS := \
     $(BUILD_DIR)/_start.o \
@@ -214,7 +216,13 @@ $(BUILD_DIR)/font8x14_aa.c: $(SCRIPTS)/mkfont.py | $(BUILD_DIR)
 	    --header font8x14_aa.h --cell-h 28 --size 21 --baseline 21
 
 $(BUILD_DIR)/font_jbm.c: fonts/JetBrainsMono-Regular.ttf $(SCRIPTS)/mkttf.py | $(BUILD_DIR)
-	$(PYTHON) $(SCRIPTS)/mkttf.py $@ fonts/JetBrainsMono-Regular.ttf
+	$(PYTHON) $(SCRIPTS)/mkttf.py $@ jbm fonts/JetBrainsMono-Regular.ttf
+
+$(BUILD_DIR)/font_inter.c: fonts/Inter-Regular.ttf $(SCRIPTS)/mkttf.py | $(BUILD_DIR)
+	$(PYTHON) $(SCRIPTS)/mkttf.py $@ inter fonts/Inter-Regular.ttf
+
+$(BUILD_DIR)/font_cantarell.c: fonts/Cantarell-Regular.otf $(SCRIPTS)/mkttf.py | $(BUILD_DIR)
+	$(PYTHON) $(SCRIPTS)/mkttf.py $@ cantarell fonts/Cantarell-Regular.otf
 
 INITRD_ELFS := $(foreach p,$(USER_PROGS),$(INITRD_DIR)/$(p).elf)
 
@@ -404,6 +412,15 @@ $(BUILD_DIR)/fb_test: tests/fb_test.c $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h \
 	    tests/fb_test.c $(SRC_DIR)/fb.c $(BUILD_DIR)/font8x16_aa.c \
 	    $(BUILD_DIR)/font8x14_aa.c -o $@ -lm
 
+$(BUILD_DIR)/ttf_test: tests/ttf_test.c $(SRC_DIR)/ttf.c $(SRC_DIR)/ttf.h \
+                        $(SRC_DIR)/stb_truetype.h \
+                        $(BUILD_DIR)/font_jbm.c $(BUILD_DIR)/font_inter.c \
+                        $(BUILD_DIR)/font_cantarell.c | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/ttf_test.c $(SRC_DIR)/ttf.c $(BUILD_DIR)/font_jbm.c \
+	    $(BUILD_DIR)/font_inter.c $(BUILD_DIR)/font_cantarell.c -o $@ -lm
+
 $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
                                 $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \
                                 $(SRC_DIR)/inflate.h $(SRC_DIR)/jpeg.c \
@@ -428,6 +445,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/cap_descriptor_test \
            $(BUILD_DIR)/cryptovault_test \
            $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/fb_test \
+           $(BUILD_DIR)/ttf_test \
            $(BUILD_DIR)/image_decode_fuzz
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
@@ -449,6 +467,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cryptovault_test
 	$(BUILD_DIR)/sbuf_test
 	$(BUILD_DIR)/fb_test
+	$(BUILD_DIR)/ttf_test
 	$(BUILD_DIR)/image_decode_fuzz
 
 sched-stress: $(BUILD_DIR)/sched_stress

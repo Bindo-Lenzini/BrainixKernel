@@ -22,6 +22,7 @@ extern void kwin_cmd_ver(win_t *w);
 extern void kwin_cmd_tasks(win_t *w);
 extern void kwin_cmd_mem(win_t *w);
 extern void kwin_cmd_hwcursor(win_t *w, const char *arg);
+extern void kwin_cmd_font(win_t *w, const char *arg);
 extern int      ksh_launch_program(const char *name);
 extern uint64_t blk_capacity(void);
 extern int      ksh_request_edit(const char *name);
@@ -514,6 +515,10 @@ static void exec_cmd(win_t *w, const char *cmd) {
     if (str_eq(cmd, "mem"))   { kwin_cmd_mem(w); return; }
     if (str_eq(cmd, "hwcursor") || str_eq_prefix(cmd, "hwcursor ")) {
         kwin_cmd_hwcursor(w, cmd[8] ? cmd + 9 : "");
+        return;
+    }
+    if (str_eq(cmd, "font") || str_eq_prefix(cmd, "font ")) {
+        kwin_cmd_font(w, cmd[4] ? cmd + 5 : "");
         return;
     }
     if (str_eq(cmd, "sysinfo")) { cmd_sysinfo(w); return; }

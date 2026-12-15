@@ -622,6 +622,42 @@ static void ui_handle_mouse(void) {
     }
 }
 
+// Local string compare (kernel.c has no str_eq; win.c's is static).
+static int kstr_eq(const char *a, const char *b) {
+    if (!a || !b) return a == b;
+    while (*a && *b) { if (*a != *b) return 0; a++; b++; }
+    return *a == *b;
+}
+
+// Select the active TrueType font family at runtime. JetBrains Mono (mono) is
+// the default; Inter and Cantarell are proportional UI fonts. Changing the
+// family does not repaint open windows — the next redraw picks it up.
+void kwin_cmd_font(win_t *w, const char *arg) {
+    if (arg[0] == 0 || kstr_eq(arg, "list")) {
+        win_puts(w, "font families (current marked *):");
+        for (int i = 0; i < ttf_family_count(); i++) {
+            win_puts(w, "  ");
+            if (i == ttf_family_current()) win_puts(w, "* ");
+            else                           win_puts(w, "  ");
+            win_puts(w, ttf_family_name(i));
+            if (ttf_family_mono(i)) win_puts(w, " (mono)");
+            win_puts(w, "\n");
+        }
+        return;
+    }
+    for (int i = 0; i < ttf_family_count(); i++) {
+        if (kstr_eq(arg, ttf_family_name(i))) {
+            if (ttf_set_family(i))
+                win_puts(w, "font: ");
+            else
+                win_puts(w, "font unavailable: ");
+            win_puts(w, ttf_family_name(i));
+            return;
+        }
+    }
+    win_puts(w, "unknown font (use 'font list')");
+}
+
 void kwin_cmd_help(win_t *w) {
     win_puts(w, "ksh (KernelShell) commands:");
     win_puts(w, "  help / ver / tasks / mem / sysinfo");
@@ -631,6 +667,7 @@ void kwin_cmd_help(win_t *w) {
     win_puts(w, "  wallpaper [preset|image]");
     win_puts(w, "  images - photos - personalize");
     win_puts(w, "  hwcursor [on|off] - virtio-gpu cursor plane");
+    win_puts(w, "  font [name|list] - TrueType family");
 }
 
 // Toggle the hardware cursor (virtio-gpu cursor plane) at runtime. Off by
@@ -1468,10 +1505,20 @@ void kernel_main(uint64_t dtb) {
     gpu_cursor_setup(g_hw_cursor_bmp, HW_CURSOR_W, HW_CURSOR_H, 0, 0);
     uart_puts("  [gpu] hardware-cursor bitmap registered (gated, off)\n");
 
-    uart_puts("[step 39] ttf_init (JetBrains Mono, TrueType)\n");
+    uart_puts("[step 39] ttf_init (TrueType families)\n");
     ttf_init();
-    if (ttf_available()) uart_puts("  [ttf] JetBrains Mono OK (TrueType)\n");
-    else                 uart_puts("  [ttf] FAILED - bitmap font fallback\n");
+    if (ttf_available()) {
+        uart_puts("  [ttf] families:");
+        for (int fi = 0; fi < ttf_family_count(); fi++) {
+            uart_puts(" ");
+            uart_puts(ttf_family_name(fi));
+            if (ttf_family_mono(fi)) uart_puts("(mono)");
+            if (fi == ttf_family_current()) uart_puts("*");
+        }
+        uart_puts("\n");
+    } else {
+        uart_puts("  [ttf] FAILED - bitmap font fallback\n");
+    }
 
     uart_puts("[step 38] backdrop_init (Liquid Glass)\n");
     backdrop_init();

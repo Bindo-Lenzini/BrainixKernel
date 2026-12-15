@@ -1,5 +1,9 @@
 // BrainixKernel — ttf.h
-// TrueType font rendering (JetBrains Mono, embedded) via stb_truetype.
+// TrueType/OpenType font rendering via stb_truetype. Multiple families are
+// embedded: JetBrains Mono (monospace, the default) plus Inter and Cantarell
+// (proportional sans, Fedora-style UI fonts). The default family keeps the 8px
+// logical cell grid exact; the proportional families advance per glyph and are
+// selected at runtime with ttf_set_family.
 //
 // The kernel is normally built -mgeneral-regs-only (no FP registers), so ttf.c
 // is one of the two TUs compiled with FP/SIMD enabled (see the Makefile) so
@@ -11,14 +15,27 @@
 
 #include <stdint.h>
 
-// Parse the embedded JetBrains Mono font. Call once after fb_init.
+// Parse the embedded fonts. Call once after fb_init. JetBrains Mono (index 0)
+// is the default so the UI layout is unchanged unless a proportional family is
+// selected.
 void ttf_init(void);
 
-// 1 if the font parsed successfully and rendering is available. When 0 the
-// callers fall back to the legacy bitmap font.
+// 1 if the active family parsed successfully and rendering is available. When
+// 0 the callers fall back to the legacy bitmap font.
 int  ttf_available(void);
 
-// Pixel width of a UTF-8 string in logical px (monospace).
+// Font-family selection. ttf_family_count()/ttf_family_name() enumerate the
+// embedded families; ttf_set_family() selects one (returns 1 on success);
+// ttf_family_current() is the active index; ttf_family_mono() reports whether
+// a family is monospace (constant advance).
+int         ttf_set_family(int idx);
+int         ttf_family_count(void);
+const char *ttf_family_name(int idx);
+int         ttf_family_current(void);
+int         ttf_family_mono(int idx);
+
+// Pixel width of a UTF-8 string in logical px. Exact for monospace (n * cell);
+// for proportional families the per-glyph advances are summed.
 int  ttf_text_width(const char *s, int small);
 
 // Line height in logical px for the given size class.
