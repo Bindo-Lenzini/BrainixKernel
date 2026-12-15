@@ -1019,6 +1019,48 @@ static void netboot_task(void) {
     for (;;) yield_kernel();
 }
 
+// BKFS mount, deferred to a kernel task because it needs the EL0 blkd driver to
+// be running: blkd probes the virtio-blk device and registers the
+// request/response channel (SYS_BLK_RING_REGISTER) before the block layer can
+// do any sector I/O. This task waits for blkd_ready(), then runs the former
+// boot-time bkfs_init/format. The disk is required (BKFS backs the user VFS),
+// so if blkd never comes up the disk simply stays offline and the security test
+// (which opens a BKFS file) fails — a real failure, not a silent one.
+static void blkboot_task(void) {
+    uart_puts("  [blkboot] waiting for blkd...\n");
+    // Bounded wait (blkd is supervised; if it never comes up the budget is
+    // finite and the disk stays offline rather than hanging boot).
+    for (int i = 0; i < 200000 && !blkd_ready(); i++) yield_kernel();
+    if (!blkd_ready()) {
+        uart_puts("  [blkboot] blkd did not come up; disk stays offline\n");
+        for (;;) yield_kernel();
+    }
+    uart_puts("  [blkboot] blkd ready, mounting BKFS\n");
+    uart_puts("  [blk] capacity = ");
+    uart_putu(blk_capacity());
+    uart_puts(" sectors\n");
+
+    uart_puts("[step 23] bkfs_init\n");
+    int bkfs_status = bkfs_init();
+    if (bkfs_status > 0) {
+        uart_puts("  [bkfs] mounted\n");
+        uart_puts("BRAINIX_BKFS_READY\n");
+    } else if (bkfs_status == 0) {
+        uart_puts("  [bkfs] not formatted, formatting...\n");
+        int bf_r = bkfs_format();
+        if (bf_r == BKFS_OK) {
+            uart_puts("  [bkfs] formatted\n");
+            uart_puts("BRAINIX_BKFS_READY\n");
+        } else {
+            uart_puts("  [bkfs] format failed\n");
+        }
+    } else {
+        uart_puts("  [bkfs] incompatible or migration failed; not formatting\n");
+    }
+    uart_puts("  [blkboot] disk ready\n");
+    for (;;) yield_kernel();
+}
+
 static void task_printer_a(void) {
     for (;;) yield_kernel();
 }
@@ -1179,9 +1221,12 @@ void kernel_main(uint64_t dtb) {
     pci_ecam_t ecam;
     if (!dtb_get_pci_ecam(&ecam)) panic("no ECAM");
 
-    uart_puts("[step 22] blk_init\n");
+    uart_puts("[step 22] blk_init (EL0 blkd probe)\n");
+    // blk_init only probes PCI and fills the write-once blkd_ctrl_t; the device
+    // is driven by the EL0 blkd driver (created after the scheduler starts), so
+    // the capacity is not known yet. BKFS is mounted by the deferred blkboot
+    // task once blkd reports ready (step 23 below moved into that task).
     if (!blk_init(ecam.ecam_base)) uart_puts("  [blk] not found\n");
-    else { uart_puts("  [blk] capacity = "); uart_putu(blk_capacity()); uart_puts(" sectors\n"); }
 
     uart_puts("[step 41] vnet probe (EL0 netd)\n");
     if (!vnet_pci_probe(ecam.ecam_base)) {
@@ -1209,18 +1254,10 @@ void kernel_main(uint64_t dtb) {
     }
     uart_puts("BRAINIX_SELFTEST_OK: SHA-256/HMAC\n");
 
-    uart_puts("[step 23] bkfs_init\n");
-    int bkfs_status = bkfs_init();
-    if (bkfs_status > 0) {
-        uart_puts("  [bkfs] mounted\n");
-    } else if (bkfs_status == 0) {
-        uart_puts("  [bkfs] not formatted, formatting...\n");
-        int bf_r = bkfs_format();
-        if (bf_r == BKFS_OK) uart_puts("  [bkfs] formatted\n");
-        else                 uart_puts("  [bkfs] format failed\n");
-    } else {
-        uart_puts("  [bkfs] incompatible or migration failed; not formatting\n");
-    }
+    // BKFS is now mounted by the deferred blkboot kernel task (see below): it
+    // waits for the EL0 blkd driver to report ready, then runs the former
+    // boot-time bkfs_init/format. The disk cannot be touched before blkd (a
+    // task) is running, so this must happen after sched_start.
 
     uart_puts("[step 15] gpu_init\n");
     if (!gpu_init(ecam.ecam_base)) panic("gpu init failed");
@@ -1295,6 +1332,7 @@ void kernel_main(uint64_t dtb) {
     task_t *vfs_service_task = 0;
     task_t *uartd_task = 0;
     task_t *netd_task = 0;
+    task_t *blkd_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1482,6 +1520,63 @@ void kernel_main(uint64_t dtb) {
             }
         }
 
+        // EL0 virtio-blk driver (blkd): the kernel hands the device to blkd by
+        // minting a bounded CAP_TYPE_MMIO over the virtio-blk BAR (the BAR the
+        // kernel probed and assigned in blk_init). blkd fetches the write-once
+        // control block (BAR PA + virtio region offsets) with SYS_BLK_CTRL_GET,
+        // drives the device entirely from EL0 (queue setup, request DMA via its
+        // own CAP_TYPE_SBUF), and services sector requests the kernel block
+        // layer posts to a shared ring it registers with SYS_BLK_RING_REGISTER.
+        // Supervised like netd: a crash in blkd clears the ring
+        // (service_on_task_exit -> blkd_ring_clear) and the supervisor restarts
+        // it with exactly the same MMIO authority.
+        {
+            const initrd_file_t *blkd_file = initrd_find("blkd.elf");
+            if (blkd_file) {
+                task_t *blkd_task_local = task_create_from_elf(
+                    "blkd", blkd_file->data, blkd_file->size);
+                if (!blkd_task_local) {
+                    uart_puts("  [blkd] task_create_from_elf failed\n");
+                } else if (g_blkd_ctrl.magic != BLKD_CTRL_MAGIC) {
+                    uart_puts("  [blkd] control block not initialized\n");
+                    task_destroy(blkd_task_local);
+                } else {
+                    blkd_task = blkd_task_local;
+                    svc_authority_t blkd_auth;
+                    blkd_auth.cap_count = 1;
+                    blkd_auth.caps[0].type = CAP_TYPE_MMIO;
+                    blkd_auth.caps[0].object_ptr = g_blkd_ctrl.bar_pa;
+                    blkd_auth.caps[0].range_len = g_blkd_ctrl.bar_size;
+                    blkd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    blkd_auth.ipc_count = 0;
+                    // Mint the bounded MMIO authority over the BAR. blkd fetches
+                    // the write-once control block (BAR PA + virtio region
+                    // offsets) with SYS_BLK_CTRL_GET on every start, so a
+                    // restarted instance re-learns the device geometry without a
+                    // persistent kernel-mapped page.
+                    if (cap_mint_template(blkd_task->cspace,
+                                          blkd_auth.caps,
+                                          blkd_auth.cap_count) != 0) {
+                        uart_puts("  [blkd] cap_mint_template failed\n");
+                        task_destroy(blkd_task);
+                        blkd_task = 0;
+                    } else {
+                        int blkd_svc = service_register(
+                            "blkd", blkd_file->data, blkd_file->size,
+                            0, 0, &blkd_auth, 3);
+                        if (blkd_svc >= 0) {
+                            service_track_started("blkd", blkd_task->id);
+                            uart_puts("  [blkd] EL0 driver registered (MMIO cap)\n");
+                        } else {
+                            uart_puts("  [blkd] service_register failed\n");
+                        }
+                    }
+                }
+            } else {
+                uart_puts("  [blkd] blkd.elf missing from initrd\n");
+            }
+        }
+
         uart_puts("  [elf] sh.elf size=");
         uart_putu(elf_file->size);
         uart_puts(" entry-loading...\n");
@@ -1518,7 +1613,9 @@ void kernel_main(uint64_t dtb) {
     sched_add(console_output_task);
     if (uartd_task) sched_add(uartd_task);
     if (netd_task) sched_add(netd_task);
+    if (blkd_task) sched_add(blkd_task);
     sched_add(task_create("netboot", netboot_task));
+    sched_add(task_create("blkboot", blkboot_task));
     sched_add(ue);
     if (ue && !sched_set_reaper(ue)) panic("failed to register init reaper");
 //     sched_add(uf);

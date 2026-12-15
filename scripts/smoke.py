@@ -36,6 +36,13 @@ DEVDRIVER_RESTARTED = b"BRAINIX_DEVDRIVER_RESTARTED"
 NETD_RUNNING = b"BRAINIX_NETD_RUNNING"
 NETBOOT_UP = b"[netboot] network up"
 
+# EL0 virtio-blk driver (blkd): the driver must start and register its
+# request/response channel, and the deferred blkboot task must mount BKFS
+# through it, so the guest security test (which opens a BKFS file) runs against
+# a real disk serviced by a user-space driver.
+BLKD_RUNNING = b"BRAINIX_BLKD_RUNNING"
+BKFS_READY = b"BRAINIX_BKFS_READY"
+
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
 # they genuinely never appeared; they are never expected to co-occur.
@@ -48,6 +55,8 @@ MARKERS = [
     ("smp", SMP_BOOT_OK),
     ("console", CONSOLE_SERVER_READY),
     ("shell", USER_SHELL_READY),
+    ("blkd", BLKD_RUNNING),
+    ("bkfs", BKFS_READY),
     ("guest_ok", GUEST_SECURITY_OK),
 ]
 
@@ -166,7 +175,7 @@ def run_smoke(args, log_path, serial_socket_path):
             if all(marker in log_data for marker in
                    (BOOT_MARKER, SELFTEST_START, SELFTEST_OK, UACCESS_OK,
                     CREDENTIALS_OK, CONSOLE_SERVER_READY, USER_SHELL_READY,
-                    SMP_BOOT_OK)):
+                    SMP_BOOT_OK, BLKD_RUNNING, BKFS_READY)):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_MARKERS (exit={})".format(
                         process.returncode
@@ -206,7 +215,8 @@ def run_smoke(args, log_path, serial_socket_path):
             # restart is asynchronous, so wait for every marker until the
             # deadline instead of sampling them once. The EL0 virtio-net driver
             # (netd) must also have started and brought the network up through
-            # its shared ring (at least one ping).
+            # its shared ring (at least one ping), and the EL0 virtio-blk driver
+            # (blkd) must have started and mounted BKFS through its shared ring.
             ping_ok = any(b"[net] ping #%d OK" % (i + 1) in log_data
                           for i in range(3))
             if (smpstress_sent and SMP_STRESS_OK in log_data and
@@ -214,13 +224,14 @@ def run_smoke(args, log_path, serial_socket_path):
                     DEVDRIVER_CRASHED in log_data and
                     DEVDRIVER_RESTARTED in log_data and
                     NETD_RUNNING in log_data and NETBOOT_UP in log_data and
-                    ping_ok):
+                    ping_ok and
+                    BLKD_RUNNING in log_data and BKFS_READY in log_data):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring")
                 return 0
 
             if process.poll() is not None:
@@ -272,6 +283,8 @@ def run_smoke(args, log_path, serial_socket_path):
                   and any(b"[net] ping #%d OK" % (i + 1) in log_data
                           for i in range(3))):
             result = "NETD_PILOT_INCOMPLETE"
+        elif not (BLKD_RUNNING in log_data and BKFS_READY in log_data):
+            result = "BLKD_PILOT_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)

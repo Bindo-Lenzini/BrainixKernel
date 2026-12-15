@@ -27,6 +27,7 @@
 #include "dev.h"
 #include "service.h"
 #include "virtio_net.h"
+#include "blk.h"
 #include <vfs_protocol.h>
 
 extern void uart_putc(char c);
@@ -2179,6 +2180,39 @@ static uint64_t sys_net_ctrl_get(uint64_t user_buf, uint64_t len) {
     return sizeof(netd_ctrl_t);
 }
 
+// Register the blkd request/response channel with the kernel. The caller must
+// hold a CAP_TYPE_MMIO (the virtio-blk BAR the kernel granted to blkd), so only
+// the device driver can attach a channel; `ring_pa` is the physical address of
+// the blkd_ring_t the driver allocated (a CAP_TYPE_SBUF it owns), `capacity` is
+// the device capacity (in 512-byte sectors) the driver read from the device
+// config. The kernel reaches the ring through its high-half mapping (PA_TO_KVA).
+// Called by blkd on every start (including reincarnation), so a restarted
+// instance re-attaches a fresh ring.
+static uint64_t sys_blk_ring_register(uint64_t ring_pa, uint64_t capacity) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!ring_pa || (ring_pa & 0xFFF)) return (uint64_t)-1;
+    blkd_ring_register(ring_pa, capacity);
+    return 0;
+}
+
+// Copy the write-once blkd device control block (BAR physical base + virtio
+// region offsets) to the caller. Gated on the caller holding a CAP_TYPE_MMIO,
+// so only the device driver blkd can fetch it; called by blkd on every start
+// (including reincarnation), so a restarted instance re-learns the device
+// geometry without a persistent kernel-mapped control page.
+static uint64_t sys_blk_ctrl_get(uint64_t user_buf, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!user_buf || len < sizeof(blkd_ctrl_t)) return (uint64_t)-1;
+    if (copy_to_user((void *)user_buf, &g_blkd_ctrl,
+                     sizeof(blkd_ctrl_t)) < 0)
+        return (uint64_t)-1;
+    return sizeof(blkd_ctrl_t);
+}
+
 static uint64_t sys_dev_irq_count(void) {
     task_t *cur = sched_current();
     if (!cur) return 0;
@@ -2315,6 +2349,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_DEV_LOG) ret = sys_dev_log(a0, a1);
     if (nr == SYS_NET_RING_REGISTER) ret = sys_net_ring_register(a0, a1);
     if (nr == SYS_NET_CTRL_GET) ret = sys_net_ctrl_get(a0, a1);
+    if (nr == SYS_BLK_RING_REGISTER) ret = sys_blk_ring_register(a0, a1);
+    if (nr == SYS_BLK_CTRL_GET) ret = sys_blk_ctrl_get(a0, a1);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

@@ -43,6 +43,8 @@
 .global dev_log
 .global net_ring_register
 .global net_ctrl_get
+.global blk_ring_register
+.global blk_ctrl_get
 .global ipc_map
 .global dup2
 .global socket
@@ -330,5 +332,15 @@ net_ring_register:
 
 net_ctrl_get:
     mov x8, #69
+    svc #0
+    ret
+
+blk_ring_register:
+    mov x8, #70
+    svc #0
+    ret
+
+blk_ctrl_get:
+    mov x8, #71
     svc #0
     ret

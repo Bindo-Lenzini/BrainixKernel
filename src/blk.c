@@ -1,12 +1,22 @@
 // BrainixKernel — blk.c
-// virtio-blk через PCI. Буферы KVA, дескрипторы получают PA.
+//
+// Kernel side of the EL0 virtio-blk driver (blkd). The kernel no longer drives
+// the device: it probes PCI at boot to find the virtio-blk BAR and its virtio
+// region offsets, mints a CAP_TYPE_MMIO over the BAR for the blkd task, fills a
+// write-once blkd_ctrl_t, and hands it to blkd through SYS_BLK_CTRL_GET. The
+// kernel block layer's blk_read_sector/blk_write_sector/blk_capacity now
+// operate on the blkd request/response channel (blkd_ring_t) that blkd
+// allocates and registers with SYS_BLK_RING_REGISTER; the kernel reaches it
+// through PA_TO_KVA (all physical RAM is mapped in the high half,
+// inner-shareable coherent with the user mapping).
+//
+// Device 0 is the BKFS system disk (the only one CI attaches). Device 1 (the
+// optional media disk) is not driven by blkd yet and reports "not present"
+// through blk_capacity_n/blk_read_sector_n.
 
 #include <stdint.h>
 #include "blk.h"
-#include "virtio.h"
-#include "virtio_blk.h"
 #include "pci.h"
-#include "physmem.h"
 #include "mmu.h"
 #include "spinlock.h"
 
@@ -15,15 +25,6 @@ extern void uart_puthex(uint64_t v);
 extern void uart_putu(uint64_t v);
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
-
-typedef struct __attribute__((packed)) {
-    uint32_t type;
-    uint32_t reserved;
-    uint64_t sector;
-} virtio_blk_req_t;
-
-#define VIRTIO_BLK_T_IN    0
-#define VIRTIO_BLK_T_OUT   1
 
 static void cache_invalidate(void *addr, uint64_t len) {
     uint64_t a = (uint64_t)addr & ~63ull;
@@ -38,181 +39,211 @@ static void cache_clean(void *addr, uint64_t len) {
     dsb_sy();
 }
 
-typedef struct {
-    virtio_mmio_t io;
-    virtqueue_t   vq;
-    int           ready;
-    uint64_t      capacity;
-    uint8_t      *hdr_buf;
-    uint8_t      *sts_buf;
-    uint8_t      *dat_buf;
-    uint16_t      last_used;
-    spinlock_t    io_lock;
-} blk_dev_t;
+// ---------------------------------------------------------------------------
+// Request/response channel (registered by blkd). Guarded by a spinlock so the
+// block layer never races a blkd death/restart that changes the ring. A blkd
+// instance owns the ring sbuf; on death it is detached here (service_on_task_exit
+// -> blkd_ring_clear) before the task's CSpace (and the sbuf) is destroyed on
+// reap, so a kernel block op in flight never touches freed memory.
+// ---------------------------------------------------------------------------
+static spinlock_t g_ring_lock = SPINLOCK_INIT;
+static blkd_ring_t *g_ring;             // KVA of the registered ring, or 0
+static uint64_t      g_capacity;        // sectors, reported by blkd
+static uint64_t      g_blk_seq;         // monotonic request generation
 
-static blk_dev_t g_devs[BLK_MAX_DEV];
-static int       g_dev_count = 0;
+// Write-once control block for the EL0 virtio-blk driver (blkd). The kernel
+// probes PCI and fills this before blkd is created; blkd fetches it through
+// SYS_BLK_CTRL_GET on every start (including reincarnation).
+blkd_ctrl_t g_blkd_ctrl;
 
-int blk_init_nth(uint64_t ecam_base, int skip) {
-    if (g_dev_count >= BLK_MAX_DEV) return 0;
-
-    int b, d, f;
-    if (!pci_find_device_nth(ecam_base, 0x1AF4, 0x1042, skip, &b, &d, &f)) return 0;
-
-    blk_dev_t *dev = &g_devs[g_dev_count];
-    spinlock_init(&dev->io_lock);
-
-    uint32_t bar4 = pci_cfg_read32(ecam_base, b, d, f, 0x10 + 4 * 4);
-    if ((bar4 & ~0xFull) == 0) {
-        uint64_t bar_addr = (skip == 0) ? 0x10300000ull : 0x10400000ull;
-        pci_assign_bar64(ecam_base, b, d, f, 4, bar_addr);
-        dsb_sy();
-    }
-
-    if (!pci_parse_virtio_caps(ecam_base, b, d, f, &dev->io)) return 0;
-
-    virtio_state_t st;
-    virtio_transport_init(&dev->io, &st);
-    if (!virtio_set_features(&dev->io, VIRTIO_F_VERSION_1, &st)) return 0;
-    if (!virtio_setup_queue(&dev->io, 0, &dev->vq)) return 0;
-    if (dev->vq.queue_size < 3) return 0;
-    if (!virtio_activate(&dev->io, &st)) return 0;
-
-    dev->hdr_buf = (uint8_t *)phys_alloc_page();
-    dev->sts_buf = (uint8_t *)phys_alloc_page();
-    dev->dat_buf = (uint8_t *)phys_alloc_page();
-    if (!dev->hdr_buf || !dev->sts_buf || !dev->dat_buf) return 0;
-
-    dev->capacity = *(volatile uint64_t *)(dev->io.device + 0);
-    if (dev->capacity == 0) return 0;
-    dev->last_used = dev->vq.used->idx;
-    dev->ready = 1;
-
-    g_dev_count++;
-    return 1;
+void blkd_ring_register(uint64_t ring_pa, uint64_t capacity) {
+    spinlock_lock(&g_ring_lock);
+    g_ring = ring_pa ? (blkd_ring_t *)PA_TO_KVA(ring_pa) : 0;
+    g_capacity = capacity;
+    spinlock_unlock(&g_ring_lock);
 }
 
-int blk_init(uint64_t ecam_base) {
-    if (!blk_init_nth(ecam_base, 0)) return 0;
-    blk_init_nth(ecam_base, 1);
-    return 1;
+void blkd_ring_clear(void) {
+    spinlock_lock(&g_ring_lock);
+    g_ring = 0;
+    spinlock_unlock(&g_ring_lock);
+}
+
+int blkd_ready(void) {
+    spinlock_lock(&g_ring_lock);
+    blkd_ring_t *r = g_ring;
+    int ready = r && r->ctrl.state == 1 && r->ctrl.magic == BLKD_RING_MAGIC;
+    spinlock_unlock(&g_ring_lock);
+    return ready;
+}
+
+uint64_t blk_capacity(void) {
+    spinlock_lock(&g_ring_lock);
+    uint64_t c = g_capacity;
+    spinlock_unlock(&g_ring_lock);
+    return c;
 }
 
 uint64_t blk_capacity_n(int dev) {
-    if (dev < 0 || dev >= g_dev_count) return 0;
-    return g_devs[dev].capacity;
+    if (dev != 0) return 0;
+    return blk_capacity();
 }
 
-uint64_t blk_capacity(void) { return blk_capacity_n(0); }
+// ---------------------------------------------------------------------------
+// PCI probe (kernel side, used once at boot to hand the device to blkd).
+// Finds the virtio-blk device, assigns BAR4 if needed, enables the device,
+// parses the virtio capabilities, and fills the write-once g_blkd_ctrl that
+// blkd reads through SYS_BLK_CTRL_GET. Returns 1 on success.
+// ---------------------------------------------------------------------------
+int blk_init(uint64_t ecam_base) {
+    blkd_ctrl_t *ctrl = &g_blkd_ctrl;
+    int b, d, f;
+    if (!pci_find_device(ecam_base, 0x1AF4, 0x1042, &b, &d, &f)) {
+        uart_puts("  [blk] virtio-blk-pci (0x1042) not found\n");
+        return 0;
+    }
+    uart_puts("  [blk] found virtio-blk-pci bus=");
+    uart_putu((uint64_t)b);
+    uart_puts(" dev=");
+    uart_putu((uint64_t)d);
+    uart_puts(" fn=");
+    uart_putu((uint64_t)f);
+    uart_puts("\n");
 
-static int blk_do_locked(int dev_idx, uint32_t type, uint64_t sector,
-                         void *buf, int is_write)
-{
-    if (dev_idx < 0 || dev_idx >= g_dev_count) return 0;
-    blk_dev_t *dev = &g_devs[dev_idx];
-    if (!dev->ready || !buf || sector >= dev->capacity) return 0;
+    uint32_t bar4 = pci_cfg_read32(ecam_base, b, d, f, 0x10 + 4 * 4);
+    if ((bar4 & ~0xFull) == 0) {
+        pci_assign_bar64(ecam_base, b, d, f, 4, 0x10300000ull);
+        dsb_sy();
+    }
 
-    cache_invalidate(dev->vq.used, sizeof(virtq_used_t));
-    if (dev->vq.used->idx != dev->last_used ||
-        dev->vq.avail->idx != dev->last_used) {
-        uart_puts("  [blk] queue state out of sync; device disabled\n");
-        dev->ready = 0;
+    // Enable memory + bus master.
+    uint16_t cmd = pci_cfg_read16(ecam_base, b, d, f, 0x04);
+    cmd |= 0x2 | 0x4;
+    pci_cfg_write16(ecam_base, b, d, f, 0x04, cmd);
+
+    uint64_t bar_pa = pci_bar_base(ecam_base, b, d, f, 4);
+    ctrl->bar_pa = bar_pa;
+    ctrl->bar_size = 0x4000;   // QEMU virtio-blk-pci BAR window
+    ctrl->common_off = 0;
+    ctrl->notify_off = 0;
+    ctrl->device_off = 0;
+    ctrl->isr_off = 0;
+    ctrl->notify_mult = 0;
+    // The region offsets are BAR-relative and may legitimately be 0 (QEMU puts
+    // the common config at BAR offset 0), so track presence separately.
+    int have_common = 0, have_notify = 0, have_device = 0;
+
+    // Parse the virtio caps to get the region offsets within the BAR.
+    uint8_t cap_ptr = pci_cfg_read8(ecam_base, b, d, f, 0x34) & 0xFC;
+    while (cap_ptr != 0) {
+        uint8_t cap_id = pci_cfg_read8(ecam_base, b, d, f, cap_ptr);
+        if (cap_id == 0x09) {
+            uint8_t cfg_type = pci_cfg_read8(ecam_base, b, d, f, cap_ptr + 3);
+            uint8_t bar_idx  = pci_cfg_read8(ecam_base, b, d, f, cap_ptr + 4);
+            uint32_t offset  = pci_cfg_read32(ecam_base, b, d, f, cap_ptr + 8);
+            if (bar_idx <= 5) {
+                if (cfg_type == 1) { ctrl->common_off = offset; have_common = 1; }
+                if (cfg_type == 2) {
+                    ctrl->notify_off = offset;
+                    ctrl->notify_mult = pci_cfg_read32(ecam_base, b, d, f,
+                                                       cap_ptr + 16);
+                    have_notify = 1;
+                }
+                if (cfg_type == 3) ctrl->isr_off = offset;
+                if (cfg_type == 4) { ctrl->device_off = offset; have_device = 1; }
+            }
+        }
+        cap_ptr = pci_cfg_read8(ecam_base, b, d, f, cap_ptr + 1) & 0xFC;
+    }
+
+    ctrl->magic = BLKD_CTRL_MAGIC;
+    uart_puts("  [blk] BAR pa=");
+    uart_puthex(bar_pa);
+    uart_puts(" common=");
+    uart_putu(ctrl->common_off);
+    uart_puts(" notify=");
+    uart_putu(ctrl->notify_off);
+    uart_puts("\n");
+    return (have_common && have_notify && have_device);
+}
+
+// ---------------------------------------------------------------------------
+// Block I/O: post a 512-byte sector request to blkd and wait for the response.
+// Synchronous and serialized by g_ring_lock (the block layer already serializes
+// BKFS ops with g_bkfs_lock). The kernel busy-waits with IRQs enabled, like the
+// original in-kernel driver, but now the device work runs on blkd (a separate
+// task, on another CPU). A bounded wait handles a transient blkd restart: if the
+// ring is detached mid-request the op fails cleanly rather than hanging boot.
+// ---------------------------------------------------------------------------
+static int blk_do(uint32_t type, uint64_t sector, void *buf, int is_write) {
+    if (!buf) return 0;
+
+    // Wait (bounded) for the ring to be live; blkd may still be starting or a
+    // restarted instance re-registering. Do not hold the lock here: blkd needs
+    // it to attach the ring.
+    blkd_ring_t *r = 0;
+    int ready = 0;
+    uint64_t spin = 0;
+    while (spin++ < 20000000) {
+        spinlock_lock(&g_ring_lock);
+        r = g_ring;
+        ready = r && r->ctrl.state == 1;
+        spinlock_unlock(&g_ring_lock);
+        if (ready) break;
+    }
+    if (!ready) return 0;
+
+    // Hold the lock across the request so a blkd death cannot detach the ring
+    // (and free its sbuf) under us. blkd_ring_clear blocks until this op ends.
+    spinlock_lock(&g_ring_lock);
+    r = g_ring;
+    if (!r || r->ctrl.state != 1 || sector >= g_capacity) {
+        spinlock_unlock(&g_ring_lock);
         return 0;
     }
 
-    virtio_blk_req_t *hdr = (virtio_blk_req_t *)dev->hdr_buf;
-    hdr->type     = type;
-    hdr->reserved = 0;
-    hdr->sector   = sector;
-
-    *dev->sts_buf = 0xFF;
-
+    uint64_t seq = ++g_blk_seq;
+    r->ctrl.type = type;
+    r->ctrl.sector = (uint32_t)sector;
     if (is_write) {
         const uint8_t *src = (const uint8_t *)buf;
-        for (int i = 0; i < 512; i++) dev->dat_buf[i] = src[i];
+        uint8_t *dst = (uint8_t *)r->data;
+        for (int i = 0; i < BLK_SECTOR_SIZE; i++) dst[i] = src[i];
+        cache_clean(r->data, BLK_SECTOR_SIZE);
     }
-
-    cache_clean(dev->hdr_buf, 16);
-    if (is_write) cache_clean(dev->dat_buf, 512);
-    cache_clean(dev->sts_buf, 1);
-
-    dev->vq.desc[0].addr  = KVA_TO_PA(dev->hdr_buf); dev->vq.desc[0].len = 16;
-    dev->vq.desc[0].flags = VIRTQ_DESC_F_NEXT;       dev->vq.desc[0].next = 1;
-
-    dev->vq.desc[1].addr  = KVA_TO_PA(dev->dat_buf); dev->vq.desc[1].len = 512;
-    dev->vq.desc[1].flags = VIRTQ_DESC_F_NEXT | (is_write ? 0 : VIRTQ_DESC_F_WRITE);
-    dev->vq.desc[1].next  = 2;
-
-    dev->vq.desc[2].addr  = KVA_TO_PA(dev->sts_buf); dev->vq.desc[2].len = 1;
-    dev->vq.desc[2].flags = VIRTQ_DESC_F_WRITE;      dev->vq.desc[2].next = 0;
-
-    cache_clean(dev->vq.desc, sizeof(virtq_desc_t) * 3);
-
-    uint16_t aidx = dev->vq.avail->idx;
-    dev->vq.avail->ring[aidx % dev->vq.queue_size] = 0;
-    dsb_sy();
-    dev->vq.avail->idx = aidx + 1;
-    cache_clean(dev->vq.avail, sizeof(virtq_avail_t));
-
-    virtio_queue_notify(&dev->io, &dev->vq);
+    // Publish the request (control line) only after the data is clean.
+    r->ctrl.req_idx = seq;
+    cache_clean(&r->ctrl, sizeof(blkd_ring_ctrl_t));
 
     uint64_t t = 20000000;
-    uint16_t used_idx = dev->last_used;
     while (t > 0) {
-        cache_invalidate(dev->vq.used, sizeof(virtq_used_t));
-        used_idx = dev->vq.used->idx;
-        if (used_idx != dev->last_used) break;
+        cache_invalidate(&r->ctrl, sizeof(blkd_ring_ctrl_t));
+        if (r->ctrl.resp_idx == seq) break;
         t--;
     }
     if (t == 0) {
-        uart_puts("  [blk] request timeout; device disabled\n");
-        dev->ready = 0;
+        spinlock_unlock(&g_ring_lock);
         return 0;
     }
-
-    uint16_t used_slot = (uint16_t)((uint16_t)(used_idx - 1) %
-                                    dev->vq.queue_size);
-    uint32_t used_id = dev->vq.used->ring[used_slot].id;
-    uint32_t used_len = dev->vq.used->ring[used_slot].len;
-
-    cache_invalidate(dev->sts_buf, 1);
-    uint8_t status = *dev->sts_buf;
-    if (!virtio_blk_completion_valid(dev->last_used, used_idx,
-                                     dev->vq.queue_size, used_id, used_len,
-                                     status, is_write)) {
-        uart_puts("  [blk] invalid request completion; device disabled\n");
-        dev->ready = 0;
-        return 0;
-    }
-    dev->last_used = used_idx;
-    if (status != VIRTIO_BLK_STATUS_OK) return 0;
-
     if (!is_write) {
-        cache_invalidate(dev->dat_buf, 512);
+        cache_invalidate(r->data, BLK_SECTOR_SIZE);
+        const uint8_t *src = (const uint8_t *)r->data;
         uint8_t *dst = (uint8_t *)buf;
-        for (int i = 0; i < 512; i++) dst[i] = dev->dat_buf[i];
+        for (int i = 0; i < BLK_SECTOR_SIZE; i++) dst[i] = src[i];
     }
-
-    return 1;
-}
-
-static int blk_do(int dev_idx, uint32_t type, uint64_t sector,
-                  void *buf, int is_write)
-{
-    if (dev_idx < 0 || dev_idx >= g_dev_count) return 0;
-    blk_dev_t *dev = &g_devs[dev_idx];
-    spinlock_lock(&dev->io_lock);
-    int result = blk_do_locked(dev_idx, type, sector, buf, is_write);
-    spinlock_unlock(&dev->io_lock);
-    return result;
+    uint32_t status = r->ctrl.status;
+    spinlock_unlock(&g_ring_lock);
+    return status == 0;
 }
 
 int blk_read_sector_n(int dev, uint64_t sector, void *buf) {
-    return blk_do(dev, VIRTIO_BLK_T_IN, sector, buf, 0);
+    if (dev != 0) return 0;
+    return blk_do(BLK_REQ_READ, sector, buf, 0);
 }
 
 int blk_write_sector_n(int dev, uint64_t sector, const void *buf) {
-    return blk_do(dev, VIRTIO_BLK_T_OUT, sector, (void *)buf, 1);
+    if (dev != 0) return 0;
+    return blk_do(BLK_REQ_WRITE, sector, (void *)buf, 1);
 }
 
 int blk_read_sector(uint64_t sector, void *buf) {
