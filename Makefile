@@ -138,7 +138,8 @@ GEN_C := \
 ASM_OBJS := \
     $(BUILD_DIR)/_start.o \
     $(BUILD_DIR)/uaccess.o \
-    $(BUILD_DIR)/user_demo.o
+    $(BUILD_DIR)/user_demo.o \
+    $(BUILD_DIR)/fp.o
 
 C_OBJS   := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(C_SOURCES))
 GEN_OBJS := $(patsubst $(BUILD_DIR)/%.c,$(BUILD_DIR)/%.o,$(GEN_C))
@@ -221,6 +222,16 @@ $(DISK_IMG):
 	@echo "[disk] creating empty $@ (16 MB)"
 	@dd if=/dev/zero of=$@ bs=1M count=16 2>/dev/null
 	@echo "[disk] done"
+
+# fb.c is the only kernel TU that uses ARM NEON (SIMD) for pixel fill/copy.
+# It is compiled without -mgeneral-regs-only (FP registers available) and with
+# auto-vectorization disabled so only the explicit intrinsics use FP — keeping
+# the FP usage predictable and confined to task-context pixel primitives.
+SIMD_CFLAGS := $(filter-out -mgeneral-regs-only,$(CFLAGS)) \
+               -fno-vectorize -fno-slp-vectorize
+$(BUILD_DIR)/fb.o: $(SRC_DIR)/fb.c $(SRC_DIR)/fb.h $(SRC_DIR)/gpu.h \
+                   $(SRC_DIR)/font8x16_aa.h $(SRC_DIR)/font8x14_aa.h | $(BUILD_DIR)
+	$(CC) $(SIMD_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

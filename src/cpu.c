@@ -146,3 +146,15 @@ void uaccess_end(void) {
     uaccess_state_t *state = uaccess_state();
     __atomic_store_n(&state->active, 0, __ATOMIC_RELEASE);
 }
+
+// Enable FP/SIMD access at EL0 and EL1 (CPACR_EL1.FPEN = 0b11). Called early
+// on the boot CPU and on every secondary CPU, before any kernel code executes
+// an FP instruction. Only fb.c uses NEON (SIMD pixel primitives, task context
+// only); userland is compiled -mgeneral-regs-only and never touches FP.
+void cpu_enable_fp(void) {
+    uint64_t cpacr;
+    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
+    cpacr |= (3ull << 20);          // FPEN: allow FP/SIMD at EL0 and EL1
+    __asm__ volatile("msr cpacr_el1, %0" :: "r"(cpacr));
+    __asm__ volatile("isb");
+}

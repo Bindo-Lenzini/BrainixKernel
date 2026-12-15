@@ -9,6 +9,49 @@
 #include "font8x16_aa.h"
 #include "font8x14_aa.h"
 
+// ---------------------------------------------------------------------------
+// NEON (SIMD) pixel primitives. Only fb.c uses FP registers; it is compiled
+// with SIMD enabled (Makefile) and the kernel enables CPACR_EL1.FPEN on every
+// CPU. The FP state is preserved across context switches by the scheduler.
+// On non-AArch64 (host x86 test builds) these fall back to the scalar loops,
+// which are kept alongside and produce bit-identical results.
+// ---------------------------------------------------------------------------
+#if defined(__aarch64__)
+#include <arm_neon.h>
+
+// Fill n pixels with a constant color using 128-bit stores. Bit-exact with the
+// scalar loop; the trailing 0..7 pixels are written scalarly. st1 is
+// unaligned-safe, so no 16-byte alignment requirement on the destination.
+static void fb_fill_run_neon(uint32_t *dst, int n, uint32_t color) {
+    uint32x4_t v = vdupq_n_u32(color);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        vst1q_u32(dst + i, v);
+        vst1q_u32(dst + i + 4, v);
+    }
+    if (i + 4 <= n) { vst1q_u32(dst + i, v); i += 4; }
+    for (; i < n; i++) dst[i] = color;
+}
+
+// Copy n pixels src->dst using 128-bit loads/stores. Bit-exact with the scalar
+// loop; the trailing 0..7 pixels are copied scalarly.
+static void fb_copy_run_neon(uint32_t *dst, const uint32_t *src, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint32x4_t a = vld1q_u32(src + i);
+        uint32x4_t b = vld1q_u32(src + i + 4);
+        vst1q_u32(dst + i, a);
+        vst1q_u32(dst + i + 4, b);
+    }
+    if (i + 4 <= n) {
+        vst1q_u32(dst + i, vld1q_u32(src + i));
+        i += 4;
+    }
+    for (; i < n; i++) dst[i] = src[i];
+}
+#endif
+
+
 static uint32_t *g_base        = 0;
 static uint32_t  g_w_phys      = 0;
 static uint32_t  g_h_phys      = 0;
@@ -241,7 +284,11 @@ void fb_fill_rect(int x, int y, int w, int h, uint32_t color) {
     if (!clip_phys(&x0, &y0, &x1, &y1)) return;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = g_base + (uint32_t)yy * g_stride_phys;
+#if defined(__aarch64__)
+        fb_fill_run_neon(row + x0, x1 - x0, color);
+#else
         for (int xx = x0; xx < x1; xx++) row[xx] = color;
+#endif
     }
     g_dirty = 1;
 }
@@ -893,7 +940,11 @@ void fb_blit_pixels(int x, int y, int w, int h, const uint32_t *in) {
     for (int j = sy0; j < sy1; j++) {
         uint32_t *dst_row = g_base + (uint32_t)(py + j) * g_stride_phys + px;
         const uint32_t *src_row = in + (uint64_t)j * pw;
+#if defined(__aarch64__)
+        fb_copy_run_neon(dst_row + sx0, src_row + sx0, sx1 - sx0);
+#else
         for (int i = sx0; i < sx1; i++) dst_row[i] = src_row[i];
+#endif
     }
     // Mark the in-bounds logical portion dirty.
     fb_mark_dirty(x + sx0 / FB_SCALE, y + sy0 / FB_SCALE,

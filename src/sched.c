@@ -10,6 +10,7 @@
 #include "cpu.h"
 #include "smp.h"
 #include "service.h"
+#include "fp.h"
 
 #ifndef SCHED_HOST_TEST
 extern void uart_puts(const char *s);
@@ -385,6 +386,17 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
 
     uint64_t next_sp = next->sp_saved;
     SCHED_CHECK_STACK("restore", next, next_sp);
+#ifndef SCHED_HOST_TEST
+    // Preserve kernel SIMD/FP state across the switch. Only kernel code (fb.c
+    // pixel primitives, always invoked in task context) touches the FP
+    // registers; userland is compiled -mgeneral-regs-only and never does. So
+    // the FP context is saved/restored here, at the single context-switch
+    // point, rather than on every exception. The next task's kernel FP state
+    // must be live when it resumes on this CPU, whether it continues at EL1
+    // (kernel task) or erets to EL0 (user task, which ignores FP anyway).
+    if (prev) fp_save_state(prev->fp_state);
+    fp_restore_state(next->fp_state);
+#endif
 #ifndef SCHED_HOST_TEST
     // The outgoing task must not be runnable on another CPU while this CPU is
     // still executing on its kernel stack. Switch SP first and release the

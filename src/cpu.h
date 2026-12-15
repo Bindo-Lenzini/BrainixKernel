@@ -43,6 +43,10 @@ uint32_t cpu_id(void);
 uint32_t cpu_count(void);
 uint64_t cpu_hw_id(uint32_t logical_id);
 
+// Enable FP/SIMD access at EL0 and EL1 (CPACR_EL1.FPEN). Called early on the
+// boot CPU and every secondary CPU, before any kernel code uses NEON.
+void cpu_enable_fp(void);
+
 #ifdef CPU_HOST_TEST
 void cpu_test_set_id(uint32_t logical_id);
 #endif

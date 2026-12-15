@@ -224,6 +224,34 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-15 — NEON/SIMD foundation: enable FP, SIMD pixel fill/copy
+
+The kernel and userland were both compiled `-mgeneral-regs-only` with no
+`CPACR_EL1` setup, so AArch64 NEON was entirely unavailable at EL1 and EL0.
+That blocked SIMD-accelerated drawing — the prerequisite for smooth high
+resolution rendering (FullHD / 2K) and for future fast glyph blending and
+soft-shadow compositing.
+
+`CPACR_EL1.FPEN` is now set on the boot CPU (`kernel_main`) and on every
+secondary CPU (`smp_secondary_main`), enabling FP/SIMD at EL0 and EL1.
+Because only the kernel uses NEON (and only in task context), the full FP
+context (V0-V31 + FPCR + FPSR) is saved/restored at the single
+context-switch point (`sched_yield_from_frame`) via `fp_save_state` /
+`fp_restore_state` (`src/fp.S`), stored per-task in `task_t.fp_state`.
+Userland stays `-mgeneral-regs-only` and never touches FP, so no per-exception
+FP save is needed. `src/fb.c` is the only kernel TU compiled with SIMD enabled
+(Makefile: `SIMD_CFLAGS`), with auto-vectorization off so only the explicit
+NEON primitives use FP.
+
+`fb_fill_rect` (solid fill) and `fb_blit_pixels` (backing-store drag blit) now
+use 128-bit NEON stores/loads (`fb_fill_run_neon` / `fb_copy_run_neon`),
+processing 8 pixels per iteration with a scalar tail. The results are
+bit-identical to the scalar loops; a scalar fallback is kept for non-AArch64
+host builds.
+
+Validated: clean build, host tests 637 PASS/0 FAIL, smoke OK x3 (boot, all
+four EL0 drivers, drvcrash).
+
 ### 2026-12-15 — Responsive GUI: asynchronous GPU flush (remove busy-wait)
 
 The GUI task flushed the framebuffer by posting a request to the EL0 gpud

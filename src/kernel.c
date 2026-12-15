@@ -1273,6 +1273,10 @@ static void on_key(char c) {
 }
 
 void kernel_main(uint64_t dtb) {
+    // Enable FP/SIMD (NEON) access before any kernel code runs an FP
+    // instruction. Only fb.c uses NEON (SIMD pixel primitives); userland is
+    // compiled -mgeneral-regs-only and never touches FP.
+    cpu_enable_fp();
     uart_puts("\033[?2004l");
     uart_puts("BrainixKernel booted successfully!\n");
     uart_puts("Welcome to your own OS.\n");

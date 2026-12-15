@@ -13,6 +13,7 @@
 #include "ipc.h"
 #include "bkfs.h"
 #include "sched.h"
+#include "fp.h"
 #include "cryptovault.h"
 #include "sbuf.h"
 #include "dev.h"
@@ -105,6 +106,7 @@ static task_t *alloc_task(const char *name,
     t->in_syscall = 0;
     t->switched_out = 0;
     t->dev_irq_count = 0;
+    for (int fi = 0; fi < FP_STATE_WORDS; fi++) t->fp_state[fi] = 0;
     fds_init(t->fds);
 
     uint64_t kstack_top = (uint64_t)(kstack_kva + kpages * PAGE_SIZE);

@@ -25,6 +25,9 @@ static volatile int g_sched_release;
 #define GIC_SGI_MAX 15u
 
 void smp_secondary_main(uint32_t logical_id) {
+    // Enable FP/SIMD (NEON) access on this AP before it can run fb.c pixel
+    // primitives (or any kernel FP instruction).
+    cpu_enable_fp();
     if (!cpu_init_secondary(logical_id)) {
         for (;;) __asm__ volatile("wfe");
     }

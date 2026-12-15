@@ -7,6 +7,7 @@
 #include "elf.h"
 #include "cred.h"
 #include "ipc.h"
+#include "fp.h"
 
 #define TASK_NAME_MAX   16
 #define TASK_STACK_SIZE 8192
@@ -100,6 +101,13 @@ typedef struct task {
     volatile uint64_t dev_irq_count;
     task_fd_t     fds[TASK_MAX_FDS];
     struct cred  *cred;
+    // Full SIMD/FP context (V0-V31 + FPCR + FPSR), FP_STATE_WORDS words. Only
+    // the kernel uses FP (fb.c pixel ops, always in task context), so it is
+    // saved/restored at the single context-switch point, not on every
+    // exception. Userland is compiled -mgeneral-regs-only and never touches
+    // the FP registers, so a task's fp_state is meaningful only for kernel
+    // tasks that called an NEON primitive.
+    uint64_t      fp_state[FP_STATE_WORDS] __attribute__((aligned(16)));
 } task_t;
 
 static inline void task_clear_service_roles(task_t *task) {
