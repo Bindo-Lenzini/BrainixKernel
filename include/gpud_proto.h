@@ -80,19 +80,50 @@ typedef struct {
 // is enabled (ksh `hwcursor on`); the software cursor (drawn into the
 // framebuffer) remains the default, so VNC and headless CI are unaffected.
 #define GPUD_REQ_CURSOR  2
+// Atomic KMS present (the compositor's device backend): scan out a
+// compositor-owned buffer (kms_fb_pa, kms_fb_w/h, kms_fb_stride) with the
+// damage rect (x,y,w,h). kms_resource_id is a compositor-assigned id (1..N)
+// so gpud can cache one virtio-gpu resource per swapchain image instead of
+// recreating it every present. The compositor allocates a resource id per WSI
+// image and reuses it across frames; gpud keeps the (resource_id -> device
+// resource, fb_pa) cache. Setting kms_fb_pa = 0 re-presents the kernel-owned
+// framebuffer (the boot resource).
+#define GPUD_REQ_KMS      3
 
-// Ring control fields, padded to exactly one 64-byte cache line so the
-// kernel's bounded wait (which invalidates only this line) never touches data.
+// Ring control fields, padded to a whole number of 64-byte cache lines so the
+// kernel's bounded wait (which invalidates only the first line) never touches
+// the request data.
 typedef struct {
     volatile uint32_t magic;     // GPUD_RING_MAGIC
     volatile uint32_t state;     // 0 = init, 1 = ready, 2 = error
     volatile uint64_t req_idx;   // kernel submits (producer)
     volatile uint64_t resp_idx;  // gpud completes (producer)
-    volatile uint32_t type;      // GPUD_REQ_FLUSH or GPUD_REQ_CURSOR
-    volatile uint32_t x, y, w, h;// flush rect (pixels) or cursor pos (x,y)
+    volatile uint32_t type;      // GPUD_REQ_FLUSH / GPUD_REQ_CURSOR / GPUD_REQ_KMS
+    volatile uint32_t x, y, w, h;// flush rect (pixels) or cursor pos (x,y) or
+                                 // KMS present damage (x,y,w,h)
     volatile uint32_t status;    // 0 OK, 1 IOERR, 0xFF in-flight
     volatile uint32_t crash_req; // 1 = supervisor crash test: gpud self-faults
-    uint8_t pad[20];             // pad to 64 bytes (one cache line)
+    // GPUD_REQ_KMS payload: the compositor's scanout buffer.
+    volatile uint64_t kms_fb_pa;       // image physical base (0 = kernel fb)
+    volatile uint32_t kms_fb_w;        // image width (pixels)
+    volatile uint32_t kms_fb_h;        // image height (pixels)
+    volatile uint32_t kms_fb_stride;   // image bytes per row
+    volatile uint32_t kms_resource_id; // compositor-assigned id (1..N)
+    uint8_t pad[52];             // pad to 128 bytes (two cache lines)
 } gpud_ring_t;
+
+// The compositor daemon's present request (SYS_GPU_PRESENT). The kernel reads
+// it from the caller and posts a GPUD_REQ_KMS to gpud's ring, which scans out
+// the buffer at fb_pa (resource_id caches the virtio-gpu resource) and flushes
+// the damage rect (x,y,dw,dh). fb_pa = 0 re-presents the kernel framebuffer.
+typedef struct {
+    uint64_t fb_pa;         // compositor image physical base (0 = kernel fb)
+    uint32_t w;             // image width (pixels)
+    uint32_t h;             // image height (pixels)
+    uint32_t stride;        // image bytes per row
+    uint32_t resource_id;   // compositor-assigned resource id (1..N)
+    int32_t  x, y;          // damage origin (pixels)
+    int32_t  dw, dh;        // damage size (pixels; 0 = full frame)
+} gpu_present_req_t;
 
 #endif // BRAINIX_GPUD_PROTO_H

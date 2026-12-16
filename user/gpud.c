@@ -401,6 +401,114 @@ static int gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 }
 
 // ---------------------------------------------------------------------------
+// Atomic KMS present (GPUD_REQ_KMS): scan out a compositor-owned buffer. The
+// compositor assigns a resource id per WSI image (1..N) and reuses it across
+// frames; gpud keeps a (resource_id -> device resource, fb_pa) cache so the
+// resource is created once and re-scanned out on later presents. The boot
+// framebuffer (g_resource_id) is reused when fb_pa is 0 or the kernel fb.
+// ---------------------------------------------------------------------------
+#define KMS_MAX_RESOURCES 8
+typedef struct {
+    uint64_t fb_pa;
+    uint32_t w, h, stride;
+    uint32_t dev_resource_id;   // 0 = not created yet
+} kms_resource_t;
+static kms_resource_t g_kms_res[KMS_MAX_RESOURCES];
+
+// Create the virtio-gpu resource for one KMS image (id 3 + (resid-1)) backed
+// by fb_pa, and cache it. Returns 0 on failure.
+static int kms_create_resource(uint32_t resid, uint64_t fb_pa,
+                               uint32_t w, uint32_t h, uint32_t stride) {
+    if (resid == 0 || resid > KMS_MAX_RESOURCES) return 0;
+    uint32_t dev_rid = 3 + (resid - 1);
+    virtio_gpu_resource_create_2d_t *rc =
+        (virtio_gpu_resource_create_2d_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    rc->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
+    rc->resource_id = dev_rid;
+    rc->format = VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
+    rc->width = w; rc->height = h;
+    if (!send2(rc, sizeof(*rc), 24) || !resp_ok()) return 0;
+
+    uint32_t pages = (h * stride + 4095) / 4096;
+    if (pages == 0 || pages > 4096) return 0;
+    virtio_gpu_resource_attach_backing_t *ab =
+        (virtio_gpu_resource_attach_backing_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    ab->hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    ab->resource_id = dev_rid;
+    ab->nr_entries = pages;
+    virtio_gpu_mem_entry_t *me = (virtio_gpu_mem_entry_t *)g_entries;
+    for (uint32_t i = 0; i < pages; i++) {
+        me[i].addr = fb_pa + (uint64_t)i * 4096;
+        me[i].length = 4096;
+        me[i].padding = 0;
+    }
+    if (!send3(ab, sizeof(*ab), g_entries, pages * 16, 24) || !resp_ok())
+        return 0;
+
+    kms_resource_t *kr = &g_kms_res[resid - 1];
+    kr->fb_pa = fb_pa; kr->w = w; kr->h = h; kr->stride = stride;
+    kr->dev_resource_id = dev_rid;
+    return 1;
+}
+
+static int kms_set_scanout(uint32_t dev_rid, uint32_t w, uint32_t h) {
+    virtio_gpu_set_scanout_t *ss = (virtio_gpu_set_scanout_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    ss->hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT;
+    ss->r.x = 0; ss->r.y = 0; ss->r.width = w; ss->r.height = h;
+    ss->scanout_id = 0;
+    ss->resource_id = dev_rid;
+    if (!send2(ss, sizeof(*ss), 24) || !resp_ok()) return 0;
+    return 1;
+}
+
+static int kms_flush_rect(uint32_t dev_rid, uint32_t stride,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    virtio_gpu_transfer_to_host_2d_t *tr =
+        (virtio_gpu_transfer_to_host_2d_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    tr->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    tr->r.x = x; tr->r.y = y; tr->r.width = w; tr->r.height = h;
+    tr->offset = ((uint64_t)y * stride + x) * 4;
+    tr->resource_id = dev_rid;
+    if (!send2(tr, sizeof(*tr), 24) || !resp_ok()) return 0;
+
+    virtio_gpu_resource_flush_t *fl =
+        (virtio_gpu_resource_flush_t *)g_cmd_buf;
+    for (int i = 0; i < 4096; i++) g_cmd_buf[i] = 0;
+    fl->hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+    fl->r.x = x; fl->r.y = y; fl->r.width = w; fl->r.height = h;
+    fl->resource_id = dev_rid;
+    if (!send2(fl, sizeof(*fl), 24) || !resp_ok()) return 0;
+    return 1;
+}
+
+static int gpu_kms_present(uint32_t resid, uint64_t fb_pa, uint32_t w,
+                           uint32_t h, uint32_t stride,
+                           uint32_t x, uint32_t y, uint32_t dw, uint32_t dh) {
+    uint32_t dev_rid;
+    if (fb_pa == 0 || fb_pa == g_ctrl.fb_pa) {
+        // The kernel framebuffer: reuse the boot resource.
+        dev_rid = g_resource_id;
+        w = g_ctrl.fb_w; h = g_ctrl.fb_h;
+    } else {
+        if (resid == 0 || resid > KMS_MAX_RESOURCES) return 0;
+        kms_resource_t *kr = &g_kms_res[resid - 1];
+        if (kr->dev_resource_id == 0 || kr->fb_pa != fb_pa) {
+            if (!kms_create_resource(resid, fb_pa, w, h, stride)) return 0;
+        }
+        dev_rid = kr->dev_resource_id;
+    }
+    if (!kms_set_scanout(dev_rid, w, h)) return 0;
+    if (dw == 0 || dh == 0) { dw = w; dh = h; }   // default: full frame
+    if (!kms_flush_rect(dev_rid, stride ? stride : w * 4, x, y, dw, dh))
+        return 0;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
 // Hardware cursor (gated: the kernel only sends GPUD_REQ_CURSOR when the GUI
 // enables the hardware cursor with `hwcursor on`). The cursor commands are
 // fire-and-forget (no device response), so they are posted to the dedicated
@@ -711,6 +819,7 @@ int main(int argc, char **argv) {
     dlog("BRAINIX_GPUD_RUNNING\n");
 
     int logged_flush = 0;
+    int logged_kms = 0;
     for (;;) {
         cache_invalidate(ring, sizeof(gpud_ring_t));
         // Supervisor crash test: when the kernel arms crash_req, self-fault to
@@ -732,6 +841,16 @@ int main(int argc, char **argv) {
                 uint32_t cx = ring->x, cy = ring->y;
                 int hide = ring->w != 0;
                 cursor_update(cx, cy, hide);
+            }
+        } else if (ring->type == GPUD_REQ_KMS) {
+            if (!gpu_kms_present(ring->kms_resource_id, ring->kms_fb_pa,
+                                 ring->kms_fb_w, ring->kms_fb_h,
+                                 ring->kms_fb_stride,
+                                 ring->x, ring->y, ring->w, ring->h)) {
+                status = 1;
+            } else if (!logged_kms) {
+                dlog("BRAINIX_GPUD_KMS_OK\n");
+                logged_kms = 1;
             }
         } else if (ring->type != GPUD_REQ_FLUSH) {
             status = 1;   // IOERR

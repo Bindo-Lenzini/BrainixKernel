@@ -49,6 +49,14 @@ int gpu_kms_init(void);
 
 int gpu_recover(void);
 
+// Present a compositor-owned buffer through gpud's atomic KMS backend
+// (GPUD_REQ_KMS): gpud scans out the buffer at fb_pa (resource_id caches the
+// virtio-gpu resource) and flushes the damage rect. Asynchronous (single ring
+// slot); returns 0 if gpud is busy with a prior request. This is the device
+// present the EL0 compositor daemon uses for its WSI images.
+int gpu_present_fb(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride,
+                   uint32_t resource_id, int x, int y, int dw, int dh);
+
 // Полный flush. Частичный, к сожалению, QEMU обрабатывает неверно.
 int gpu_flush(void);
 int gpu_flush_rect(int x, int y, int w, int h);

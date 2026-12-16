@@ -2244,6 +2244,32 @@ static uint64_t sys_gpu_ring_register(uint64_t ring_pa) {
     return 0;
 }
 
+static uint64_t sys_gpu_present(uint64_t user_buf, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    if (!user_buf || len < sizeof(gpu_present_req_t)) return (uint64_t)-1;
+    gpu_present_req_t req;
+    if (copy_from_user((void *)&req, (void *)user_buf,
+                       sizeof(gpu_present_req_t)) < 0)
+        return (uint64_t)-1;
+    // Validate the geometry and clamp the damage to the image.
+    if (!req.w || !req.h || !req.stride || req.stride < req.w * 4 ||
+        req.resource_id == 0) return (uint64_t)-1;
+    int dw = req.dw, dh = req.dh;
+    if (dw <= 0 || dh <= 0) { dw = (int)req.w; dh = (int)req.h; }
+    int x = req.x, y = req.y;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x + dw > (int)req.w) dw = (int)req.w - x;
+    if (y + dh > (int)req.h) dh = (int)req.h - y;
+    if (dw <= 0 || dh <= 0) return 0;
+    if (!gpu_present_fb(req.fb_pa, req.w, req.h, req.stride,
+                        req.resource_id, x, y, dw, dh))
+        return 0;
+    return 0;
+}
+
 static uint64_t sys_gpu_ctrl_get(uint64_t user_buf, uint64_t len) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace) return (uint64_t)-1;
@@ -2483,6 +2509,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_INPUT_RING_REGISTER) ret = sys_input_ring_register(a0);
     if (nr == SYS_GPU_CTRL_GET) ret = sys_gpu_ctrl_get(a0, a1);
     if (nr == SYS_GPU_RING_REGISTER) ret = sys_gpu_ring_register(a0);
+    if (nr == SYS_GPU_PRESENT) ret = sys_gpu_present(a0, a1);
     if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);

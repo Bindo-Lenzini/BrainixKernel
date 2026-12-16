@@ -92,6 +92,9 @@ static kms_ctrl_t g_kms_ctrl;
 // present commit; read by the KMS backend to apply the flush).
 static int g_present_x, g_present_y, g_present_w, g_present_h;
 static int g_present_valid;
+// One-time KMS present smoke exercise (posted when the ring first becomes
+// live, so headless CI exercises the GPUD_REQ_KMS path).
+static int g_kms_smoke_done;
 
 // KMS device backend (kernel side). test_atomic: the display model is always
 // representable (gpud validates hardware). commit_atomic: a PAGE_FLIP present
@@ -253,6 +256,15 @@ void gpu_ring_register(uint64_t ring_pa) {
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
     g_ring = ring_pa ? (gpud_ring_t *)PA_TO_KVA(ring_pa) : 0;
     spinlock_unlock_irqrestore(&g_ring_lock, st);
+    // Smoke exercise: once the ring is live, present the kernel framebuffer
+    // through the atomic KMS backend (GPUD_REQ_KMS) so the ring ABI + gpud's
+    // KMS present handler are exercised headlessly. fb_pa=0 re-presents the
+    // kernel fb (the boot resource), so the scanout target is unchanged.
+    if (g_ring && g_fb && !g_kms_smoke_done) {
+        g_kms_smoke_done = 1;
+        gpu_present_fb(0, g_fb_w, g_fb_h, g_fb_w * 4, 1,
+                       0, 0, (int)g_fb_w, (int)g_fb_h);
+    }
 }
 
 void gpu_ring_clear(void) {
@@ -308,6 +320,41 @@ static int gpu_submit_flush(int x, int y, int w, int h) {
     r->type = GPUD_REQ_FLUSH;
     r->x = (uint32_t)x; r->y = (uint32_t)y;
     r->w = (uint32_t)w; r->h = (uint32_t)h;
+    r->status = 0xFF;                 // in-flight
+    r->req_idx = req + 1;
+    cache_clean((void *)&r->magic, 64);
+    dsb_sy();
+    spinlock_unlock_irqrestore(&g_ring_lock, st);
+    return 1;
+}
+
+// Present a compositor-owned buffer through gpud's atomic KMS backend
+// (GPUD_REQ_KMS): gpud scans out the buffer at fb_pa (resource_id caches the
+// virtio-gpu resource) and flushes the damage rect. This is the device-side
+// present the compositor daemon uses for its WSI images; it is asynchronous
+// (single ring slot) and returns 0 if gpud is still busy with a prior request.
+int gpu_present_fb(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride,
+                   uint32_t resource_id, int x, int y, int dw, int dh) {
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
+    gpud_ring_t *r = g_ring;
+    if (!r) {
+        spinlock_unlock_irqrestore(&g_ring_lock, st);
+        return 0;
+    }
+    cache_invalidate((void *)&r->magic, 64);
+    if (r->resp_idx != r->req_idx) {
+        spinlock_unlock_irqrestore(&g_ring_lock, st);
+        return 0;
+    }
+    uint64_t req = r->req_idx;
+    r->type = GPUD_REQ_KMS;
+    r->x = (uint32_t)x; r->y = (uint32_t)y;
+    r->w = (uint32_t)dw; r->h = (uint32_t)dh;
+    r->kms_fb_pa = fb_pa;
+    r->kms_fb_w = w;
+    r->kms_fb_h = h;
+    r->kms_fb_stride = stride;
+    r->kms_resource_id = resource_id;
     r->status = 0xFF;                 // in-flight
     r->req_idx = req + 1;
     cache_clean((void *)&r->magic, 64);

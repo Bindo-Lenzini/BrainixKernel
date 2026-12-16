@@ -407,6 +407,11 @@ gpu_ring_register:
     svc #0
     ret
 
+gpu_present:
+    mov x8, #80
+    svc #0
+    ret
+
 drv_crash_arm:
     mov x8, #77
     svc #0

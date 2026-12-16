@@ -139,6 +139,11 @@ long input_ring_register(unsigned long ring_pa);
 long input_ctrl_get(void *buf, unsigned long len);
 long gpu_ring_register(unsigned long ring_pa);
 long gpu_ctrl_get(void *buf, unsigned long len);
+// Present a compositor-owned buffer through gpud's atomic KMS backend
+// (GPUD_REQ_KMS): gpud scans out the buffer at req->fb_pa (req->resource_id
+// caches the virtio-gpu resource) and flushes the damage rect. Returns 0 on
+// success, -1 on error.
+long gpu_present(void *req, unsigned long len);
 long drv_crash_arm(void);
 long drv_crash_poll(void);
 int  ipc_map(int fd, void *address);
