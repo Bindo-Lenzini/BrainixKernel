@@ -1065,6 +1065,80 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // rusage/times, supplementary groups, sigaltstack, priorities and CPU
+    // affinity: the small libc surface a real program queries.
+    unsigned sc_bad = 0;
+    posix_rusage_t ru;
+    posix_tms_t tms;
+    if (getrusage(POSIX_RUSAGE_SELF, &ru) != 0) {
+        sc_bad |= 1u << 0;
+    } else if (ru.ru_utime_s != 0 || ru.ru_utime_ns != 0 ||
+               ru.ru_maxrss != 0) {
+        sc_bad |= 1u << 1;
+    }
+    if (getrusage(POSIX_RUSAGE_CHILDREN, &ru) != 0) sc_bad |= 1u << 2;
+    if (getrusage(99, &ru) != -1 || errno != EINVAL) sc_bad |= 1u << 3;
+    if (getrusage(POSIX_RUSAGE_SELF, 0) != -1 || errno != EFAULT)
+        sc_bad |= 1u << 4;
+
+    long ticks = times(&tms);
+    if (ticks < 0 || tms.tms_utime != 0) sc_bad |= 1u << 5;
+    if (times(0) < 0) sc_bad |= 1u << 6;
+
+    unsigned int grp[2] = {0, 0};
+    if (__bk_getgroups(0, 0) != 0) sc_bad |= 1u << 7;
+    if (__bk_getgroups(2, grp) != 0) sc_bad |= 1u << 8;
+    if (__bk_getgroups(-1, grp) != -EINVAL) sc_bad |= 1u << 9;
+    // No groups are copied, so an unmapped list is never touched (as on Linux).
+    if (__bk_getgroups(1, (unsigned int *)(uintptr_t)0x20000000ULL) != 0)
+        sc_bad |= 1u << 10;
+    if (__bk_getgroups(1, 0) != -EFAULT) sc_bad |= 1u << 25;
+
+    posix_stack_t ss, sold;
+    ss.ss_sp = 0;
+    ss.ss_flags = POSIX_SS_DISABLE;
+    ss.ss_size = 0;
+    if (sigaltstack(&ss, &sold) != 0) {
+        sc_bad |= 1u << 11;
+    } else if ((sold.ss_flags & POSIX_SS_DISABLE) == 0) {
+        sc_bad |= 1u << 12;
+    }
+    ss.ss_sp = (uint64_t)(uintptr_t)grp;
+    ss.ss_flags = 0;
+    ss.ss_size = 4096;
+    if (sigaltstack(&ss, 0) != 0) sc_bad |= 1u << 13;
+    ss.ss_size = 16;
+    if (sigaltstack(&ss, 0) != -1 || errno != EINVAL) sc_bad |= 1u << 14;
+    ss.ss_size = 4096;
+    ss.ss_flags = 4;
+    if (sigaltstack(&ss, 0) != -1 || errno != EINVAL) sc_bad |= 1u << 15;
+
+    if (getpriority(POSIX_PRIO_PROCESS, 0) != 0) sc_bad |= 1u << 16;
+    if (getpriority(9, 0) != -1 || errno != EINVAL) sc_bad |= 1u << 17;
+    if (setpriority(POSIX_PRIO_PROCESS, 0, 5) != 0) sc_bad |= 1u << 18;
+    if (setpriority(POSIX_PRIO_PROCESS, 0, 100) != 0) sc_bad |= 1u << 19;
+
+    unsigned long amask = 0;
+    if (sched_getaffinity(0, sizeof(amask), &amask) != (int)sizeof(amask) ||
+        amask == 0)
+        sc_bad |= 1u << 20;
+    if (sched_setaffinity(0, sizeof(amask), &amask) != 0)
+        sc_bad |= 1u << 21;
+    unsigned long zmask = 0;
+    if (sched_setaffinity(0, sizeof(zmask), &zmask) != -1 || errno != EINVAL)
+        sc_bad |= 1u << 22;
+    if (sched_getaffinity(0, 4, &amask) != -1 || errno != EINVAL)
+        sc_bad |= 1u << 23;
+    if (sched_getaffinity(99999, sizeof(amask), &amask) != -1 ||
+        errno != ESRCH)
+        sc_bad |= 1u << 24;
+    if (sc_bad == 0) {
+        puts("[posix] rusage/times, groups, sigaltstack, priorities and affinity behave");
+    } else {
+        printf("[posix] small libc calls failed: bad=0x%x\n", sc_bad);
+        failures++;
+    }
+
     // statfs/fstatfs capacity reporting plus the namespace calls the flat root
     // cannot satisfy: mkdir/link/symlink, readlinkat and chdir.
     unsigned fs_bad = 0;

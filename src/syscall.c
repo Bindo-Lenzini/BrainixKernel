@@ -4149,6 +4149,127 @@ static uint64_t sys_kill(int64_t pid, int signo) {
     return 0;
 }
 
+// ------------------------------------------------------------------
+// Small libc surface: rusage/times, groups, sigaltstack, priorities, affinity
+// ------------------------------------------------------------------
+// Brainix does no CPU-time accounting, so rusage is all zeros (the same shape
+// wait4() reports) and times() returns the monotonic tick count.
+static uint64_t sys_getrusage(int who, posix_rusage_t *user_ru) {
+    if (!user_ru) return syscall_errno(POSIX_EFAULT);
+    if (who != POSIX_RUSAGE_SELF && who != POSIX_RUSAGE_CHILDREN &&
+        who != POSIX_RUSAGE_THREAD)
+        return syscall_errno(POSIX_EINVAL);
+    posix_rusage_t zero = { 0 };
+    if (copy_to_user(user_ru, &zero, sizeof(zero)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static uint64_t sys_times(posix_tms_t *user_tms) {
+    posix_timespec_t now;
+    if (clock_read(POSIX_CLOCK_MONOTONIC, &now) < 0)
+        return syscall_errno(POSIX_EIO);
+    int64_t ticks = now.tv_sec * POSIX_TICKS_PER_SECOND +
+                    now.tv_nsec / (1000000000 / POSIX_TICKS_PER_SECOND);
+    if (user_tms) {
+        posix_tms_t tms = { 0 };
+        if (copy_to_user(user_tms, &tms, sizeof(tms)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+    return (uint64_t)ticks;
+}
+
+// No supplementary groups: the count is always 0.
+static uint64_t sys_posix_getgroups(int size, uint32_t *user_list) {
+    if (size < 0) return syscall_errno(POSIX_EINVAL);
+    // Nothing is ever written (the list is empty), so only a missing list for a
+    // positive size is rejected.
+    if (size > 0 && !user_list) return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+// An alternate signal stack is accepted and validated, but SA_ONSTACK frames
+// are not delivered yet, so a query always reports SS_DISABLE.
+static uint64_t sys_sigaltstack(const posix_stack_t *user_ss,
+                                posix_stack_t *user_old) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+
+    posix_stack_t old = { 0 };
+    old.ss_flags = POSIX_SS_DISABLE;
+    if (user_old && copy_to_user(user_old, &old, sizeof(old)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    if (!user_ss) return 0;
+
+    posix_stack_t ss;
+    if (copy_from_user(&ss, user_ss, sizeof(ss)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    uint32_t flags = (uint32_t)ss.ss_flags;
+    if ((flags & ~(uint32_t)(POSIX_SS_DISABLE | POSIX_SS_AUTODISARM)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+    if (!(flags & POSIX_SS_DISABLE)) {
+        if (!ss.ss_sp || ss.ss_size < POSIX_MINSIGSTKSZ)
+            return syscall_errno(POSIX_EINVAL);
+    }
+    return 0;
+}
+
+// Priorities are not scheduled on: getpriority reports nice 0 the way Linux
+// encodes it (20 - nice) and setpriority accepts a valid nice value.
+static uint64_t sys_getpriority(int which, int who) {
+    if (which != POSIX_PRIO_PROCESS && which != POSIX_PRIO_PGRP &&
+        which != POSIX_PRIO_USER)
+        return syscall_errno(POSIX_EINVAL);
+    (void)who;
+    return 20;
+}
+
+static uint64_t sys_setpriority(int which, int who, int prio) {
+    if (which != POSIX_PRIO_PROCESS && which != POSIX_PRIO_PGRP &&
+        which != POSIX_PRIO_USER)
+        return syscall_errno(POSIX_EINVAL);
+    if (prio < -20) prio = -20;
+    if (prio > 19) prio = 19;
+    (void)who;
+    return 0;
+}
+
+static uint64_t cpu_affinity_mask(void) {
+    uint32_t cpus = cpu_count();
+    if (cpus == 0) cpus = 1;
+    if (cpus >= 64) return ~0ULL;
+    return (1ULL << cpus) - 1;
+}
+
+static uint64_t sys_sched_getaffinity(int pid, uint64_t size,
+                                      uint64_t *user_mask) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid != 0 && (uint64_t)pid != cur->id)
+        return syscall_errno(POSIX_ESRCH);
+    if (!user_mask) return syscall_errno(POSIX_EFAULT);
+    if (size < sizeof(uint64_t)) return syscall_errno(POSIX_EINVAL);
+    uint64_t mask = cpu_affinity_mask();
+    if (copy_to_user(user_mask, &mask, sizeof(mask)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return sizeof(uint64_t);
+}
+
+static uint64_t sys_sched_setaffinity(int pid, uint64_t size,
+                                      const uint64_t *user_mask) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid != 0 && (uint64_t)pid != cur->id)
+        return syscall_errno(POSIX_ESRCH);
+    if (!user_mask) return syscall_errno(POSIX_EFAULT);
+    if (size < sizeof(uint64_t)) return syscall_errno(POSIX_EINVAL);
+    uint64_t mask = 0;
+    if (copy_from_user(&mask, user_mask, sizeof(mask)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    if ((mask & cpu_affinity_mask()) == 0) return syscall_errno(POSIX_EINVAL);
+    return 0;
+}
+
 // Private mmap arena. Mappings live between USER_MMAP_BASE and USER_MMAP_MAX
 // and are bump-allocated; munmap frees the pages but does not reuse the VA
 // range yet. Anonymous mappings are zero pages; a file-backed MAP_PRIVATE
@@ -5314,6 +5435,21 @@ uint64_t syscall_dispatch(uint64_t sp) {
         ret = sys_readlinkat((int)a0, (const char *)a1, (char *)a2, (int)a3);
     if (nr == SYS_CHDIR) ret = sys_chdir((const char *)a0);
     if (nr == SYS_FCHDIR) ret = sys_fchdir((int)a0);
+    if (nr == SYS_GETRUSAGE)
+        ret = sys_getrusage((int)a0, (posix_rusage_t *)a1);
+    if (nr == SYS_TIMES) ret = sys_times((posix_tms_t *)a0);
+    if (nr == SYS_POSIX_GETGROUPS)
+        ret = sys_posix_getgroups((int)a0, (uint32_t *)a1);
+    if (nr == SYS_SIGALTSTACK)
+        ret = sys_sigaltstack((const posix_stack_t *)a0,
+                              (posix_stack_t *)a1);
+    if (nr == SYS_GETPRIORITY) ret = sys_getpriority((int)a0, (int)a1);
+    if (nr == SYS_SETPRIORITY)
+        ret = sys_setpriority((int)a0, (int)a1, (int)a2);
+    if (nr == SYS_SCHED_GETAFFINITY)
+        ret = sys_sched_getaffinity((int)a0, a1, (uint64_t *)a2);
+    if (nr == SYS_SCHED_SETAFFINITY)
+        ret = sys_sched_setaffinity((int)a0, a1, (const uint64_t *)a2);
     if (nr == SYS_WAITID) ret = sys_waitid((int)a0, (int)a1,
                                            (posix_siginfo_t *)a2, (int)a3,
                                            (posix_rusage_t *)a4);

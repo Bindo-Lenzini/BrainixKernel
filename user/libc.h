@@ -69,6 +69,14 @@ long    readlink(const char *path, char *buf, unsigned long size);
 long    readlinkat(int dirfd, const char *path, char *buf, unsigned long size);
 int     chdir(const char *path);
 int     fchdir(int fd);
+int     getrusage(int who, posix_rusage_t *ru);
+long    times(posix_tms_t *tms);
+int     sigaltstack(const posix_stack_t *ss, posix_stack_t *old);
+int     getpriority(int which, int who);
+int     setpriority(int which, int who, int prio);
+int     sched_getaffinity(int pid, unsigned long size, unsigned long *mask);
+int     sched_setaffinity(int pid, unsigned long size,
+                          const unsigned long *mask);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

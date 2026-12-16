@@ -139,6 +139,14 @@
 .global __bk_readlinkat
 .global __bk_chdir
 .global __bk_fchdir
+.global __bk_getrusage
+.global __bk_times
+.global __bk_getgroups
+.global __bk_sigaltstack
+.global __bk_getpriority
+.global __bk_setpriority
+.global __bk_sched_getaffinity
+.global __bk_sched_setaffinity
 .global __bk_clone
 .global __bk_wait4
 .global __bk_waitid
@@ -862,6 +870,46 @@ __bk_chdir:
 
 __bk_fchdir:
     mov x8, #172
+    svc #0
+    ret
+
+__bk_getrusage:
+    mov x8, #173
+    svc #0
+    ret
+
+__bk_times:
+    mov x8, #174
+    svc #0
+    ret
+
+__bk_getgroups:
+    mov x8, #175
+    svc #0
+    ret
+
+__bk_sigaltstack:
+    mov x8, #176
+    svc #0
+    ret
+
+__bk_getpriority:
+    mov x8, #177
+    svc #0
+    ret
+
+__bk_setpriority:
+    mov x8, #178
+    svc #0
+    ret
+
+__bk_sched_getaffinity:
+    mov x8, #179
+    svc #0
+    ret
+
+__bk_sched_setaffinity:
+    mov x8, #180
     svc #0
     ret
 

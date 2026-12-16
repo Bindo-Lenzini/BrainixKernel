@@ -335,6 +335,38 @@ int fchdir(int fd) {
     return posix_result(__bk_fchdir(fd));
 }
 
+int getrusage(int who, posix_rusage_t *ru) {
+    return posix_result(__bk_getrusage(who, ru));
+}
+
+long times(posix_tms_t *tms) {
+    return (long)__bk_times(tms);
+}
+
+int sigaltstack(const posix_stack_t *ss, posix_stack_t *old) {
+    return posix_result(__bk_sigaltstack(ss, old));
+}
+
+int getpriority(int which, int who) {
+    long ret = __bk_getpriority(which, who);
+    if (ret < 0) return posix_result(ret);
+    // The kernel reports 20 - nice, as Linux does.
+    return (int)(ret - 20);
+}
+
+int setpriority(int which, int who, int prio) {
+    return posix_result(__bk_setpriority(which, who, prio));
+}
+
+int sched_getaffinity(int pid, unsigned long size, unsigned long *mask) {
+    return posix_result(__bk_sched_getaffinity(pid, size, mask));
+}
+
+int sched_setaffinity(int pid, unsigned long size,
+                      const unsigned long *mask) {
+    return posix_result(__bk_sched_setaffinity(pid, size, mask));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

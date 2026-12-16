@@ -521,6 +521,24 @@ static void test_identity_and_limits(void) {
           "struct rlimit layout (two 64-bit fields)");
 }
 
+static void test_small_calls_layout(void) {
+    check(sizeof(posix_tms_t) == 32 &&
+          offsetof(posix_tms_t, tms_utime) == 0 &&
+          offsetof(posix_tms_t, tms_cstime) == 24,
+          "struct tms layout (four 64-bit clock_t fields)");
+    check(sizeof(posix_stack_t) == 24 &&
+          offsetof(posix_stack_t, ss_sp) == 0 &&
+          offsetof(posix_stack_t, ss_flags) == 8 &&
+          offsetof(posix_stack_t, ss_size) == 16,
+          "struct stack_t layout (24 bytes, shared with ucontext_t)");
+    check(POSIX_RUSAGE_SELF == 0 && POSIX_RUSAGE_CHILDREN == -1 &&
+          POSIX_RUSAGE_THREAD == 1 && POSIX_PRIO_PROCESS == 0 &&
+          POSIX_PRIO_PGRP == 1 && POSIX_PRIO_USER == 2 &&
+          POSIX_SS_ONSTACK == 1 && POSIX_SS_DISABLE == 2 &&
+          POSIX_MINSIGSTKSZ == 2048u && POSIX_TICKS_PER_SECOND == 100,
+          "rusage, priority and sigaltstack constants match Linux");
+}
+
 static void test_statfs_layout(void) {
     check(sizeof(posix_statfs_t) == 120 &&
           offsetof(posix_statfs_t, f_type) == 0 &&
@@ -624,6 +642,7 @@ int main(void) {
     test_wait_and_rusage();
     test_identity_and_limits();
     test_statfs_layout();
+    test_small_calls_layout();
     test_iovec();
     test_path_layer();
     test_startup_stack();

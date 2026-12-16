@@ -130,8 +130,16 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 170 | `SYS_READLINKAT` | Any existing path | `sys_readlinkat`; no symlinks exist, so a regular file is `EINVAL` (what `realpath()` expects) and a missing path `ENOENT`. Null buffer or zero size `EINVAL` |
 | 171 | `SYS_CHDIR` | A path | `sys_chdir`; the flat root is the only directory, so `/` succeeds, a file is `ENOTDIR` and a missing path `ENOENT` |
 | 172 | `SYS_FCHDIR` | A root directory descriptor | `sys_fchdir`; a `TFD_DIR` descriptor succeeds, any other live descriptor is `ENOTDIR`, dead fd `EBADF` |
+| 173 | `SYS_GETRUSAGE` | `who` is `RUSAGE_SELF`/`CHILDREN`/`THREAD` | `sys_getrusage`; no CPU-time accounting, so the 144-byte `struct rusage` is all zeros (like `wait4`). Unknown `who` `EINVAL`, bad pointer `EFAULT` |
+| 174 | `SYS_TIMES` | Optional `struct tms` buffer | `sys_times`; returns the monotonic tick count (100 Hz) and writes a zeroed `struct tms` |
+| 175 | `SYS_POSIX_GETGROUPS` | A size and an optional list | `sys_posix_getgroups`; no supplementary groups, so the count is 0 and nothing is written. Negative size `EINVAL`, missing list for a positive size `EFAULT`. Distinct from the legacy `SYS_GETGROUPS` (27) |
+| 176 | `SYS_SIGALTSTACK` | An optional `stack_t` to install and an optional old one | `sys_sigaltstack`; validates the flags (`SS_DISABLE`/`SS_AUTODISARM`) and requires `ss_sp` plus `ss_size >= MINSIGSTKSZ` for a real stack. `SA_ONSTACK` delivery is not implemented, so the query reports `SS_DISABLE` |
+| 177 | `SYS_GETPRIORITY` | `which` is `PRIO_PROCESS`/`PGRP`/`USER` | `sys_getpriority`; every task is nice 0, reported as Linux does (`20 - nice`). Unknown `which` `EINVAL` |
+| 178 | `SYS_SETPRIORITY` | A valid `which` and nice value | `sys_setpriority`; clamps to `[-20, 19]`, accepts and does not schedule on the value |
+| 179 | `SYS_SCHED_GETAFFINITY` | `pid` 0 or the caller; buffer of at least 8 bytes | `sys_sched_getaffinity`; writes the online-CPU mask and returns the 8 bytes written. Unknown pid `ESRCH`, short buffer `EINVAL`, bad pointer `EFAULT` |
+| 180 | `SYS_SCHED_SETAFFINITY` | `pid` 0 or the caller; an 8-byte mask | `sys_sched_setaffinity`; accepts a mask that intersects the online CPUs (the mask is reported, not enforced). Empty/unknown mask `EINVAL` |
 
-POSIX ABI syscalls 89–172 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–180 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are

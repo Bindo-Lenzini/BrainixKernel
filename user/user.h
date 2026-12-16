@@ -295,6 +295,16 @@ long __bk_symlinkat(const char *target, int newdirfd, const char *link_path);
 long __bk_readlinkat(int dirfd, const char *path, char *buf, int size);
 long __bk_chdir(const char *path);
 long __bk_fchdir(int fd);
+long __bk_getrusage(int who, posix_rusage_t *ru);
+long __bk_times(posix_tms_t *tms);
+long __bk_getgroups(int size, unsigned int *list);
+long __bk_sigaltstack(const posix_stack_t *ss, posix_stack_t *old);
+long __bk_getpriority(int which, int who);
+long __bk_setpriority(int which, int who, int prio);
+long __bk_sched_getaffinity(int pid, unsigned long size,
+                            unsigned long *mask);
+long __bk_sched_setaffinity(int pid, unsigned long size,
+                            const unsigned long *mask);
 long __bk_wait4(int pid, int *status, int options, void *rusage);
 long __bk_waitid(int idtype, int id, posix_siginfo_t *info, int options);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,

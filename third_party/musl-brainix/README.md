@@ -18,7 +18,8 @@ process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
   file, polls a pipe, forks children to exercise `waitpid`/`waitid`, checks
   its identity, process group and resource limits, resizes, stats and syncs a
   file, chmods and renames a file, reports filesystem capacity, resolves a
-  path with `realpath()` and maps a file privately.
+  path with `realpath()`, maps a file privately, and checks its
+  rusage/times/groups/sigaltstack/priority/affinity surface.
 
 ## Build
 
@@ -59,6 +60,9 @@ shell (`hello`). The kernel loads it like any other ELF.
   `readlink` on a regular file is `EINVAL` (so `realpath()` works), and
   `chdir("/")` succeeds while files are `ENOTDIR`. `mmap` of a file with
   `MAP_PRIVATE` is a private snapshot (zero past EOF); `MAP_SHARED` is
-  `EINVAL` because there is no page cache.
+  `EINVAL` because there is no page cache. `getrusage`/`times` report zeros
+  and the monotonic tick count (no CPU accounting), `getgroups` is empty,
+  `sigaltstack` validates but reports `SS_DISABLE`, `getpriority` is nice 0,
+  and `sched_getaffinity` reports the online CPUs.
 - The namespace is flat: only `/` and the initrd/BKFS files exist. There are
   no `mkdirat`/`renameat`/`rmdir` calls; `unlinkat` removes BKFS files.

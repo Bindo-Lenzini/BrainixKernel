@@ -485,6 +485,31 @@ typedef struct {
     int64_t ru_nivcsw;
 } posix_rusage_t;
 
+#define POSIX_RUSAGE_SELF      0
+#define POSIX_RUSAGE_CHILDREN  (-1)
+#define POSIX_RUSAGE_THREAD    1
+
+// Linux `struct tms` (4 x clock_t; USER_HZ ticks).
+#define POSIX_TICKS_PER_SECOND 100
+typedef struct {
+    int64_t tms_utime;
+    int64_t tms_stime;
+    int64_t tms_cutime;
+    int64_t tms_cstime;
+} posix_tms_t;
+
+#define POSIX_PRIO_PROCESS 0
+#define POSIX_PRIO_PGRP    1
+#define POSIX_PRIO_USER    2
+
+// Linux AArch64 `stack_t` (sigaltstack) flags; the struct itself is
+// `posix_stack_t` below. Brainix accepts an alternate stack but does not
+// deliver SA_ONSTACK frames, so a query always reports SS_DISABLE.
+#define POSIX_SS_ONSTACK     1
+#define POSIX_SS_DISABLE     2
+#define POSIX_SS_AUTODISARM  (1u << 31)
+#define POSIX_MINSIGSTKSZ    2048u
+
 // Linux AArch64 `siginfo_t` (128 bytes). `si_code` values and the SIGCHLD
 // sub-codes match asm-generic; `_sifields` is padded to the full 112 bytes so
 // a musl program can read the kernel-filled structure directly.
@@ -545,7 +570,8 @@ typedef struct {
     } _sifields;
 } posix_siginfo_t;
 
-// Compact Brainix `ucontext_t` for the third SA_SIGINFO argument. The layout
+// Linux `stack_t` (sigaltstack) and Brainix's compact `ucontext_t` for the
+// third SA_SIGINFO argument share this layout. The layout
 // is intentionally smaller than Linux's 4 KB-reserved sigcontext; it carries
 // the interrupted general registers, SP/PC/PSTATE, and signal mask so a handler
 // can inspect the context. A future musl port can grow this without changing

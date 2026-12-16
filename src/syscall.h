@@ -208,6 +208,16 @@
 #define SYS_READLINKAT        170
 #define SYS_CHDIR             171
 #define SYS_FCHDIR            172
+// Small libc surface a real program queries: rusage/times, supplementary
+// groups, sigaltstack and scheduling priorities/affinity.
+#define SYS_GETRUSAGE         173
+#define SYS_TIMES             174
+#define SYS_POSIX_GETGROUPS   175
+#define SYS_SIGALTSTACK       176
+#define SYS_GETPRIORITY       177
+#define SYS_SETPRIORITY       178
+#define SYS_SCHED_GETAFFINITY 179
+#define SYS_SCHED_SETAFFINITY 180
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

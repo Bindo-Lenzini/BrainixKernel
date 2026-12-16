@@ -13,6 +13,10 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/times.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,6 +196,26 @@ int main(int argc, char **argv) {
         close(mfd);
     }
 
+    // rusage/times, supplementary groups, sigaltstack, priorities and CPU
+    // affinity through musl.
+    int sys_ok = 0;
+    struct rusage ru;
+    struct tms tms;
+    stack_t altss;
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss == 0 &&
+        getrusage(RUSAGE_CHILDREN, &ru) == 0 &&
+        times(&tms) != (clock_t)-1 && tms.tms_utime == 0 &&
+        getgroups(0, 0) == 0 &&
+        sigaltstack(0, &altss) == 0 && (altss.ss_flags & SS_DISABLE) &&
+        getpriority(PRIO_PROCESS, 0) == 0 &&
+        setpriority(PRIO_PROCESS, 0, 5) == 0 &&
+        sched_getaffinity(0, sizeof(cpus), &cpus) >= 0 &&
+        sched_setaffinity(0, sizeof(cpus), &cpus) == 0) {
+        sys_ok = 1;
+    }
+
     // Identity, process groups, umask and resource limits through musl.
     int id_ok = 0;
     struct rlimit rl;
@@ -208,13 +232,14 @@ int main(int argc, char **argv) {
 
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
            "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
-           "meta=%d fs=%d map=%d\n",
+           "meta=%d fs=%d map=%d sys=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok, meta_ok, fs_ok, map_ok);
+           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
-            wait_ok && id_ok && trunc_ok && meta_ok && fs_ok && map_ok)
+            wait_ok && id_ok && trunc_ok && meta_ok && fs_ok && map_ok &&
+            sys_ok)
         ? 0 : 2;
 }
