@@ -26,6 +26,8 @@
 #include "mmu.h"
 #include "vmo.h"
 #include "spinlock.h"
+#include "kms_display.h"
+#include "kms_proto.h"
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
@@ -62,6 +64,7 @@ static gpud_ring_t *g_ring;       // KVA of the registered ring, or 0
 // it through SYS_GPU_CTRL_GET.
 gpud_ctrl_t g_gpud_ctrl;
 
+
 // Kernel-owned framebuffer (the GUI draws here; gpud attaches it as backing).
 // Formalized as a VMO so the memory type (MAIR attribute) and coherence
 // contract (DMA-coherent: cache-clean before present) are part of the object,
@@ -71,6 +74,80 @@ static vmo_t *g_fb_vmo = 0;
 static uint32_t *g_fb = 0;
 static uint32_t  g_fb_w = 0;
 static uint32_t  g_fb_h = 0;
+
+// The KMS backend below submits flushes; the function is defined further down.
+static int gpu_submit_flush(int x, int y, int w, int h);
+
+// ---------------------------------------------------------------------------
+// Atomic KMS display (Roadmap 2.0). The kernel builds the KMS object graph for
+// the virtio-gpu display at boot (kms_display_init) and exposes it to gpud
+// through the kms_ctrl_t in the control block. The device backend below wraps
+// the existing flush machinery so a KMS present is applied as a device flush;
+// gpud will register its own backend (the virtio-gpu atomic apply) later.
+// ---------------------------------------------------------------------------
+static kms_display_t *g_display = 0;
+static kms_ctrl_t g_kms_ctrl;
+
+// The current present damage (set by gpu_flush_rect/gpu_flush before the KMS
+// present commit; read by the KMS backend to apply the flush).
+static int g_present_x, g_present_y, g_present_w, g_present_h;
+static int g_present_valid;
+
+// KMS device backend (kernel side). test_atomic: the display model is always
+// representable (gpud validates hardware). commit_atomic: a PAGE_FLIP present
+// is applied as a device flush of the current damage; a modeset/state change
+// is accepted (the frame is shown on the next present, so it does not need the
+// ring to be live — gpud may not have registered it yet at boot).
+static int kms_kern_test(kms_device_t *dev, kms_atomic_t *at) {
+    (void)dev; (void)at;
+    return 1;
+}
+static int kms_kern_commit(kms_device_t *dev, kms_atomic_t *at) {
+    (void)dev;
+    if (!(kms_atomic_flags(at) & KMS_ATOMIC_PAGE_FLIP)) return 1;
+    if (g_present_valid && g_present_w > 0 && g_present_h > 0)
+        return gpu_submit_flush(g_present_x, g_present_y,
+                                g_present_w, g_present_h);
+    return gpu_submit_flush(0, 0, (int)g_fb_w, (int)g_fb_h);
+}
+static const kms_device_ops_t kms_kern_ops = {
+    .test_atomic = kms_kern_test,
+    .commit_atomic = kms_kern_commit,
+};
+
+// Build the KMS display object graph and enable it. Called after the
+// framebuffer is allocated and gpud's caps are known. The cursor plane is
+// created (virtio-gpu has one) but only usable when the GUI enables the
+// hardware cursor (`hwcursor on`); the software cursor remains the default.
+int gpu_kms_init(void) {
+    if (!g_fb_vmo) return 0;
+    g_display = kms_display_init(&kms_kern_ops, 0, g_fb_w, g_fb_h, g_fb_w * 4,
+                                 g_fb_vmo, 1);
+    if (!g_display) {
+        uart_puts("  [kms] display init FAILED\n");
+        return 0;
+    }
+    kms_display_fill_ctrl(g_display, &g_kms_ctrl);
+    g_gpud_ctrl.kms = g_kms_ctrl;
+    uart_puts("  [kms] display: crtc=");
+    uart_putu(g_kms_ctrl.crtc_id);
+    uart_puts(" plane=");
+    uart_putu(g_kms_ctrl.plane_id);
+    uart_puts(" cursor=");
+    uart_putu(g_kms_ctrl.cursor_plane_id);
+    uart_puts(" conn=");
+    uart_putu(g_kms_ctrl.conn_id);
+    uart_puts(" fb=");
+    uart_putu(g_kms_ctrl.fb_id);
+    uart_puts(" mode=");
+    uart_putu(g_kms_ctrl.mode_w);
+    uart_puts("x");
+    uart_putu(g_kms_ctrl.mode_h);
+    uart_puts(" caps=");
+    uart_putu(g_kms_ctrl.capabilities);
+    uart_puts(" (atomic KMS)\n");
+    return 1;
+}
 
 int gpu_init(uint64_t ecam_base) {
     gpud_ctrl_t *ctrl = &g_gpud_ctrl;
@@ -264,6 +341,18 @@ int gpu_flush_rect(int x, int y, int w, int h) {
         uint8_t *row = (uint8_t *)g_fb + row_offset;
         cache_clean(row, (uint64_t)rect_w * 4);
     }
+
+    // Route the present through the atomic KMS layer when it is live. The
+    // backend (kms_kern_commit) applies the flush from the damage recorded
+    // below. On any failure (validation, backend refusal) fall back to the
+    // direct flush so the display never stalls.
+    if (g_display) {
+        g_present_x = (int)rect_x; g_present_y = (int)rect_y;
+        g_present_w = (int)rect_w; g_present_h = (int)rect_h;
+        g_present_valid = 1;
+        if (kms_display_present(g_display, kms_display_fb(g_display)))
+            return 1;
+    }
     return gpu_submit_flush((int)rect_x, (int)rect_y,
                             (int)rect_w, (int)rect_h);
 }
@@ -272,6 +361,13 @@ int gpu_flush(void) {
     if (!g_fb) return 0;
     if (!g_ring) return 0;
     cache_clean(g_fb, (uint64_t)g_gpud_ctrl.fb_pages * 4096);
+    if (g_display) {
+        g_present_x = 0; g_present_y = 0;
+        g_present_w = (int)g_fb_w; g_present_h = (int)g_fb_h;
+        g_present_valid = 1;
+        if (kms_display_present(g_display, kms_display_fb(g_display)))
+            return 1;
+    }
     return gpu_submit_flush(0, 0, (int)g_fb_w, (int)g_fb_h);
 }
 

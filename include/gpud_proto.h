@@ -29,6 +29,7 @@
 #define BRAINIX_GPUD_PROTO_H
 
 #include <stdint.h>
+#include "kms_proto.h"
 
 #define GPUD_CTRL_MAGIC    0x47505544u            // "GPUD"
 #define GPUD_RING_MAGIC    0x47505552u            // "GPUR"
@@ -67,6 +68,7 @@ typedef struct {
     uint32_t cursor_h;      // cursor bitmap height (pixels)
     uint32_t cursor_hot_x;  // cursor hotspot x (pixels)
     uint32_t cursor_hot_y;  // cursor hotspot y (pixels)
+    kms_ctrl_t kms;         // atomic KMS display object graph (see kms_proto.h)
 } gpud_ctrl_t;
 
 // Flush request/response channel (gpud -> kernel registration). Single

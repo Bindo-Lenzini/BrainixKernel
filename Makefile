@@ -97,6 +97,8 @@ C_SOURCES := \
     $(SRC_DIR)/pci.c \
     $(SRC_DIR)/gpu.c \
     $(SRC_DIR)/vmo.c \
+    $(SRC_DIR)/kms.c \
+    $(SRC_DIR)/kms_display.c \
     $(SRC_DIR)/fb.c \
     $(SRC_DIR)/input.c \
     $(SRC_DIR)/win.c \
@@ -194,7 +196,7 @@ $(BUILD_DIR)/user/io.o: $(USER_DIR)/io.c $(USER_DIR)/vfs.h $(USER_DIR)/user.h in
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define build_user_prog
-$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h | $(BUILD_DIR)/user
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
 
 $(BUILD_DIR)/user/$(1).elf: $(USER_OBJS_BASE) $(BUILD_DIR)/user/$(1).o $(USER_DIR)/linker.ld
@@ -431,6 +433,15 @@ $(BUILD_DIR)/kms_test: tests/kms_test.c $(SRC_DIR)/kms.c include/kms.h \
 	    -iquote $(SRC_DIR) -Iinclude \
 	    tests/kms_test.c $(SRC_DIR)/kms.c -o $@
 
+$(BUILD_DIR)/kms_display_test: tests/kms_display_test.c $(SRC_DIR)/kms.c \
+                               $(SRC_DIR)/kms_display.c include/kms.h \
+                               include/kms_display.h include/kms_proto.h \
+                               | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DKMS_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/kms_display_test.c $(SRC_DIR)/kms.c $(SRC_DIR)/kms_display.c \
+	    -o $@
+
 $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
                                 $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \
                                 $(SRC_DIR)/inflate.h $(SRC_DIR)/jpeg.c \
@@ -458,6 +469,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/ttf_test \
            $(BUILD_DIR)/input_priority_test \
            $(BUILD_DIR)/kms_test \
+           $(BUILD_DIR)/kms_display_test \
            $(BUILD_DIR)/image_decode_fuzz
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
@@ -482,6 +494,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/ttf_test
 	$(BUILD_DIR)/input_priority_test
 	$(BUILD_DIR)/kms_test
+	$(BUILD_DIR)/kms_display_test
 	$(BUILD_DIR)/image_decode_fuzz
 
 sched-stress: $(BUILD_DIR)/sched_stress

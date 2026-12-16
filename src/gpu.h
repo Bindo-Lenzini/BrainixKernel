@@ -42,6 +42,11 @@ static inline int gpu_framebuffer_layout(uint32_t width, uint32_t height,
 int gpu_init(uint64_t ecam_base);
 uint32_t *gpu_create_framebuffer(uint32_t w, uint32_t h);
 
+// Build the atomic KMS display object graph (Roadmap 2.0) after the
+// framebuffer is allocated. Exposes the KMS objects to gpud via the control
+// block's kms_ctrl_t. Returns 1 on success.
+int gpu_kms_init(void);
+
 int gpu_recover(void);
 
 // Полный flush. Частичный, к сожалению, QEMU обрабатывает неверно.

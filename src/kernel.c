@@ -1505,6 +1505,14 @@ void kernel_main(uint64_t dtb) {
     gpu_cursor_setup(g_hw_cursor_bmp, HW_CURSOR_W, HW_CURSOR_H, 0, 0);
     uart_puts("  [gpu] hardware-cursor bitmap registered (gated, off)\n");
 
+    // Atomic KMS display object graph (Roadmap 2.0): build the KMS objects for
+    // the virtio-gpu display and expose them to gpud through the control
+    // block's kms_ctrl_t. The present path stays the existing flush machinery
+    // (gpu_flush_rect now routes through the KMS atomic commit with a safe
+    // fallback); gpud's own atomic backend is wired in a later step.
+    uart_puts("  [kms] atomic display init\n");
+    if (!gpu_kms_init()) uart_puts("  [kms] WARNING: display init failed (software path)\n");
+
     uart_puts("[step 39] ttf_init (TrueType families)\n");
     ttf_init();
     if (ttf_available()) {
