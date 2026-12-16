@@ -50,9 +50,10 @@ enum {
     WL_ARG_OBJECT = 4,  // a wl_object id (u32, 0 = NULL)
     WL_ARG_ARRAY  = 5,  // length-prefixed byte array (u32 len + bytes)
     WL_ARG_FD     = 6,  // a file-descriptor handle (u32)
+    WL_ARG_NEW_ID = 7,  // a new object id (u32, the client allocates it)
 };
 
-#define WL_ARG_COUNT 7
+#define WL_ARG_COUNT 8
 
 // ---------------------------------------------------------------------------
 // A single argument value. For WL_ARG_STRING/ARRAY, `str`/`arr` point to the

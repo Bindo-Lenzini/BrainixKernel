@@ -122,7 +122,7 @@ uint32_t wl_message_size(const wl_message_t *msg) {
     for (uint32_t i = 0; i < msg->count && i < WL_MAX_ARGS; i++) {
         switch (msg->args[i].type) {
         case WL_ARG_UINT: case WL_ARG_INT: case WL_ARG_FIXED:
-        case WL_ARG_OBJECT: case WL_ARG_FD:
+        case WL_ARG_OBJECT: case WL_ARG_FD: case WL_ARG_NEW_ID:
             size += 4; break;
         case WL_ARG_STRING:
             if (!msg->args[i].str) size += 4;             // NULL: len=0
@@ -154,7 +154,7 @@ uint32_t wl_encode(const wl_message_t *msg, uint8_t *buf, uint32_t cap) {
     for (uint32_t i = 0; i < msg->count && i < WL_MAX_ARGS; i++) {
         const wl_arg_t *a = &msg->args[i];
         switch (a->type) {
-        case WL_ARG_UINT: case WL_ARG_OBJECT: case WL_ARG_FD:
+        case WL_ARG_UINT: case WL_ARG_OBJECT: case WL_ARG_FD: case WL_ARG_NEW_ID:
             put32(buf + off, a->u); off += 4; break;
         case WL_ARG_INT: case WL_ARG_FIXED:
             put32(buf + off, (uint32_t)a->i); off += 4; break;
@@ -201,7 +201,7 @@ uint32_t wl_decode(const uint8_t *buf, uint32_t len, wl_message_t *msg,
         memset(a, 0, sizeof(*a));
         a->type = sig->arg_types[i];
         switch (a->type) {
-        case WL_ARG_UINT: case WL_ARG_OBJECT: case WL_ARG_FD:
+        case WL_ARG_UINT: case WL_ARG_OBJECT: case WL_ARG_FD: case WL_ARG_NEW_ID:
             a->u = get32(buf + off); off += 4; break;
         case WL_ARG_INT: case WL_ARG_FIXED:
             a->i = (int32_t)get32(buf + off); off += 4; break;

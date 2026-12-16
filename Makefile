@@ -102,6 +102,7 @@ C_SOURCES := \
     $(SRC_DIR)/dmabuf.c \
     $(SRC_DIR)/wsi.c \
     $(SRC_DIR)/wl.c \
+    $(SRC_DIR)/wl_compositor.c \
     $(SRC_DIR)/fb.c \
     $(SRC_DIR)/input.c \
     $(SRC_DIR)/win.c \
@@ -468,6 +469,15 @@ $(BUILD_DIR)/wl_test: tests/wl_test.c $(SRC_DIR)/wl.c include/wl.h | $(BUILD_DIR
 	    -iquote $(SRC_DIR) -Iinclude \
 	    tests/wl_test.c $(SRC_DIR)/wl.c -o $@
 
+$(BUILD_DIR)/wl_compositor_test: tests/wl_compositor_test.c $(SRC_DIR)/wl.c \
+                                 $(SRC_DIR)/wl_compositor.c include/wl.h \
+                                 include/wl_compositor.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DWL_HOST_TEST \
+	    -DWL_COMPOSITOR_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/wl_compositor_test.c $(SRC_DIR)/wl.c $(SRC_DIR)/wl_compositor.c \
+	    -o $@
+
 $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
                                 $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \
                                 $(SRC_DIR)/inflate.h $(SRC_DIR)/jpeg.c \
@@ -499,6 +509,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/dmabuf_test \
            $(BUILD_DIR)/wsi_test \
            $(BUILD_DIR)/wl_test \
+           $(BUILD_DIR)/wl_compositor_test \
            $(BUILD_DIR)/image_decode_fuzz
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
@@ -527,6 +538,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/dmabuf_test
 	$(BUILD_DIR)/wsi_test
 	$(BUILD_DIR)/wl_test
+	$(BUILD_DIR)/wl_compositor_test
 	$(BUILD_DIR)/image_decode_fuzz
 
 sched-stress: $(BUILD_DIR)/sched_stress
