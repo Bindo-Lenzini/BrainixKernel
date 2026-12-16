@@ -19,7 +19,7 @@
 #include <stdint.h>
 #include "cap.h"
 
-#define SVC_MAX           8
+#define SVC_MAX           12
 #define SVC_NAME_MAX      16
 #define SVC_IPC_BIND_MAX  4
 #define SVC_ARGV_MAX      4

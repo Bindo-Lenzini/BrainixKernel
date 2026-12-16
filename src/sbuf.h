@@ -38,10 +38,12 @@
 // Maximum size of a single shared buffer. A device driver's DMA region (e.g.
 // the EL0 virtio-net driver's RX/TX buffers + virtqueue rings) needs more than
 // the old SBUF_MAX*PAGE_SIZE (64 KiB) bound, so this is a dedicated constant
-// decoupled from the buffer count. Still bounded: the buffer is backed by
-// contiguous pinned physical pages (phys_alloc_pages), so it is ultimately
-// capped by available RAM.
-#define SBUF_MAX_LEN   (256 * 1024)
+// decoupled from the buffer count. The compositor's scanout image is a full
+// framebuffer (up to a 4K display: 3840x2160x4 ~= 33 MiB), so the bound must
+// cover that. Still bounded: the buffer is backed by contiguous pinned
+// physical pages (phys_alloc_pages), so it is ultimately capped by available
+// RAM.
+#define SBUF_MAX_LEN   (64 * 1024 * 1024)
 // Maximum number of concurrent mappings across all buffers.
 #define SBUF_MAX_MAPS  64
 

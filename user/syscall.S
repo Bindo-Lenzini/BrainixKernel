@@ -407,6 +407,7 @@ gpu_ring_register:
     svc #0
     ret
 
+.global gpu_present
 gpu_present:
     mov x8, #80
     svc #0

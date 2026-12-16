@@ -1596,6 +1596,7 @@ void kernel_main(uint64_t dtb) {
     task_t *captest_task = 0;
     task_t *inputd_task = 0;
     task_t *gpud_task = 0;
+    task_t *compositord_task = 0;
     task_t *ue = 0;
     if (console_file && elf_file && vfs_file) {
         const char *input_args[] = {"console", "input"};
@@ -1963,6 +1964,58 @@ void kernel_main(uint64_t dtb) {
             }
         }
 
+        // EL0 compositor daemon (Roadmap 2.0 priority 3). The process that owns
+        // the display: it composites a frame into a WSI dma-buf image and
+        // presents it through the atomic KMS backend (SYS_GPU_PRESENT ->
+        // GPUD_REQ_KMS -> gpud scans the buffer out). It needs the GPU BAR
+        // CAP_TYPE_MMIO (the present syscall is gated on it); it does not map
+        // the BAR itself (gpud drives the device). The compositor owns the
+        // display, replacing the legacy in-kernel GUI scanout.
+        {
+            const initrd_file_t *cd_file = initrd_find("compositord.elf");
+            if (cd_file) {
+                task_t *ct = task_create_from_elf(
+                    "compositord", cd_file->data, cd_file->size);
+                if (!ct) {
+                    uart_puts("  [compositord] task_create_from_elf failed\n");
+                } else if (g_gpud_ctrl.magic != GPUD_CTRL_MAGIC ||
+                           !g_gpud_ctrl.fb_pa) {
+                    uart_puts("  [compositord] control block not initialized\n");
+                    task_destroy(ct);
+                } else {
+                    compositord_task = ct;
+                    svc_authority_t cd_auth;
+                    cd_auth.cap_count = 1;
+                    cd_auth.caps[0].type = CAP_TYPE_MMIO;
+                    cd_auth.caps[0].object_ptr = g_gpud_ctrl.bar_pa;
+                    cd_auth.caps[0].range_len = g_gpud_ctrl.bar_size;
+                    cd_auth.caps[0].rights =
+                        CAP_RIGHT_READ | CAP_RIGHT_WRITE;
+                    cd_auth.ipc_count = 0;
+                    if (cap_mint_template(ct->cspace,
+                                          cd_auth.caps,
+                                          cd_auth.cap_count) != 0) {
+                        uart_puts("  [compositord] cap_mint_template failed\n");
+                        task_destroy(ct);
+                        compositord_task = 0;
+                    } else {
+                        int cd_svc = service_register(
+                            "compositord", cd_file->data, cd_file->size,
+                            0, 0, &cd_auth, 3);
+                        if (cd_svc >= 0) {
+                            service_track_started("compositord", ct->id);
+                            uart_puts("  [compositord] EL0 compositor "
+                                      "registered (atomic KMS present)\n");
+                        } else {
+                            uart_puts("  [compositord] service_register failed\n");
+                        }
+                    }
+                }
+            } else {
+                uart_puts("  [compositord] compositord.elf missing from initrd\n");
+            }
+        }
+
         // Runtime CSpace/revocation validation gate (captest). The kernel mints
         // a benign CAP_TYPE_SERVICE capability (full rights) into captest's
         // CSpace; captest then derives an attenuated child, proves derivation
@@ -2049,6 +2102,7 @@ void kernel_main(uint64_t dtb) {
     if (captest_task) sched_add(captest_task);
     if (inputd_task) sched_add(inputd_task);
     if (gpud_task) sched_add(gpud_task);
+    if (compositord_task) sched_add(compositord_task);
     sched_add(task_create("netboot", netboot_task));
     sched_add(task_create("blkboot", blkboot_task));
     sched_add(ue);
