@@ -21,6 +21,10 @@ long    getrandom(void *buf, unsigned long len, unsigned int flags);
 int     nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
+void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,
+             int64_t offset);
+int     munmap(void *addr, unsigned long len);
+int     mprotect(void *addr, unsigned long len, int prot);
 
 // ---------- string.h ----------
 unsigned long strlen(const char *s);

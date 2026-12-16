@@ -25,6 +25,84 @@ static int exec_rejects_bad_argv(char *const *argv) {
     return status == 42;
 }
 
+// Anonymous private mmap arena (Roadmap 2.0 item 3 VM prerequisite for musl).
+static int run_posix_mmap_tests(void) {
+    int failures = 0;
+    unsigned long len = 3UL * 4096UL;
+    unsigned char *p = mmap(0, len, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int ok = p != MAP_FAILED;
+
+    if (ok) {
+        memset(p, 0x5a, len);
+        for (unsigned long i = 0; i < len; i++) {
+            if (p[i] != 0x5a) ok = 0;
+        }
+    }
+    if (ok && mprotect(p, len, PROT_READ) != 0) ok = 0;
+    if (ok && mprotect(p, len, PROT_READ | PROT_WRITE) != 0) ok = 0;
+    if (ok && mprotect(p, len, PROT_NONE) != 0) ok = 0;
+    if (ok && mprotect(p, len, PROT_READ | PROT_WRITE) != 0) ok = 0;
+
+    int child = ok ? fork() : -1;
+    if (child == 0) {
+        p[0] = 0x11;
+        p[len - 1] = 0x22;
+        exit(p[0] == 0x11 && p[len - 1] == 0x22 ? 0 : 1);
+    }
+    if (child > 0) {
+        int status = IPC_EAGAIN;
+        while (status == IPC_EAGAIN) {
+            status = wait(child);
+            if (status == IPC_EAGAIN) yield();
+        }
+        if (status != 0 || p[0] != 0x5a || p[len - 1] != 0x5a) ok = 0;
+    } else {
+        ok = 0;
+    }
+
+    if (ok && munmap(p, len) != 0) ok = 0;
+    void *q = ok ? mmap(0, 4096, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+    if (q == MAP_FAILED || q == (void *)p) ok = 0;
+    if (ok && munmap(q, 4096) != 0) ok = 0;
+
+    errno = 0;
+    void *bad = mmap(0, 4096, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int shared_errno = errno;
+    errno = 0;
+    void *bad_wx = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int wx_errno = errno;
+    errno = 0;
+    void *bad_fd = mmap(0, 4096, PROT_READ,
+                        MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+    int fd_errno = errno;
+    errno = 0;
+    int bad_unmap = munmap((void *)0x10000, 4096);
+    int unmap_errno = errno;
+    errno = 0;
+    int bad_prot = mprotect((void *)0x10000, 4096, PROT_READ);
+    int prot_errno = errno;
+
+    if (!(bad == MAP_FAILED && shared_errno == EINVAL &&
+          bad_wx == MAP_FAILED && wx_errno == EINVAL &&
+          bad_fd == MAP_FAILED && fd_errno == ENODEV &&
+          bad_unmap == -1 && unmap_errno == EINVAL &&
+          bad_prot == -1 && prot_errno == EINVAL)) {
+        ok = 0;
+    }
+
+    if (ok) {
+        puts("[posix] mmap/munmap/mprotect manage anonymous memory and COW");
+    } else {
+        puts("[posix] mmap/munmap/mprotect failed");
+        failures++;
+    }
+    return failures;
+}
+
 // Roadmap 2.0 item 3: POSIX/musl ABI foundation. Exercises the new syscalls
 // (getpid/getppid, uname, clock_gettime/res, getrandom, nanosleep), stat/fstat
 // and lseek over both the VFS proxy (initrd + BKFS backend) and direct paths,
@@ -324,6 +402,7 @@ int main(int argc, char **argv) {
     }
 
     failures += run_posix_tests();
+    failures += run_posix_mmap_tests();
 
     if (console_stdio_requires_capability()) {
         puts("[console] stdin/stdout require the inherited IPC capability");

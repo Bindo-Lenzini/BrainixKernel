@@ -225,6 +225,19 @@ typedef struct {
 #define POSIX_GRND_ALL      (POSIX_GRND_NONBLOCK | POSIX_GRND_RANDOM | \
                              POSIX_GRND_INSECURE)
 
+// mmap/mprotect constants (Linux AArch64 values).
+#define POSIX_PROT_NONE  0x0
+#define POSIX_PROT_READ  0x1
+#define POSIX_PROT_WRITE 0x2
+#define POSIX_PROT_EXEC  0x4
+#define POSIX_MAP_SHARED    0x01
+#define POSIX_MAP_PRIVATE   0x02
+#define POSIX_MAP_FIXED     0x10
+#define POSIX_MAP_ANONYMOUS 0x20
+#define POSIX_MAP_ANON      POSIX_MAP_ANONYMOUS
+#define POSIX_MAP_NORESERVE 0x4000
+#define POSIX_MAP_FAILED    ((void *)(intptr_t)-1)
+
 // Standard unprefixed POSIX/musl names (safe against already-included system
 // headers: the values are identical on Linux/musl).
 #ifndef CLOCK_REALTIME
@@ -266,6 +279,21 @@ typedef struct {
 #define GRND_NONBLOCK POSIX_GRND_NONBLOCK
 #define GRND_RANDOM   POSIX_GRND_RANDOM
 #define GRND_INSECURE POSIX_GRND_INSECURE
+#endif
+#ifndef PROT_READ
+#define PROT_NONE  POSIX_PROT_NONE
+#define PROT_READ  POSIX_PROT_READ
+#define PROT_WRITE POSIX_PROT_WRITE
+#define PROT_EXEC  POSIX_PROT_EXEC
+#endif
+#ifndef MAP_SHARED
+#define MAP_SHARED    POSIX_MAP_SHARED
+#define MAP_PRIVATE   POSIX_MAP_PRIVATE
+#define MAP_FIXED     POSIX_MAP_FIXED
+#define MAP_ANONYMOUS POSIX_MAP_ANONYMOUS
+#define MAP_ANON      POSIX_MAP_ANONYMOUS
+#define MAP_NORESERVE POSIX_MAP_NORESERVE
+#define MAP_FAILED    POSIX_MAP_FAILED
 #endif
 
 // ---------------------------------------------------------------------------
@@ -382,6 +410,32 @@ static inline void posix_stat_set_time(posix_stat_t *st, posix_time_t sec,
 
 static inline int posix_getrandom_flags_valid(unsigned int flags) {
     return (flags & ~POSIX_GRND_ALL) == 0;
+}
+
+// Anonymous private mmap validation. Shared, fixed and file-backed mappings
+// are intentionally not supported by the first mmap increment.
+static inline int posix_mmap_flags_supported(int flags) {
+    if ((flags & ~(POSIX_MAP_PRIVATE | POSIX_MAP_ANONYMOUS |
+                   POSIX_MAP_NORESERVE)) != 0)
+        return 0;
+    return (flags & POSIX_MAP_PRIVATE) && (flags & POSIX_MAP_ANONYMOUS);
+}
+
+static inline int posix_mmap_prot_valid(int prot) {
+    if (prot & ~(POSIX_PROT_READ | POSIX_PROT_WRITE | POSIX_PROT_EXEC))
+        return 0;
+    // The kernel's W^X invariant rejects writable+executable user mappings.
+    return !((prot & POSIX_PROT_WRITE) && (prot & POSIX_PROT_EXEC));
+}
+
+static inline int posix_page_round_up(uint64_t len, uint64_t page_size,
+                                      uint64_t *out) {
+    if (!out || page_size == 0 || (page_size & (page_size - 1)) != 0)
+        return -POSIX_EINVAL;
+    if (len > UINT64_MAX - (page_size - 1))
+        return -POSIX_EOVERFLOW;
+    *out = (len + page_size - 1) & ~(page_size - 1);
+    return 0;
 }
 
 #endif

@@ -111,6 +111,10 @@
 #define SYS_CLOCK_GETRES      96
 #define SYS_GETRANDOM         97
 #define SYS_NANOSLEEP         98
+// Anonymous private mmap arena (Roadmap 2.0 item 3 VM prerequisite for musl).
+#define SYS_MMAP              99
+#define SYS_MUNMAP            100
+#define SYS_MPROTECT          101
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

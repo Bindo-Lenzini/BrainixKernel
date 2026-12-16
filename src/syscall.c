@@ -1442,6 +1442,7 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     cur->ttbr0_pa = new_l0;
     cur->asid     = new_asid;
     cur->heap_end = USER_HEAP_BASE;
+    cur->mmap_base = 0;
     task_clear_service_roles(cur);
 
     mmu_switch_ttbr0(new_l0, new_asid);
@@ -2115,6 +2116,102 @@ static uint64_t sys_nanosleep(const posix_timespec_t *user_req,
     if (deadline == 0) return syscall_errno(POSIX_EOVERFLOW);
     cur->sleep_deadline_ns = deadline;
     return SYSCALL_NANOSLEEP_PENDING;
+}
+
+// Anonymous private mmap arena. Mappings live between USER_MMAP_BASE and
+// USER_MMAP_MAX and are bump-allocated; munmap frees the pages but does not
+// reuse the VA range yet. File-backed/shared/fixed mappings are rejected.
+static int mmap_region_ok(uint64_t va, uint64_t len) {
+    if (va < USER_MMAP_BASE || va >= USER_MMAP_MAX || len == 0)
+        return 0;
+    return len <= USER_MMAP_MAX - va;
+}
+
+static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
+                         int fd, int64_t offset) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
+    if (!posix_mmap_flags_supported(flags) ||
+        !posix_mmap_prot_valid(prot))
+        return syscall_errno(POSIX_EINVAL);
+    if (fd != -1 || offset != 0) return syscall_errno(POSIX_ENODEV);
+    if (addr && ((uintptr_t)addr & (PAGE_SIZE - 1)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+
+    uint64_t rounded = 0;
+    int rc = posix_page_round_up(len, PAGE_SIZE, &rounded);
+    if (rc < 0) return syscall_errno(-rc);
+    if (rounded == 0) return syscall_errno(POSIX_EINVAL);
+
+    uint64_t va = cur->mmap_base ? cur->mmap_base : USER_MMAP_BASE;
+    va = (va + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (!mmap_region_ok(va, rounded)) return syscall_errno(POSIX_ENOMEM);
+
+    uint64_t end = va + rounded;
+    uint64_t mapped = va;
+    for (; mapped < end; mapped += PAGE_SIZE) {
+        uint8_t *pg = (uint8_t *)phys_alloc_page();
+        if (!pg) goto rollback;
+        for (uint64_t j = 0; j < PAGE_SIZE; j++) pg[j] = 0;
+        if (!mmu_map_user_page_prot(cur->ttbr0_pa, mapped, KVA_TO_PA(pg),
+                                    (uint32_t)prot, cur->asid)) {
+            phys_free_page(pg);
+            goto rollback;
+        }
+    }
+    cur->mmap_base = end;
+    return va;
+
+rollback:
+    for (uint64_t undo = va; undo < mapped; undo += PAGE_SIZE)
+        (void)mmu_unmap_user_page(cur->ttbr0_pa, undo, cur->asid);
+    return syscall_errno(POSIX_ENOMEM);
+}
+
+static uint64_t sys_munmap(void *addr, uint64_t len) {
+    task_t *cur = sched_current();
+    uintptr_t start = (uintptr_t)addr;
+    if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
+    if (start == 0 || (start & (PAGE_SIZE - 1)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+
+    uint64_t rounded = 0;
+    int rc = posix_page_round_up(len, PAGE_SIZE, &rounded);
+    if (rc < 0) return syscall_errno(-rc);
+    if (rounded == 0 || !mmap_region_ok((uint64_t)start, rounded))
+        return syscall_errno(POSIX_EINVAL);
+
+    uint64_t end = (uint64_t)start + rounded;
+    for (uint64_t va = (uint64_t)start; va < end; va += PAGE_SIZE)
+        (void)mmu_unmap_user_page(cur->ttbr0_pa, va, cur->asid);
+    return 0;
+}
+
+static uint64_t sys_mprotect(void *addr, uint64_t len, int prot) {
+    task_t *cur = sched_current();
+    uintptr_t start = (uintptr_t)addr;
+    if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
+    if (start == 0 || (start & (PAGE_SIZE - 1)) != 0 ||
+        !posix_mmap_prot_valid(prot))
+        return syscall_errno(POSIX_EINVAL);
+
+    uint64_t rounded = 0;
+    int rc = posix_page_round_up(len, PAGE_SIZE, &rounded);
+    if (rc < 0) return syscall_errno(-rc);
+    if (rounded == 0 || !mmap_region_ok((uint64_t)start, rounded))
+        return syscall_errno(POSIX_EINVAL);
+
+    uint64_t end = (uint64_t)start + rounded;
+    for (uint64_t va = (uint64_t)start; va < end; va += PAGE_SIZE) {
+        // Break COW first when the new protection is writable; this is a
+        // no-op for private (non-COW) pages.
+        if (prot & POSIX_PROT_WRITE)
+            (void)mmu_cow_fault(cur->ttbr0_pa, cur->asid, va);
+        if (!mmu_protect_user_page(cur->ttbr0_pa, va, (uint32_t)prot,
+                                   cur->asid))
+            return syscall_errno(POSIX_ENOMEM);
+    }
+    return 0;
 }
 
 static int copy_user_path(char *dst, const char *user_path, size_t capacity) {
@@ -2889,6 +2986,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t a2  = f[2];
     uint64_t a3  = f[3];
     uint64_t a4  = f[4];
+    uint64_t a5  = f[5];
     uint64_t wait_generation = sched_wait_generation();
     if (nr == SYS_EXIT)    return do_exit(a0, sp);
     if (nr == SYS_YIELD) {
@@ -3034,6 +3132,13 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_NANOSLEEP)
         ret = sys_nanosleep((const posix_timespec_t *)a0,
                             (posix_timespec_t *)a1);
+    if (nr == SYS_MMAP)
+        ret = sys_mmap((void *)a0, a1, (int)a2, (int)a3, (int)a4,
+                       (int64_t)a5); // a5 = file offset
+    if (nr == SYS_MUNMAP)
+        ret = sys_munmap((void *)a0, a1);
+    if (nr == SYS_MPROTECT)
+        ret = sys_mprotect((void *)a0, a1, (int)a2);
 
     // nanosleep stores a per-task monotonic deadline and must block until the
     // timer IRQ advances it past that deadline; on wake the SVC is retried

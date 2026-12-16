@@ -212,6 +212,59 @@ static void test_seek(void) {
           -POSIX_EINVAL, "INT64_MIN end offset rejected");
 }
 
+static void test_mmap_helpers(void) {
+    check(POSIX_PROT_READ == 1 && POSIX_PROT_WRITE == 2 &&
+          POSIX_PROT_EXEC == 4 && POSIX_PROT_NONE == 0,
+          "PROT_* constants match Linux AArch64");
+    check(POSIX_MAP_SHARED == 1 && POSIX_MAP_PRIVATE == 2 &&
+          POSIX_MAP_FIXED == 0x10 && POSIX_MAP_ANONYMOUS == 0x20,
+          "MAP_* constants match Linux AArch64");
+
+    check(posix_mmap_flags_supported(POSIX_MAP_PRIVATE |
+                                     POSIX_MAP_ANONYMOUS),
+          "private anonymous mmap flags accepted");
+    check(posix_mmap_flags_supported(POSIX_MAP_PRIVATE |
+                                     POSIX_MAP_ANONYMOUS |
+                                     POSIX_MAP_NORESERVE),
+          "MAP_NORESERVE accepted");
+    check(!posix_mmap_flags_supported(POSIX_MAP_PRIVATE),
+          "anonymous flag required");
+    check(!posix_mmap_flags_supported(POSIX_MAP_SHARED |
+                                      POSIX_MAP_ANONYMOUS),
+          "shared mmap rejected");
+    check(!posix_mmap_flags_supported(POSIX_MAP_PRIVATE |
+                                      POSIX_MAP_ANONYMOUS |
+                                      POSIX_MAP_FIXED),
+          "fixed mmap rejected");
+    check(!posix_mmap_flags_supported(POSIX_MAP_PRIVATE |
+                                      POSIX_MAP_ANONYMOUS | 0x8000),
+          "unknown mmap flag rejected");
+
+    check(posix_mmap_prot_valid(POSIX_PROT_NONE) &&
+          posix_mmap_prot_valid(POSIX_PROT_READ) &&
+          posix_mmap_prot_valid(POSIX_PROT_READ | POSIX_PROT_WRITE) &&
+          posix_mmap_prot_valid(POSIX_PROT_READ | POSIX_PROT_EXEC),
+          "valid mmap protections accepted");
+    check(!posix_mmap_prot_valid(POSIX_PROT_WRITE | POSIX_PROT_EXEC) &&
+          !posix_mmap_prot_valid(0x8),
+          "writable+executable and unknown protections rejected");
+
+    uint64_t rounded = 0;
+    check(posix_page_round_up(1, 4096, &rounded) == 0 &&
+          rounded == 4096, "page round up one byte");
+    check(posix_page_round_up(4096, 4096, &rounded) == 0 &&
+          rounded == 4096, "page round up exact boundary");
+    check(posix_page_round_up(4097, 4096, &rounded) == 0 &&
+          rounded == 8192, "page round up crosses boundary");
+    check(posix_page_round_up(1, 0, &rounded) == -POSIX_EINVAL &&
+          posix_page_round_up(1, 3000, &rounded) == -POSIX_EINVAL,
+          "non-power-of-two page size rejected");
+    check(posix_page_round_up(UINT64_MAX, 4096, &rounded) ==
+          -POSIX_EOVERFLOW, "page round up overflow rejected");
+    check(posix_page_round_up(1, 4096, 0) == -POSIX_EINVAL,
+          "NULL page round up output rejected");
+}
+
 static void test_stat_helpers(void) {
     posix_stat_t st;
     memset(&st, 0xAA, sizeof(st));
@@ -260,6 +313,7 @@ int main(void) {
     test_clocks();
     test_timespec();
     test_seek();
+    test_mmap_helpers();
     test_stat_helpers();
     printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
     if (g_fail == 0) {

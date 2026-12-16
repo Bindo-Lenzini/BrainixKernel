@@ -56,6 +56,11 @@
 #define USER_HEAP_BASE    0x0000000001000000ULL   // 16 MB
 #define USER_HEAP_MAX     0x0000000040000000ULL   // 1 GB (stack выше)
 
+// Anonymous mmap arena: starts where the brk heap ends and grows upward,
+// leaving a 1 MB guard below the user stack.
+#define USER_MMAP_BASE    USER_HEAP_MAX
+#define USER_MMAP_MAX     (USER_STACK_TOP - USER_STACK_SIZE - 0x100000ULL)
+
 #define VM_READ  1u
 #define VM_WRITE 2u
 #define VM_EXEC  4u
@@ -98,6 +103,11 @@ void mmu_map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
 // prot: VM_READ | VM_WRITE | VM_EXEC. W^X: EXEC снимает WRITE.
 int mmu_map_user_page_prot(uint64_t l0_pa, uint64_t va, uint64_t pa,
                            uint32_t prot, uint16_t asid);
+// Change protection on an already-mapped user page. prot may be 0 (PROT_NONE:
+// user access denied, kernel direct map unaffected). Returns 1 on success, 0 if
+// the page is absent/COW-shared or the new protection violates W^X.
+int mmu_protect_user_page(uint64_t l0_pa, uint64_t va, uint32_t prot,
+                          uint16_t asid);
 int mmu_unmap_user_page(uint64_t l0_pa, uint64_t va, uint16_t asid);
 // Maps a writable page that remains shared and writable across COW fork.
 int mmu_map_user_shared_page(uint64_t l0_pa, uint64_t va, uint64_t pa,

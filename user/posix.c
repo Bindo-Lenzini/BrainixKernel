@@ -93,3 +93,21 @@ posix_pid_t getppid(void) {
     }
     return (posix_pid_t)ret;
 }
+
+void *mmap(void *addr, unsigned long len, int prot, int flags, int fd,
+           int64_t offset) {
+    long ret = __bk_mmap(addr, len, prot, flags, fd, (long)offset);
+    if (ret < 0) {
+        posix_result(ret);
+        return MAP_FAILED;
+    }
+    return (void *)(uintptr_t)ret;
+}
+
+int munmap(void *addr, unsigned long len) {
+    return posix_result(__bk_munmap(addr, len));
+}
+
+int mprotect(void *addr, unsigned long len, int prot) {
+    return posix_result(__bk_mprotect(addr, len, prot));
+}

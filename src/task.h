@@ -102,6 +102,8 @@ typedef struct task {
     // Monotonic deadline (ns) for a blocked nanosleep, 0 when not sleeping.
     // The timer IRQ wakes only sleepers whose deadline has passed.
     uint64_t      sleep_deadline_ns;
+    // Next free user VA in the anonymous mmap arena; 0 means uninitialized.
+    uint64_t      mmap_base;
     task_fd_t     fds[TASK_MAX_FDS];
     struct cred  *cred;
     // Full SIMD/FP context (V0-V31 + FPCR + FPSR), FP_STATE_WORDS words. Only

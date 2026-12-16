@@ -86,6 +86,9 @@
 .global __bk_clock_getres
 .global __bk_getrandom
 .global __bk_nanosleep
+.global __bk_mmap
+.global __bk_munmap
+.global __bk_mprotect
 
 write_backend:
     mov x8, #0
@@ -529,5 +532,20 @@ __bk_getrandom:
 
 __bk_nanosleep:
     mov x8, #98
+    svc #0
+    ret
+
+__bk_mmap:
+    mov x8, #99
+    svc #0
+    ret
+
+__bk_munmap:
+    mov x8, #100
+    svc #0
+    ret
+
+__bk_mprotect:
+    mov x8, #101
     svc #0
     ret

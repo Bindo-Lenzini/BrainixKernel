@@ -107,6 +107,12 @@ static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
     (PTE_VALID | PTE_BIT1 | PTE_AF | PTE_SH_IS | PTE_ATTR_IDX(0) | \
      PTE_AP_USER_RO | PTE_PXN | PTE_UXN | PTE_NG)
 
+// PROT_NONE: EL0 has no access (AP=00 is kernel-only), while the EL1 direct
+// map still reaches the page. UXN/PXN keep it non-executable.
+#define DESC_PAGE_USER_NONE \
+    (PTE_VALID | PTE_BIT1 | PTE_AF | PTE_SH_IS | PTE_ATTR_IDX(0) | \
+     PTE_AP_KERNEL_RW | PTE_PXN | PTE_UXN | PTE_NG)
+
 // Device MMIO user pages: device memory attributes (AttrIndx=1, nGnRnE), no
 // cacheable/shareable, never executable (UXN), ASID-tagged (nG=1) so a driver
 // task's device mapping is private to its address space and revoked with it.
@@ -502,7 +508,6 @@ static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
     if (!l0_pa || va < USER_CODE_BASE || va >= USER_VA_LIMIT ||
         (va & 0xFFF) || (pa & 0xFFF) ||
         (prot & ~(VM_READ | VM_WRITE | VM_EXEC)) ||
-        !(prot & (VM_READ | VM_WRITE | VM_EXEC)) ||
         ((prot & VM_WRITE) && (prot & VM_EXEC))) {
         return 0;
     }
@@ -550,6 +555,8 @@ static int map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,
         // UXN is always set so a device window can never be executed.
         flags = (prot & VM_WRITE) ? DESC_PAGE_USER_DEVICE_RW
                                   : DESC_PAGE_USER_DEVICE_RO;
+    } else if (prot == 0) {
+        flags = DESC_PAGE_USER_NONE;
     } else if (prot & VM_EXEC) {
         flags = DESC_PAGE_USER_CODE;
     } else if (prot & VM_WRITE) {
@@ -674,6 +681,108 @@ int mmu_unmap_user_page(uint64_t l0_pa, uint64_t va, uint16_t asid) {
                 phys_free_page(l1);
             }
         }
+    }
+    return 1;
+}
+
+int mmu_protect_user_page(uint64_t l0_pa, uint64_t va, uint32_t prot,
+                          uint16_t asid) {
+    if (!l0_pa || va < USER_CODE_BASE || va >= USER_VA_LIMIT ||
+        (va & 0xFFF) ||
+        (prot & ~(VM_READ | VM_WRITE | VM_EXEC)) ||
+        ((prot & VM_WRITE) && (prot & VM_EXEC))) {
+        return 0;
+    }
+
+    uint64_t *l0 = (uint64_t *)PA_TO_KVA(l0_pa);
+    uint64_t *l1 = walk_existing(l0, idx_l0(va));
+    if (!l1) return 0;
+    uint64_t *l2 = walk_existing(l1, idx_l1(va));
+    if (!l2) return 0;
+    uint64_t *l3 = walk_existing(l2, idx_l2(va));
+    if (!l3) return 0;
+
+    uint64_t *leaf = &l3[idx_l3(va)];
+    uint64_t entry = *leaf;
+    if (!(entry & PTE_VALID) || !(entry & PTE_BIT1)) return 0;
+    // A writable mprotect of a COW-shared page needs an unshare first; the
+    // syscall path calls mmu_cow_fault() before this helper.
+    if ((entry & PTE_SW_COW) && (prot & VM_WRITE)) return 0;
+
+    // A writable mprotect of a page that is still mapped read-only in a peer
+    // address space must copy before granting write. Such pages appear when a
+    // fork shares a page that was already read-only (so cow_walk did not mark
+    // it COW); without the copy the child's store would modify the parent.
+    int unshared = 0;
+    uint64_t old_pa = 0;
+    uint64_t old_entry = entry;
+    if ((prot & VM_WRITE) && (entry & PTE_AP_RDONLY) &&
+        !(entry & PTE_SW_SHARED)) {
+        uint64_t pa = entry & PTE_LEAF_PA_MASK;
+        if (phys_get_ref((void *)PA_TO_KVA(pa)) > 1) {
+            uint8_t *new_pg = (uint8_t *)phys_alloc_page();
+            if (!new_pg) return 0;
+            const uint8_t *old_pg = (const uint8_t *)PA_TO_KVA(pa);
+            for (uint64_t k = 0; k < PAGE_SIZE; k++) new_pg[k] = old_pg[k];
+            if (!phys_mapping_add(new_pg, 0, 0)) {
+                phys_free_page(new_pg);
+                return 0;
+            }
+            unshared = 1;
+            old_pa = pa;
+            entry = (entry & PTE_LEAF_FLAGS_MASK) | KVA_TO_PA(new_pg);
+        }
+    }
+
+    uint64_t flags;
+    if (prot == 0) {
+        flags = DESC_PAGE_USER_NONE;
+    } else if (prot & VM_EXEC) {
+        flags = DESC_PAGE_USER_CODE;
+    } else if (prot & VM_WRITE) {
+        flags = DESC_PAGE_USER_DATA;
+    } else {
+        flags = DESC_PAGE_USER_RO;
+    }
+
+    int old_writable = entry_user_writable(entry);
+    int old_executable = entry_user_executable(entry);
+    int new_writable = (prot & VM_WRITE) != 0;
+    int new_executable = (prot & VM_EXEC) != 0;
+    void *page = (void *)PA_TO_KVA(entry & PTE_LEAF_PA_MASK);
+
+    if (old_writable != new_writable || old_executable != new_executable) {
+        phys_mapping_remove(page, old_writable, old_executable);
+        if (!phys_mapping_add(page, new_writable, new_executable)) {
+            phys_mapping_add(page, old_writable, old_executable);
+            if (unshared) {
+                phys_mapping_remove(page, 0, 0);
+                phys_free_page(page);
+            }
+            return 0;
+        }
+    }
+
+    // The copy is committed: drop this address space's old read-only mapping
+    // (the peer keeps the page alive).
+    if (unshared)
+        phys_mapping_remove((void *)PA_TO_KVA(old_pa),
+                            entry_user_writable(old_entry),
+                            entry_user_executable(old_entry));
+
+    uint64_t new_entry = (entry & PTE_LEAF_PA_MASK) | flags;
+    if (entry & PTE_SW_SHARED) new_entry |= PTE_SW_SHARED;
+    if (entry & PTE_SW_COW) new_entry |= PTE_SW_COW;
+    *leaf = new_entry;
+    dsb_sy();
+    if (asid != 0) {
+        mmu_flush_asid(asid);
+#ifndef MMU_HOST_TEST
+    } else {
+        __asm__ volatile("tlbi vmalle1is" ::: "memory");
+        dsb_sy();
+        isb();
+#endif
     }
     return 1;
 }

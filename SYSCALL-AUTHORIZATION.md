@@ -59,12 +59,17 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 95, 96 | `SYS_CLOCK_GETTIME`, `SYS_CLOCK_GETRES` | Read-only time sources; validated clock id and output pointer | `sys_clock_gettime`/`sys_clock_getres`; support `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_RAW`, `CLOCK_BOOTTIME`; unsupported ids `EINVAL`, bad output pointers `EFAULT` |
 | 97 | `SYS_GETRANDOM` | Caller output buffer with bounded per-call length (512 bytes) and validated flags | `sys_getrandom`; rejects unknown flag bits (`EINVAL`), null/bad buffers (`EFAULT`), serializes kernel PRNG draws under an IRQ-safe lock. Returns a short count above 512 bytes; flags do not alter the entropy source |
 | 98 | `SYS_NANOSLEEP` | Current task; validated `timespec` request pointer | `sys_nanosleep`; blocks on a per-task monotonic deadline woken by the timer IRQ (spurious wakeups retry against the same deadline); validates input (`EFAULT`/`EINVAL`/`EOVERFLOW`). No signal interruption or `rem` report yet; ignored `rem` pointer is not accessed |
+| 99 | `SYS_MMAP` | Current address space; page-aligned hint; length rounded to pages; private+anonymous flags only | `sys_mmap`; arena is bounded to `[USER_MMAP_BASE, USER_MMAP_MAX)` with a 1 MB guard below the stack. Rejects `MAP_SHARED`/`MAP_FIXED`/unknown flags, non-`MAP_PRIVATE|MAP_ANONYMOUS` requests, writable+executable protections (W^X), non-`-1` `fd`/non-zero offset (`ENODEV`), zero/overflowing lengths, and arena exhaustion (`ENOMEM`). Pages are freshly allocated and zeroed; no file/device mapping is possible through this call |
+| 100 | `SYS_MUNMAP` | Current address space; page-aligned range inside the mmap arena | `sys_munmap`; rejects null/unaligned addresses, zero or overflowing lengths, and ranges outside the arena (`EINVAL`). Unmapped holes are tolerated; the page tables and physical pages are released |
+| 101 | `SYS_MPROTECT` | Current address space; page-aligned range inside the mmap arena | `sys_mprotect`; validates range and protection (`PROT_NONE`/read/write/exec, W^X), breaks COW before granting write, and copies fork-shared read-only pages before write access so a child cannot modify the parent. Fails with `ENOMEM` if a page is absent, still COW-shared after the unshare attempt, or the protection change violates W^X bookkeeping. Device mappings are never in the arena, so `mprotect` cannot rewrite MMIO attributes |
 
-POSIX ABI syscalls 89–98 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–101 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are
-subject to the same gate.
+subject to the same gate. The `mmap`/`munmap`/`mprotect` arena is entirely
+per-task and is not reachable by `brk`, device mappings, shared buffers, or IPC
+ring windows.
 
 ## Confirmed gap closed in this audit
 

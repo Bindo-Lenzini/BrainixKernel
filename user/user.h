@@ -71,6 +71,9 @@
 #define SYS_CLOCK_GETRES   96
 #define SYS_GETRANDOM      97
 #define SYS_NANOSLEEP      98
+#define SYS_MMAP           99
+#define SYS_MUNMAP         100
+#define SYS_MPROTECT       101
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -204,6 +207,10 @@ long __bk_clock_gettime(int clock_id, posix_timespec_t *ts);
 long __bk_clock_getres(int clock_id, posix_timespec_t *res);
 long __bk_getrandom(void *buf, unsigned long len, unsigned int flags);
 long __bk_nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
+long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
+               long offset);
+long __bk_munmap(void *addr, unsigned long len);
+long __bk_mprotect(void *addr, unsigned long len, int prot);
 
 // Credentials (uid/gid) — inline stubs.
 static inline long __bk_syscall0(long nr) {
