@@ -412,8 +412,10 @@ static void test_file_control(void) {
           POSIX_O_ACCMODE == 3 && POSIX_O_CREAT == 0100 &&
           POSIX_O_EXCL == 0200 && POSIX_O_TRUNC == 01000 &&
           POSIX_O_APPEND == 02000 && POSIX_O_NONBLOCK == 04000 &&
-          POSIX_O_DIRECTORY == 0200000 && POSIX_O_CLOEXEC == 02000000,
-          "asm-generic O_* values");
+          POSIX_O_DIRECTORY == 040000 && POSIX_O_NOFOLLOW == 0100000 &&
+          POSIX_O_DIRECT == 0200000 && POSIX_O_LARGEFILE == 0400000 &&
+          POSIX_O_CLOEXEC == 02000000,
+          "aarch64 (arm64) O_* values match musl's bits/fcntl.h");
 
     check(F_DUPFD == 0 && F_GETFD == 1 && F_SETFD == 2 && F_GETFL == 3 &&
           F_SETFL == 4 && F_GETLK == 5 && F_SETLK == 6 && F_SETLKW == 7 &&

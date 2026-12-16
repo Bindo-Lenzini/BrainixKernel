@@ -80,9 +80,16 @@
     stp x0, x1,   [sp, #0x100]
     mrs x0, sp_el0
     str x0,       [sp, #0x110]
+    // User TLS thread pointer (TPIDR_EL0) is part of the task context. The
+    // kernel itself uses TPIDR_EL1, so saving it here makes a libc's TLS
+    // survive migration between CPUs and any preemption.
+    mrs x0, tpidr_el0
+    str x0,       [sp, #0x118]
 .endm
 
 .macro RESTORE_FULL_FRAME
+    ldr x0,       [sp, #0x118]
+    msr tpidr_el0, x0
     ldr x0,       [sp, #0x110]
     msr sp_el0, x0
     ldp x0, x1,   [sp, #0x100]

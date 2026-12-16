@@ -1087,6 +1087,15 @@ static int run_posix_tests(void) {
         pd_bad |= 1u << 13;
     if (fstatat(AT_FDCWD, "/", &pst, 0) != 0 || !S_ISDIR(pst.st_mode))
         pd_bad |= 1u << 14;
+    if (faccessat(AT_FDCWD, "hello.txt", R_OK, 0) != 0)
+        pd_bad |= 1u << 23;
+    errno = 0;
+    if (faccessat(AT_FDCWD, "posix-missing.tmp", F_OK, 0) != -1 ||
+        errno != ENOENT)
+        pd_bad |= 1u << 24;
+    errno = 0;
+    if (faccessat(1, "hello.txt", R_OK, 0) != -1 || errno != ENOTDIR)
+        pd_bad |= 1u << 25;
 
     int dp[2] = { -1, -1 };
     if (pipe2(dp, POSIX_O_CLOEXEC | POSIX_O_NONBLOCK) != 0) {

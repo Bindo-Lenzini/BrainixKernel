@@ -94,6 +94,7 @@
 #define SYS_SET_TID_ADDRESS 119
 #define SYS_DUP3           120
 #define SYS_PIPE2          121
+#define SYS_FACCESSAT      132
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -243,6 +244,7 @@ long __bk_fstatat(int dirfd, const char *path, posix_stat_t *st, int flags);
 long __bk_set_tid_address(void *tid);
 long __bk_dup3(int oldfd, int newfd, int flags);
 long __bk_pipe2(int *fds, int flags);
+long __bk_faccessat(int dirfd, const char *path, int mode, int flags);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
                long offset);
 long __bk_munmap(void *addr, unsigned long len);

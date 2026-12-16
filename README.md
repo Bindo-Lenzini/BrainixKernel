@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–121, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–132, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, per-task `TPIDR_EL0` context, and a stock musl 1.2.5 static binary running in QEMU; host + QEMU tests); full musl integration, file-backed mappings, and the broader libc surface next |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -102,7 +102,7 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
-- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–121
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–132
   (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
   `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`,
   `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`, `clock_nanosleep`,
@@ -277,6 +277,47 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — musl bring-up: TLS, faccessat and the remaining libc syscalls (Roadmap 2.0 item 3)
+
+- **Syscalls 122–132**: `SYS_DUP`, `SYS_TKILL`, `SYS_FUTEX`,
+  `SYS_GETITIMER`, `SYS_SETITIMER`, `SYS_SET_ROBUST_LIST`,
+  `SYS_SCHED_SETSCHEDULER`, `SYS_SCHED_GETSCHEDULER`, `SYS_SCHED_GETPARAM`,
+  `SYS_RT_SIGQUEUEINFO`, and `SYS_FACCESSAT`. `dup` allocates the lowest free
+  slot and shares the descriptor through `dup2`; `tkill` is `kill` (no thread
+  groups); `set_robust_list` is accepted and ignored; `faccessat` is the
+  `AT_FDCWD`/absolute-path form of `access` with `AT_EACCESS`/
+  `AT_SYMLINK_NOFOLLOW` accepted. `futex`, the interval timers, the scheduler
+  queries and `rt_sigqueueinfo` report `ENOSYS` — a single-threaded musl
+  program never reaches `futex`, and the rest are optional.
+- **Unknown-number policy**: legacy numbers (< 89) still return the bare `-1`
+  sentinel their callers compare against; numbers in the POSIX block return
+  `-ENOSYS` so a stock libc can fall back or set `errno`. This keeps
+  `open_backend`'s `== -1` check intact while giving musl a real `ENOSYS` for
+  e.g. `faccessat2`.
+- **TLS context**: `SAVE_FULL_FRAME`/`RESTORE_FULL_FRAME` now save and restore
+  `TPIDR_EL0` in the free frame slot at `0x118`. The kernel itself uses
+  `TPIDR_EL1`, so a user libc's thread pointer survives preemption and
+  migration between CPUs; without this, musl's `errno` (TP-relative) faulted
+  as soon as a task moved cores.
+- **Linker**: `user/linker.ld` collects `.init_array`/`.fini_array`, `.got` and
+  `.tm_clone_table` into the writable segment, and the musl build uses
+  `-z max-page-size=4096` so every `PT_LOAD` is page-aligned and the loader's
+  no-shared-pages rule holds.
+- **Musl port**: `third_party/musl-brainix/bits/syscall.h.in` maps musl's
+  aarch64 names onto the Brainix numbers (unimplemented names map to a
+  reserved `ENOSYS` slot; the aarch64 header's `#ifdef` set is preserved, so
+  musl picks `mmap`/`dup3`/`fstatat` rather than the 32-bit compat variants).
+  `scripts/build-musl.sh` fetches musl 1.2.5, overlays the header and builds a
+  static `libc.a` with clang (`--target=aarch64-linux-musl`), then links
+  `third_party/musl-brainix/hello.c` against `user/linker.ld`.
+- **Validation**: the resulting `hello.elf` boots under QEMU, prints through
+  musl `printf`, allocates and frees with musl `malloc`, and exits through
+  `exit_group`; `make host-test` remains 1348 PASS / 0 FAIL and QEMU smoke
+  passes (`SMOKE_OK`).
+- **Limitations**: no threads (`futex`/`clone` are `ENOSYS`), no file-backed
+  mappings, no `poll`/`getdents64`, and the musl build is opt-in (network fetch)
+  rather than part of `make all`.
 
 ### 2026-12-16 — errno-returning descriptor syscalls for a stock libc (Roadmap 2.0 item 3)
 
@@ -1471,7 +1512,7 @@ certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
   groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
-  POSIX syscalls (89–121) report negative POSIX errnos, while legacy syscalls
+  POSIX syscalls (89–132) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
   source), `nanosleep`/`clock_nanosleep` fill `rem` only when a signal
@@ -1603,7 +1644,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–121, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, the flat-root `getcwd`/`access`/`openat` layer, a Linux-compatible initial stack with an ELF auxv, and the errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2` group); full musl integration, file-backed mappings, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–132, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, the flat-root `getcwd`/`access`/`openat` layer, a Linux-compatible initial stack with an ELF auxv, the errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2` group, `dup`/`faccessat`/`tkill`/`futex`/`sched_*`/`set_robust_list` for a stock libc, and per-task `TPIDR_EL0` saved in the exception frame; a stock musl 1.2.5 static binary now boots and runs (`third_party/musl-brainix/`)); file-backed mappings and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

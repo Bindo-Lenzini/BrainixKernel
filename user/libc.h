@@ -33,6 +33,7 @@ int     openat(int dirfd, const char *path, int flags, ...);
 int     fstatat(int dirfd, const char *path, posix_stat_t *st, int flags);
 int     dup3(int oldfd, int newfd, int flags);
 int     pipe2(int fds[2], int flags);
+int     faccessat(int dirfd, const char *path, int mode, int flags);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

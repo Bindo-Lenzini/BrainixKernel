@@ -13,7 +13,11 @@ SECTIONS
     }
 
     .data : ALIGN(4096) {
+        *(.init_array*)
+        *(.fini_array*)
         *(.data*)
+        *(.got*)
+        *(.tm_clone_table)
     }
 
     .bss : ALIGN(4096) {

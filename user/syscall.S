@@ -101,6 +101,7 @@
 .global __bk_set_tid_address
 .global __bk_dup3
 .global __bk_pipe2
+.global __bk_faccessat
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -626,6 +627,11 @@ __bk_dup3:
 
 __bk_pipe2:
     mov x8, #121
+    svc #0
+    ret
+
+__bk_faccessat:
+    mov x8, #132
     svc #0
     ret
 

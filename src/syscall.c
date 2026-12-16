@@ -2306,6 +2306,24 @@ static uint64_t sys_getcwd(char *user_buf, size_t size) {
     return 2;
 }
 
+static uint64_t access_check(task_t *cur, const char *name, int mode) {
+    if (*name == 0) return 0;      // "/" always exists
+
+    posix_stat_t st;
+    int rc = stat_resolve_path(cur, name, &st);
+    if (rc < 0) return syscall_errno(-rc);
+
+    int want = 0;
+    if (mode & POSIX_R_OK) want |= CRED_R;
+    if (mode & POSIX_W_OK) want |= CRED_W;
+    if (mode & POSIX_X_OK) want |= CRED_X;
+    if (want != 0 &&
+        !cred_may_access(cur->cred, (mode_t)(st.st_mode & 07777u),
+                         st.st_uid, st.st_gid, want))
+        return syscall_errno(POSIX_EACCES);
+    return 0;
+}
+
 static uint64_t sys_access(const char *user_path, int mode) {
     if ((mode & ~(POSIX_R_OK | POSIX_W_OK | POSIX_X_OK)) != 0)
         return syscall_errno(POSIX_EINVAL);
@@ -2318,21 +2336,32 @@ static uint64_t sys_access(const char *user_path, int mode) {
     if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
     const char *name = path;
     while (*name == '/') name++;
-    if (*name == 0) return 0;      // "/" always exists
+    return access_check(cur, name, mode);
+}
 
-    posix_stat_t st;
-    rc = stat_resolve_path(cur, name, &st);
+// faccessat(2): the flat namespace has no directories, so a relative path
+// needs AT_FDCWD and an absolute path ignores dirfd. Flags are accepted for
+// compatibility but the only credentials are the caller's real ids.
+static uint64_t sys_faccessat(int dirfd, const char *user_path, int mode,
+                              int flags) {
+    if ((mode & ~(POSIX_R_OK | POSIX_W_OK | POSIX_X_OK)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+    const int accepted = POSIX_AT_EACCESS | POSIX_AT_SYMLINK_NOFOLLOW;
+    if ((flags & ~accepted) != 0) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
     if (rc < 0) return syscall_errno(-rc);
-
-    int want = 0;
-    if (mode & POSIX_R_OK) want |= CRED_R;
-    if (mode & POSIX_W_OK) want |= CRED_W;
-    if (mode & POSIX_X_OK) want |= CRED_X;
-    if (want != 0 &&
-        !cred_may_access(cur->cred, (mode_t)(st.st_mode & 07777u),
-                         st.st_uid, st.st_gid, want))
-        return syscall_errno(POSIX_EACCES);
-    return 0;
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    if (path[0] != '/' && dirfd != POSIX_AT_FDCWD) {
+        if (fd_io_valid(dirfd)) return syscall_errno(POSIX_ENOTDIR);
+        return syscall_errno(POSIX_EBADF);
+    }
+    const char *name = path;
+    while (*name == '/') name++;
+    return access_check(cur, name, mode);
 }
 
 static int bkfs_posix_errno(int code) {
@@ -2507,6 +2536,40 @@ static uint64_t sys_dup3(int oldfd, int newfd, int flags) {
         if (f) f->fd_flags |= FD_FLAG_CLOEXEC;
     }
     return ret;
+}
+
+static uint64_t sys_kill(int64_t pid, int sig);
+
+// dup(2): allocate the lowest free slot. The implicit console descriptors
+// have no slot to share yet, so they cannot be duplicated (documented).
+static uint64_t sys_dup(int oldfd) {
+    if (!posix_fd_ready(oldfd)) return syscall_errno(POSIX_EBADF);
+    if (oldfd <= 2) return syscall_errno(POSIX_EMFILE);
+    int fd = fd_alloc_slot();
+    if (fd < 0) return syscall_errno(POSIX_EMFILE);
+    uint64_t ret = sys_dup2(oldfd, fd);
+    return (int64_t)ret < 0 ? syscall_errno(POSIX_EMFILE) : ret;
+}
+
+// tkill(2): Brainix has no thread groups, so the task id is the pid.
+static uint64_t sys_tkill(int tid, int sig) {
+    return sys_kill(tid, sig);
+}
+
+// futex(2): thread synchronisation is not implemented. Reporting ENOSYS keeps
+// single-threaded musl programs working (uncontended locks never reach the
+// kernel) while a program that really needs to block fails loudly.
+static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
+                          const posix_timespec_t *timeout, void *uaddr2,
+                          uint32_t val3) {
+    (void)uaddr; (void)op; (void)val; (void)timeout; (void)uaddr2;
+    (void)val3;
+    return syscall_errno(POSIX_ENOSYS);
+}
+
+static uint64_t sys_set_robust_list(void *head, size_t len) {
+    (void)head; (void)len;                 // accepted and ignored
+    return 0;
 }
 
 static uint64_t sys_pipe2(int *user_fds, int flags) {
@@ -3814,7 +3877,11 @@ uint64_t syscall_dispatch(uint64_t sp) {
     }
     if (nr == SYS_WAIT)    return sys_wait(sp, (int)a0);
 
-    uint64_t ret = (uint64_t)-1;
+    // Legacy (< 89) syscalls keep the bare -1 sentinel their callers
+    // test for; the POSIX block reports a real -ENOSYS for unknown
+    // numbers so a stock libc can fall back or set errno.
+    uint64_t ret = (nr >= 89) ? syscall_errno(POSIX_ENOSYS)
+                               : (uint64_t)-1;
     if (nr == SYS_WRITE)    ret = sys_write((int)a0, (const void *)a1, (size_t)a2);
     if (nr == SYS_READ)     ret = sys_read((int)a0, (void *)a1, (size_t)a2);
     if (nr == SYS_OPEN_BACKEND) {
@@ -3958,6 +4025,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_IOCTL)  ret = sys_ioctl((int)a0, a1, a2);
     if (nr == SYS_GETCWD) ret = sys_getcwd((char *)a0, (size_t)a1);
     if (nr == SYS_ACCESS) ret = sys_access((const char *)a0, (int)a1);
+    if (nr == SYS_FACCESSAT) ret = sys_faccessat((int)a0, (const char *)a1,
+                                                 (int)a2, (int)a3);
     if (nr == SYS_OPENAT) ret = sys_openat((int)a0, (const char *)a1,
                                            (int)a2, a3);
     if (nr == SYS_POSIX_READ)
@@ -3971,6 +4040,17 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_SET_TID_ADDRESS) ret = sys_set_tid_address((void *)a0);
     if (nr == SYS_DUP3) ret = sys_dup3((int)a0, (int)a1, (int)a2);
     if (nr == SYS_PIPE2) ret = sys_pipe2((int *)a0, (int)a1);
+    if (nr == SYS_DUP) ret = sys_dup((int)a0);
+    if (nr == SYS_TKILL) ret = sys_tkill((int)a0, (int)a1);
+    if (nr == SYS_FUTEX)
+        ret = sys_futex((void *)a0, (int)a1, (uint32_t)a2,
+                        (const posix_timespec_t *)a3, (void *)a4,
+                        (uint32_t)a5);
+    if (nr == SYS_SET_ROBUST_LIST) ret = sys_set_robust_list((void *)a0, a1);
+    if (nr == SYS_GETITIMER || nr == SYS_SETITIMER ||
+        nr == SYS_SCHED_SETSCHEDULER || nr == SYS_SCHED_GETSCHEDULER ||
+        nr == SYS_SCHED_GETPARAM || nr == SYS_RT_SIGQUEUEINFO)
+        ret = syscall_errno(POSIX_ENOSYS);
     if (nr == SYS_READV)  ret = sys_readv((int)a0,
                                           (const posix_iovec_t *)a1, (int)a2);
     if (nr == SYS_WRITEV) ret = sys_writev((int)a0,
@@ -3999,6 +4079,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     // retry re-issues the whole vector only when nothing was transferred.
     int block_console_read = ((nr == SYS_READ && (int64_t)ret == IPC_EAGAIN) ||
                               (nr == SYS_READV &&
+                               (int64_t)ret == -POSIX_EAGAIN) ||
+                              (nr == SYS_POSIX_READ &&
                                (int64_t)ret == -POSIX_EAGAIN)) &&
                              (int)a0 == 0 &&
                              g_console_ipc_idx >= 0 && cur &&
@@ -4006,6 +4088,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
                              !fd_nonblocking((int)a0);
     int block_console_write = ((nr == SYS_WRITE && (int64_t)ret == IPC_EAGAIN) ||
                                (nr == SYS_WRITEV &&
+                                (int64_t)ret == -POSIX_EAGAIN) ||
+                               (nr == SYS_POSIX_WRITE &&
                                 (int64_t)ret == -POSIX_EAGAIN)) &&
                               ((int)a0 == 1 || (int)a0 == 2) &&
                               g_console_ipc_idx >= 0 && cur &&

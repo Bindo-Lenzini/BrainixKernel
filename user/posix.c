@@ -191,6 +191,10 @@ int pipe2(int fds[2], int flags) {
     return posix_result(__bk_pipe2(fds, flags));
 }
 
+int faccessat(int dirfd, const char *path, int mode, int flags) {
+    return posix_result(__bk_faccessat(dirfd, path, mode, flags));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

@@ -142,6 +142,18 @@
 #define SYS_SET_TID_ADDRESS   119
 #define SYS_DUP3              120
 #define SYS_PIPE2             121
+// Linux-compat surface a stock libc (musl) references unconditionally.
+#define SYS_DUP               122
+#define SYS_TKILL             123
+#define SYS_FUTEX             124
+#define SYS_GETITIMER         125
+#define SYS_SETITIMER         126
+#define SYS_SET_ROBUST_LIST   127
+#define SYS_SCHED_SETSCHEDULER 128
+#define SYS_SCHED_GETSCHEDULER 129
+#define SYS_SCHED_GETPARAM    130
+#define SYS_RT_SIGQUEUEINFO   131
+#define SYS_FACCESSAT         132
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79
