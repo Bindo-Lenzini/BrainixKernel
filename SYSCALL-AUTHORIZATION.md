@@ -18,7 +18,7 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 4 | Reserved | None | Not dispatched |
 | 5 | `SYS_CLOSE` | Descriptor present in current task's fd table | `fd_used` and `task_fd_release` |
 | 6 | `SYS_BRK` | Current user address space | Requires current user task; maps only within user heap range |
-| 7 | `SYS_EXEC` | Current task and an available, valid executable image | Image lookup, ELF validation, new address space; credentials retained and backend role cleared |
+| 7 | `SYS_EXEC` | Current task and an available, valid executable image | Image lookup, ELF validation, new address space; credentials retained and backend role cleared. The new initial stack is the Linux layout (argc/argv/envp/auxv with `AT_PHDR` pointing at a kernel copy of the program headers, `AT_RANDOM` from the kernel RNG, and the caller's real/effective ids); the old address space, stack and mmap arena are torn down only after the new image and stack are fully built |
 | 8 | `SYS_FORK` | Current user task/address space | COW clone; credentials and descriptors inherited |
 | 9 | `SYS_WAIT` | Child relationship to current task | Matches `parent_id`; only parent can reap child |
 | 10 | `SYS_READDIR` | BKFS read permission for the selected visible entry | `bkfs_list_for` with current credentials |

@@ -225,6 +225,32 @@ typedef struct {
 #define POSIX_GRND_ALL      (POSIX_GRND_NONBLOCK | POSIX_GRND_RANDOM | \
                              POSIX_GRND_INSECURE)
 
+// ELF auxiliary vector (Linux generic values). The kernel builds a
+// Linux-compatible initial stack so a stock libc startup (musl's _start) can
+// read argc/argv/envp/auxv without any per-libc glue.
+#define POSIX_AT_NULL      0
+#define POSIX_AT_PHDR      3
+#define POSIX_AT_PHENT     4
+#define POSIX_AT_PHNUM     5
+#define POSIX_AT_PAGESZ    6
+#define POSIX_AT_BASE      7
+#define POSIX_AT_ENTRY     9
+#define POSIX_AT_UID       11
+#define POSIX_AT_EUID      12
+#define POSIX_AT_GID       13
+#define POSIX_AT_EGID      14
+#define POSIX_AT_PLATFORM  15
+#define POSIX_AT_HWCAP     16
+#define POSIX_AT_CLKTCK    17
+#define POSIX_AT_SECURE    23
+#define POSIX_AT_RANDOM    25
+#define POSIX_AT_EXECFN    31
+
+typedef struct {
+    uint64_t a_type;
+    uint64_t a_val;
+} posix_auxv_t;
+
 // openat(2)/access(2) constants (Linux generic values).
 #define POSIX_AT_FDCWD            (-100)
 #define POSIX_AT_SYMLINK_NOFOLLOW 0x100
@@ -510,6 +536,26 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 // Unprefixed O_* names are intentionally left to the libc layer: the Brainix
 // raw open syscall still uses its historical internal encoding, so the
 // POSIX_-prefixed values above are translated in user/posix.c.
+#ifndef AT_NULL
+#define AT_NULL          POSIX_AT_NULL
+#define AT_PHDR          POSIX_AT_PHDR
+#define AT_PHENT         POSIX_AT_PHENT
+#define AT_PHNUM         POSIX_AT_PHNUM
+#define AT_PAGESZ        POSIX_AT_PAGESZ
+#define AT_BASE          POSIX_AT_BASE
+#define AT_ENTRY         POSIX_AT_ENTRY
+#define AT_UID           POSIX_AT_UID
+#define AT_EUID          POSIX_AT_EUID
+#define AT_GID           POSIX_AT_GID
+#define AT_EGID          POSIX_AT_EGID
+#define AT_PLATFORM      POSIX_AT_PLATFORM
+#define AT_HWCAP         POSIX_AT_HWCAP
+#define AT_CLKTCK        POSIX_AT_CLKTCK
+#define AT_SECURE        POSIX_AT_SECURE
+#define AT_RANDOM        POSIX_AT_RANDOM
+#define AT_EXECFN        POSIX_AT_EXECFN
+#endif
+
 #ifndef AT_FDCWD
 #define AT_FDCWD         POSIX_AT_FDCWD
 #define AT_SYMLINK_NOFOLLOW POSIX_AT_SYMLINK_NOFOLLOW

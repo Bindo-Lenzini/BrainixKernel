@@ -151,8 +151,15 @@ int task_load_elf_into(uint64_t l0_pa, uint16_t asid,
                        const void *elf, uint32_t elf_size,
                        elf_info_t *out_info);
 
+// Builds the Linux-compatible initial stack: argc/argv/envp plus an ELF
+// auxiliary vector (AT_PHDR points at a copy of the program headers). The
+// legacy x0/x1 registers still carry argc/argv for Brainix's own crt0.
 int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
                           int argc, const char *const *argv,
+                          const uint8_t *elf, uint32_t elf_size,
+                          const elf_info_t *info,
+                          uint32_t uid, uint32_t euid,
+                          uint32_t gid, uint32_t egid,
                           uint64_t *out_sp, uint64_t *out_argv);
 
 task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,

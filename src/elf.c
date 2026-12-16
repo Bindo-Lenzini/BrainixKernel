@@ -118,6 +118,9 @@ int elf_parse(const uint8_t *data, uint32_t len, elf_info_t *out) {
     }
 
     out->entry = eh->e_entry;
+    out->phoff = eh->e_phoff;
+    out->phentsize = eh->e_phentsize;
+    out->phnum = eh->e_phnum;
     out->num_segments = 0;
 
     for (int i = 0; i < eh->e_phnum; i++) {

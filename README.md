@@ -276,6 +276,36 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-16 — Linux-compatible initial stack and ELF auxv (Roadmap 2.0 item 3)
+
+- **Initial stack**: `task_setup_user_stack()` now builds the Linux process-entry
+  layout high to low: `argc`, `argv[]`, a NULL, an empty `envp[]` (a single
+  NULL), the auxiliary vector, a copy of the program headers, 16 random bytes,
+  and the argument strings. The final stack pointer (which points at `argc`) is
+  16-byte aligned, with the padding placed between the strings and the auxv,
+  exactly like Linux. Brainix's own `crt0` still reads `argc`/`argv` from
+  `x0`/`x1`, so existing programs are unaffected.
+- **Auxv**: `AT_PHDR`/`AT_PHNUM`/`AT_PHENT` (the kernel copies the phdr table
+  onto the stack; the loader maps segments at link-time addresses, so a libc
+  derives a zero load base), `AT_PAGESZ` 4096, `AT_ENTRY`, `AT_EXECFN`,
+  `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`, `AT_SECURE` 0, `AT_HWCAP` 0,
+  `AT_CLKTCK` 100, `AT_RANDOM` (16 bytes from the kernel RNG), and `AT_NULL`.
+  A stock libc startup (musl's `_start_c`) can therefore initialise TLS from
+  `PT_TLS`, seed the stack protector, and read the real/effective ids.
+- **Constants**: `include/posix_abi.h` carries the `POSIX_AT_*` auxv types, the
+  `posix_auxv_t` entry, and the unprefixed `AT_*` aliases.
+- **Validation**: `tests/posix_abi_test.c` grew 3 checks for the auxv types and
+  entry layout (1348 total, 0 fail). `user/crt0.S` records the entry SP and the
+  guest suite walks the stack: alignment, `argc`/`argv[]`/NULL, empty `envp`,
+  `AT_NULL` termination, `AT_PAGESZ`/`AT_PHENT`/`AT_PHNUM`, `AT_ENTRY`,
+  `AT_PHDR` pointing at a readable `PT_LOAD` header, `AT_EXECFN`, all four id
+  entries, and non-zero `AT_RANDOM` bytes. QEMU smoke passes (`SMOKE_OK` ×4).
+- **Limitations**: the environment is empty (no `envp` support yet), the stack
+  is still 16 KB, and `AT_PLATFORM`/`AT_BASE` are not provided.
+- **Follow-ups**: the musl arch port (syscall-number mapping, crt, build) and
+  the POSIX-shaped `read`/`write`/`close`/`exit_group`/`fstatat` syscalls it
+  needs.
+
 ### 2026-12-16 — `getcwd`, `access`, and `openat` (Roadmap 2.0 item 3)
 
 - **Syscall 111** (`SYS_GETCWD`): the namespace is flat, so the kernel reports
@@ -1533,7 +1563,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–113, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, and the flat-root `getcwd`/`access`/`openat` layer); full musl integration, file-backed mappings, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–113, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, the flat-root `getcwd`/`access`/`openat` layer, and a Linux-compatible initial stack with an ELF auxv); full musl integration, file-backed mappings, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

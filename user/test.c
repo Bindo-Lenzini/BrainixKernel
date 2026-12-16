@@ -439,8 +439,71 @@ static int run_cloexec_probe(int fd) {
     return status;
 }
 
+// The kernel builds a Linux-compatible initial stack. crt0 saves the entry
+// SP so this suite can verify argc/argv/envp/auxv without any libc startup.
+extern uint64_t __bk_startup_sp;
+
+static int run_startup_tests(void) {
+    unsigned bad = 0;
+    uint64_t sp = __bk_startup_sp;
+    if (sp == 0 || (sp & 0xF) != 0) bad |= 1u << 0;
+
+    const uint64_t *p = (const uint64_t *)(uintptr_t)sp;
+    uint64_t argc = p[0];
+    const char *const *argv = (const char *const *)(p + 1);
+    if (argc == 0 || argc > 16 || argv[argc] != 0) bad |= 1u << 1;
+    if (!argv[0] || argv[0][0] == 0) bad |= 1u << 2;
+
+    const char *const *envp = argv + argc + 1;
+    if (envp[0] != 0) bad |= 1u << 3;
+
+    const posix_auxv_t *aux = (const posix_auxv_t *)(envp + 1);
+    uint64_t pagesz = 0, phdr = 0, phnum = 0, phent = 0, entry = 0;
+    uint64_t random = 0, execfn = 0, ids = 0, terminated = 0;
+    for (int i = 0; i < 32; i++) {
+        uint64_t type = aux[i].a_type;
+        if (type == AT_NULL) { terminated = 1; break; }
+        if (type == AT_PAGESZ) pagesz = aux[i].a_val;
+        else if (type == AT_PHDR) phdr = aux[i].a_val;
+        else if (type == AT_PHNUM) phnum = aux[i].a_val;
+        else if (type == AT_PHENT) phent = aux[i].a_val;
+        else if (type == AT_ENTRY) entry = aux[i].a_val;
+        else if (type == AT_RANDOM) random = aux[i].a_val;
+        else if (type == AT_EXECFN) execfn = aux[i].a_val;
+        else if (type == AT_UID || type == AT_EUID ||
+                 type == AT_GID || type == AT_EGID)
+            ids++;
+    }
+    if (!terminated) bad |= 1u << 4;
+    if (pagesz != 4096) bad |= 1u << 5;
+    if (phent != 56 || phnum == 0) bad |= 1u << 6;
+    if (entry == 0) bad |= 1u << 7;
+    if (phdr == 0 || ((const uint32_t *)(uintptr_t)phdr)[0] != 1)
+        bad |= 1u << 8;      // first program header is PT_LOAD
+    if (execfn != (uint64_t)(uintptr_t)argv[0]) bad |= 1u << 9;
+    if (ids != 4) bad |= 1u << 10;
+    if (random == 0) {
+        bad |= 1u << 11;
+    } else {
+        const uint8_t *r = (const uint8_t *)(uintptr_t)random;
+        uint8_t acc = 0;
+        for (int i = 0; i < 16; i++) acc |= r[i];
+        if (acc == 0) bad |= 1u << 12;
+    }
+
+    if (bad == 0) {
+        puts("[posix] startup stack carries argc/argv/envp and a valid auxv");
+        return 0;
+    }
+    printf("[posix] startup stack failed: bad=0x%x argc=%d\n", bad,
+           (int)argc);
+    return 1;
+}
+
 static int run_posix_tests(void) {
     int failures = 0;
+
+    failures += run_startup_tests();
 
     posix_pid_t self = getpid();
     posix_pid_t parent = getppid();

@@ -1799,7 +1799,11 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     }
 
     uint64_t new_sp, new_argv;
-    if (!task_setup_user_stack(new_l0, new_asid, argc, argv_ptrs, &new_sp, &new_argv)) {
+    if (!task_setup_user_stack(new_l0, new_asid, argc, argv_ptrs,
+                               image_data, image_size, &info,
+                               cur->cred->uid, cur->cred->euid,
+                               cur->cred->gid, cur->cred->egid,
+                               &new_sp, &new_argv)) {
         mmu_destroy_user_as(new_l0, new_asid);
         mmu_release_asid(new_asid);
         if (allocated_image) kfree(allocated_image);

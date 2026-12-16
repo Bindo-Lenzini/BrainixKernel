@@ -498,6 +498,19 @@ static void test_path_layer(void) {
           "open flags do not overlap O_ACCMODE");
 }
 
+static void test_startup_stack(void) {
+    check(AT_NULL == 0 && AT_PHDR == 3 && AT_PHENT == 4 && AT_PHNUM == 5 &&
+          AT_PAGESZ == 6 && AT_ENTRY == 9,
+          "auxv types match the Linux generic values");
+    check(AT_UID == 11 && AT_EUID == 12 && AT_GID == 13 && AT_EGID == 14 &&
+          AT_SECURE == 23 && AT_RANDOM == 25 && AT_EXECFN == 31,
+          "auxv identity and startup entries match Linux");
+    check(sizeof(posix_auxv_t) == 16 &&
+          offsetof(posix_auxv_t, a_type) == 0 &&
+          offsetof(posix_auxv_t, a_val) == 8,
+          "auxv entry layout matches the AArch64 ABI");
+}
+
 int main(void) {
     test_errno_and_constants();
     test_constants();
@@ -511,6 +524,7 @@ int main(void) {
     test_file_control();
     test_iovec();
     test_path_layer();
+    test_startup_stack();
     printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
     if (g_fail == 0) {
         printf("POSIX_ABI_TEST_OK\n");

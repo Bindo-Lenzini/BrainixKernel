@@ -32,6 +32,9 @@ typedef struct {
 
 typedef struct {
     uint64_t      entry;                        // e_entry
+    uint64_t      phoff;                        // e_phoff (file offset)
+    uint16_t      phentsize;                    // e_phentsize
+    uint16_t      phnum;                        // e_phnum
     int           num_segments;
     elf_segment_t segments[ELF_MAX_SEGMENTS];
 } elf_info_t;

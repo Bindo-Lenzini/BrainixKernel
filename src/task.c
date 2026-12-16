@@ -18,6 +18,8 @@
 #include "sbuf.h"
 #include "ipc_ring.h"
 #include "dev.h"
+#include "random.h"
+#include <posix_abi.h>
 
 #define FRAME_SIZE 0x120
 
@@ -432,12 +434,6 @@ static void ustack_write(const uint64_t *stack_pas, uint64_t stack_base,
     }
 }
 
-static void ustack_write_u64(const uint64_t *stack_pas, uint64_t stack_base,
-                             uint64_t va, uint64_t val)
-{
-    ustack_write(stack_pas, stack_base, va, &val, 8);
-}
-
 int task_load_elf_into(uint64_t l0_pa, uint16_t asid,
                        const void *elf, uint32_t elf_size,
                        elf_info_t *out_info)
@@ -483,8 +479,28 @@ int task_load_elf_into(uint64_t l0_pa, uint16_t asid,
     return 1;
 }
 
+// Push `len` bytes below *sp, failing if the initial stack would underflow.
+static int ustack_push(const uint64_t *stack_pas, uint64_t stack_base,
+                       uint64_t *sp, const void *data, uint64_t len)
+{
+    if (*sp < stack_base || len > *sp - stack_base) return 0;
+    *sp -= len;
+    ustack_write(stack_pas, stack_base, *sp, data, len);
+    return 1;
+}
+
+static int ustack_push_u64(const uint64_t *stack_pas, uint64_t stack_base,
+                           uint64_t *sp, uint64_t value)
+{
+    return ustack_push(stack_pas, stack_base, sp, &value, 8);
+}
+
 int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
                           int argc, const char *const *argv,
+                          const uint8_t *elf, uint32_t elf_size,
+                          const elf_info_t *info,
+                          uint32_t uid, uint32_t euid,
+                          uint32_t gid, uint32_t egid,
                           uint64_t *out_sp, uint64_t *out_argv)
 {
     uint64_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
@@ -511,32 +527,103 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
 
     uint64_t sp = USER_STACK_TOP;
     uint64_t argv_user = 0;
+    uint64_t string_addrs[TASK_MAX_ARGC];
 
-    if (argc > 0) {
-        uint64_t string_addrs[TASK_MAX_ARGC];
-
-        for (int i = argc - 1; i >= 0; i--) {
-            const char *s = (argv && argv[i]) ? argv[i] : "";
-            uint64_t len = 0;
-            while (s[len]) len++;
-            len += 1;
-
-            sp -= len;
-            ustack_write(stack_pas, stack_base, sp, s, len);
-            string_addrs[i] = sp;
-        }
-
-        sp &= ~0xFULL;
-        sp -= 8;
-        ustack_write_u64(stack_pas, stack_base, sp, 0);
-
-        for (int i = argc - 1; i >= 0; i--) {
-            sp -= 8;
-            ustack_write_u64(stack_pas, stack_base, sp, string_addrs[i]);
-        }
-        argv_user = sp;
+    // Linux-compatible initial stack, built high to low:
+    //   argc, argv[], NULL, envp[] = {NULL}, auxv[], phdr copy, random, strings
+    // A stock libc startup (musl's _start) reads argc from the stack pointer,
+    // so the layout must be exact even though Brainix's own crt0 uses the
+    // x0/x1 registers.
+    for (int i = argc - 1; i >= 0; i--) {
+        const char *str = (argv && argv[i]) ? argv[i] : "";
+        uint64_t len = 0;
+        while (str[len]) len++;
+        len += 1;
+        if (!ustack_push(stack_pas, stack_base, &sp, str, len)) return 0;
+        string_addrs[i] = sp;
     }
-    if (argc == 0) sp = USER_STACK_TOP - 16;
+
+    // 16 bytes of entropy for AT_RANDOM (musl uses it to seed the stack
+    // protector); harmless for programs that ignore it.
+    uint64_t random_va = 0;
+    {
+        uint8_t rnd[16];
+        uint64_t a = random_u64();
+        uint64_t b = random_u64();
+        for (int i = 0; i < 8; i++) {
+            rnd[i] = (uint8_t)(a >> (8 * i));
+            rnd[8 + i] = (uint8_t)(b >> (8 * i));
+        }
+        if (!ustack_push(stack_pas, stack_base, &sp, rnd, sizeof(rnd)))
+            return 0;
+        random_va = sp;
+    }
+
+    // Copy the program headers so AT_PHDR points at a readable table. The
+    // loader maps segments at their link-time addresses, so a phdr copy with
+    // absolute p_vaddr values still lets the libc derive a zero load base
+    // (our linker script emits no PT_PHDR).
+    uint64_t phdr_va = 0;
+    uint64_t phnum = 0;
+    uint64_t phent = 0;
+    if (elf && info && info->phnum && info->phentsize &&
+        info->phoff <= elf_size) {
+        uint64_t bytes = (uint64_t)info->phnum * info->phentsize;
+        if (bytes <= elf_size - info->phoff &&
+            ustack_push(stack_pas, stack_base, &sp, elf + info->phoff,
+                        bytes)) {
+            phdr_va = sp;
+            phnum = info->phnum;
+            phent = info->phentsize;
+        }
+    }
+
+    posix_auxv_t aux[16];
+    int aux_count = 0;
+    if (phdr_va) {
+        aux[aux_count++] = (posix_auxv_t){ POSIX_AT_PHDR, phdr_va };
+        aux[aux_count++] = (posix_auxv_t){ POSIX_AT_PHNUM, phnum };
+        aux[aux_count++] = (posix_auxv_t){ POSIX_AT_PHENT, phent };
+    }
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_PAGESZ, PAGE_SIZE };
+    if (info)
+        aux[aux_count++] = (posix_auxv_t){ POSIX_AT_ENTRY, info->entry };
+    if (argc > 0)
+        aux[aux_count++] = (posix_auxv_t){ POSIX_AT_EXECFN, string_addrs[0] };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_UID, uid };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_EUID, euid };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_GID, gid };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_EGID, egid };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_SECURE, 0 };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_HWCAP, 0 };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_CLKTCK, 100 };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_RANDOM, random_va };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_NULL, 0 };
+
+    // Pad so the final stack pointer (which points at argc) is 16-byte
+    // aligned, matching the Linux process-entry ABI.
+    sp &= ~7ULL;
+    uint64_t rest = 16 * (uint64_t)aux_count + 8 + 8 +
+                    8 * (uint64_t)argc + 8;
+    if (sp < stack_base || rest > sp - stack_base) return 0;
+    if (((sp - rest) & 0xF) != 0) sp -= 8;
+
+    for (int i = aux_count - 1; i >= 0; i--) {
+        if (!ustack_push(stack_pas, stack_base, &sp, &aux[i],
+                         sizeof(aux[i])))
+            return 0;
+    }
+
+    if (!ustack_push_u64(stack_pas, stack_base, &sp, 0)) return 0;  // envp
+    if (!ustack_push_u64(stack_pas, stack_base, &sp, 0)) return 0;  // argv[]
+    for (int i = argc - 1; i >= 0; i--) {
+        if (!ustack_push_u64(stack_pas, stack_base, &sp, string_addrs[i]))
+            return 0;
+    }
+    if (!ustack_push_u64(stack_pas, stack_base, &sp, (uint64_t)argc))
+        return 0;
+
+    if (argc > 0) argv_user = sp + 8;
 
     *out_sp = sp;
     *out_argv = argv_user;
@@ -567,7 +654,9 @@ static task_t *create_from_elf_common(const char *name,
     }
 
     uint64_t sp, argv_user;
-    if (!task_setup_user_stack(l0_pa, asid, argc, argv, &sp, &argv_user)) {
+    if (!task_setup_user_stack(l0_pa, asid, argc, argv,
+                               (const uint8_t *)elf, elf_size, &info,
+                               0, 0, 0, 0, &sp, &argv_user)) {
         task_destroy(t);
         return 0;
     }
