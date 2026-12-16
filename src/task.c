@@ -16,6 +16,7 @@
 #include "fp.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "ipc_ring.h"
 #include "dev.h"
 
 #define FRAME_SIZE 0x120
@@ -286,6 +287,11 @@ void task_destroy(task_t *t) {
     if (!t) return;
 
     for (int i = 0; i < TASK_MAX_FDS; i++) task_fd_release(&t->fds[i], t->cspace);
+    // Close every zero-copy IPC ring endpoint this task owns and unmap its
+    // window while the task's page tables are still alive, then wake any peer
+    // blocked waiting on the ring (it observes EOF/closed).
+    if (t->cspace && ipc_ring_purge_cspace(t->cspace) > 0)
+        sched_wake_blocked();
     if (t->ttbr0_pa) {
         mmu_destroy_user_as(t->ttbr0_pa, t->asid);
         mmu_release_asid(t->asid);

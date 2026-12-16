@@ -175,8 +175,12 @@ across 1,000,000+ runs** of the sbuf state machine
 
 Stage 6's core zero-copy route is complete: a capability-gated shared buffer
 that a task maps and reads/writes directly with no kernel copy, ref-counted so
-nothing dangles on revoke or death, and W^X-safe. Deferred to a follow-up
-milestone (tracked, not implemented here):
+nothing dangles on revoke or death, and W^X-safe. The follow-up zero-copy SPSC
+IPC ring channel subsystem (`CAP_TYPE_IPC_RING`, syscalls 82–88) is documented
+in [`docs/ipc-ring-audit.md`](./ipc-ring-audit.md); it reuses the same
+capability-gated pinned-page and unmap-on-revoke model while adding a shared
+producer/consumer ring with doorbell/wait wakeups and peer-close EOF. Deferred
+to a follow-up milestone (tracked, not implemented here):
 
 - `mmap`-style dynamic window reservation and demand paging for large buffers
   (currently a buffer must be mapped in full at map time, and `len` is limited

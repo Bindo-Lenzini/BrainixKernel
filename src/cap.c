@@ -130,7 +130,7 @@ static int cspace_insert_ranged_locked(cspace_t *cs, cap_type_t type,
         return -1;
     // A resource capability must have a non-zero bounded range.
     if ((type == CAP_TYPE_MMIO || type == CAP_TYPE_DMA_BUF ||
-         type == CAP_TYPE_SBUF) && range_len == 0)
+         type == CAP_TYPE_SBUF || type == CAP_TYPE_IPC_RING) && range_len == 0)
         return -1;
     int i = find_free(cs);
     if (i < 0) return -1;
@@ -156,7 +156,7 @@ int cspace_insert_ranged(cspace_t *cs, cap_type_t type, uint64_t obj,
         return -1;
     // A resource capability must have a non-zero bounded range.
     if ((type == CAP_TYPE_MMIO || type == CAP_TYPE_DMA_BUF ||
-         type == CAP_TYPE_SBUF) && range_len == 0)
+         type == CAP_TYPE_SBUF || type == CAP_TYPE_IPC_RING) && range_len == 0)
         return -1;
 
     spinlock_irq_state_t st = spinlock_lock_irqsave(&cs->lock);
@@ -179,7 +179,8 @@ int cap_mint_template(cspace_t *cs, const svc_cap_entry_t *tpl, int count) {
             (e->rights & ~CAP_RIGHT_ALL) != 0)
             return -1;
         if ((e->type == CAP_TYPE_MMIO || e->type == CAP_TYPE_DMA_BUF ||
-             e->type == CAP_TYPE_SBUF) && e->range_len == 0)
+             e->type == CAP_TYPE_SBUF || e->type == CAP_TYPE_IPC_RING) &&
+            e->range_len == 0)
             return -1;
     }
 

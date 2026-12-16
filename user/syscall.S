@@ -33,6 +33,13 @@
 .global sbuf_unmap
 .global sbuf_access
 .global sbuf_destroy
+.global ipc_ring_create
+.global ipc_ring_map
+.global ipc_ring_unmap
+.global ipc_ring_info
+.global ipc_ring_notify
+.global ipc_ring_wait
+.global ipc_ring_destroy
 .global getcpu
 .global dev_map
 .global dev_unmap
@@ -293,6 +300,42 @@ sbuf_access:
 
 sbuf_destroy:
     mov x8, #59
+    svc #0
+    ret
+
+// Zero-copy IPC ring channel syscalls (Roadmap 2.0 item 1).
+ipc_ring_create:
+    mov x8, #82
+    svc #0
+    ret
+
+ipc_ring_map:
+    mov x8, #83
+    svc #0
+    ret
+
+ipc_ring_unmap:
+    mov x8, #84
+    svc #0
+    ret
+
+ipc_ring_info:
+    mov x8, #85
+    svc #0
+    ret
+
+ipc_ring_notify:
+    mov x8, #86
+    svc #0
+    ret
+
+ipc_ring_wait:
+    mov x8, #87
+    svc #0
+    ret
+
+ipc_ring_destroy:
+    mov x8, #88
     svc #0
     ret
 

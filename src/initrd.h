@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define INITRD_MAX_FILES 24
+#define INITRD_MAX_FILES 48
 
 typedef struct {
     char           name[32];

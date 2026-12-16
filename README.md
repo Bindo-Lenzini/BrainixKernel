@@ -25,6 +25,7 @@ feature is complete or fully validated.
 | Six-stage roadmap | **Target: through February 2027** — approximate planning window, not a release commitment |
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
+| Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -92,6 +93,14 @@ compliance, complete functionality, or comprehensive testing.
   explicitly delegate an IPC endpoint with a message, creating a recipient fd.
   An endpoint can also map its zeroed shared page at a caller-selected
   page-aligned address; shared writable mappings remain shared across COW `fork`.
+- Zero-copy shared-memory IPC: capability-gated shared buffers (`sbuf`) and
+  single-producer/single-consumer IPC ring channels (`ipc_ring`, syscalls
+  82–88) bind pinned shared pages to endpoint capabilities, so the kernel never
+  copies payload bytes on the data path. Producer and consumer map the ring into
+  their own address spaces and exchange payloads directly through shared memory;
+  `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
+  data pages are mapped read-only, and closing/revoking an endpoint publishes
+  EOF and unmaps its window, freeing the pages only when both ends are gone.
 - User tasks default to UID/GID `1000` and empty effective/permitted capability
   masks; forked tasks inherit credentials.
 - Kernel-backed initrd and BKFS file capabilities carry explicit read/write
@@ -223,6 +232,48 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — Zero-copy IPC ring channels (Roadmap 2.0 item 1)
+
+Added a capability-gated zero-copy SPSC IPC ring channel subsystem on top of
+the shared-buffer work, implementing the transparent data-movement engine for
+Roadmap 2.0 without copying payload bytes through the kernel.
+
+- **Shared ring layout** (`include/ipc_ring_proto.h`): control page (header +
+  64 slot descriptors) followed by fixed-size payload slots; lock-free SPSC
+  producer/consumer helpers with acquire/release ordering and defensive header
+  validation.
+- **Capability model**: new `CAP_TYPE_IPC_RING` endpoint capability (bounded by
+  `range_len`) carrying the ring id in `object_ptr`; producer is
+  `WRITE|REVOKE`, consumer is `READ|REVOKE`, no `DERIVE`. Operations require a
+  live endpoint capability owned by the calling CSpace (forked CSpace copies
+  are rejected) and map control page RW / data pages RW producer, R-only
+  consumer.
+- **Lifetime and revocation** (`src/ipc_ring.c`): creating a ring pins its
+  pages once and mints both endpoint capabilities atomically (rollback on
+  failure); closing/destroying a capability, `SYS_CAP_REVOKE`/`SYS_CAP_DELETE`,
+  or whole-CSpace teardown on task death/service exit unmaps that end's window,
+  publishes a peer-closed EOF flag, and frees the pages only when both ends are
+  closed. MMU/phys mapping runs outside the ring lock (with in-flight mapping
+  pinned), matching the shared-buffer lock discipline.
+- **Syscalls 82–88**: `SYS_IPC_RING_CREATE/MAP/UNMAP/INFO/NOTIFY/WAIT/DESTROY`,
+  user stubs + declarations, and a manual `ringdemo` program (`user/ringdemo.c`)
+  that maps both endpoints, exchanges payloads directly through shared memory,
+  exercises the doorbell/wait path, verifies peer-close EOF, and tears down.
+  `SYS_IPC_RING_WAIT` blocks through the scheduler wait generation on
+  `IPC_RING_AGAIN`, so a notify or peer close cannot lose a wakeup.
+- **Initrd capacity**: raised `INITRD_MAX_FILES` from 24 to 48 — adding
+  `ringdemo.elf` exposed that the old cap silently truncated the sorted initrd
+  list before `vfsd.elf` (and `wc`/`wget`/`whoami`), causing a boot panic.
+- **Host validation**: `tests/ipc_ring_test.c` (200 checks) covers the
+  capability gate, bounds/overflow, cross-CSpace isolation, mapping
+  protections, SPSC protocol fill/drain/wrap, doorbell/wait readiness and
+  `ECLOSED`/`EPROTO`, revoke/delete/purge teardown with page accounting, a
+  4-thread create/map/destroy stress, and a two-thread 5000-message zero-copy
+  stream; libFuzzer mode checks accounting invariants after every random step.
+  `make host-test` passes 1227 checks (0 fail); kernel build is clean and smoke
+  passes. Cross-task capability transfer/delegation of a ring endpoint is
+  documented as deferred next work (`docs/ipc-ring-audit.md`).
 
 ### 2026-12-15 — TrueType fonts (JetBrains Mono via stb_truetype)
 
@@ -1077,7 +1128,7 @@ precedence over the calendar.
 | 3 | User-space drivers: move selected device services behind capability-controlled interfaces | January 2027, after stage 2 | **Completed** — capability-controlled MMIO/DMA access implemented (bounded device-resource capabilities plus the `dev_access` gate, audited and host-fuzzed with 5M runs); all five EL0 drivers (`uartd` PL011, `netd` virtio-net, `blkd` virtio-blk, `inputd` virtio-input keyboard+tablet, `gpud` virtio-gpu) run as supervised EL0 services with bounded MMIO/SBUF authority, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate (`drvcrash`). The remaining devices (the media disk, device 1, and the console) are explicitly out of scope for 1.0: the console has a kernel PL011 fallback in its IRQ path and the media disk is reported "not present" |
 | 4 | Reincarnation: supervise and restart failed user-space services with bounded authority | Late January–February 2027 | **Completed** — supervisor implemented: a dying service's CSpace is cascade-revoked and a fresh instance is granted exactly its bounded authority (never more), audited and host-fuzzed with 5M runs (svc-reincarnate-stress/fuzz, 391 host-test PASS); the smoke gate now arms every EL0 driver to self-fault and verifies the supervisor reincarnates it with a fresh ring and an advanced generation, so the crash→restart→same-rights cycle is proven per driver, not just for the uartd pilot |
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | **Completed** — isolated kernel key store (ChaCha20 + HMAC-SHA256) gated on per-task `CAP_TYPE_CRYPTO_KEY` capabilities, cascade-purged on revoke/service death; implemented, audited, host-fuzzed (crypto-vault-stress 98 checks, libFuzzer 5M+ runs, 531 host-test PASS) |
-| 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | Planned |
+| 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | **Completed (core)** — capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) implemented, audited and host-fuzzed (ipc-ring-stress 200 checks, libFuzzer 250k runs; `make host-test` 1227 checks); pinned pages, zero kernel payload copy, read-only consumer data pages, doorbell/wait wakeups, peer-close EOF and revoke/teardown unmapping validated. Deferred next: cross-service capability transfer/delegation of endpoints and page-cache/`mmap`-backed large buffers |
 
 Stage 1 is the active priority; later stages will not be started ahead of their
 prerequisites. Scope and target windows will be revised if implementation or

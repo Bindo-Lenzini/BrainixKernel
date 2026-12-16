@@ -14,6 +14,7 @@
 #include "spinlock.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "ipc_ring.h"
 #include "virtio_net.h"
 #include "blk.h"
 #include "input.h"
@@ -81,6 +82,10 @@ void svc_inst_started(svc_inst_t *s, uint64_t task_id) {
     spinlock_unlock_irqrestore(&g_service_lock, st);
 }
 
+#ifndef SERVICE_HOST_TEST
+extern int sched_wake_blocked(void);
+#endif
+
 int svc_inst_on_exit(svc_inst_t *s, uint64_t task_id, cspace_t *cs) {
     if (!s) return 0;
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_service_lock);
@@ -101,6 +106,13 @@ int svc_inst_on_exit(svc_inst_t *s, uint64_t task_id, cspace_t *cs) {
     // Tear down any shared zero-copy buffers the dying task owned, so no
     // mapped buffer outlives the service that held it.
     sbuf_purge_cspace(cs);
+    // Close every zero-copy IPC ring endpoint this service owned and wake its
+    // peer (the blocked peer observes EOF/closed through its wait probe).
+#ifndef SERVICE_HOST_TEST
+    if (ipc_ring_purge_cspace(cs) > 0) sched_wake_blocked();
+#else
+    ipc_ring_purge_cspace(cs);
+#endif
     s->state = SVC_STOPPED;
     s->task_id = 0;
     int pending = 0;
@@ -184,7 +196,8 @@ static int authority_valid(const svc_authority_t *auth) {
         if (e->type == CAP_TYPE_NONE || e->rights == 0 ||
             (e->rights & ~CAP_RIGHT_ALL) != 0)
             return 0;
-        if ((e->type == CAP_TYPE_MMIO || e->type == CAP_TYPE_DMA_BUF) &&
+        if ((e->type == CAP_TYPE_MMIO || e->type == CAP_TYPE_DMA_BUF ||
+             e->type == CAP_TYPE_SBUF || e->type == CAP_TYPE_IPC_RING) &&
             e->range_len == 0)
             return 0;
     }

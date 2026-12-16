@@ -88,6 +88,17 @@
 // the desktop into its WSI image. args: (void *va, uint64_t len). len must
 // equal the fb size; gated on CAP_TYPE_MMIO.
 #define SYS_GPU_FB_MAP        81
+// Zero-copy IPC ring channel (Roadmap 2.0 item 1). See src/ipc_ring.h and
+// include/ipc_ring_proto.h. CREATE mints producer/consumer endpoint
+// capabilities into the caller's CSpace; MAP installs the shared ring window;
+// INFO/NOTIFY/WAIT/DESTROY are gated on those capabilities.
+#define SYS_IPC_RING_CREATE   82
+#define SYS_IPC_RING_MAP      83
+#define SYS_IPC_RING_UNMAP    84
+#define SYS_IPC_RING_INFO     85
+#define SYS_IPC_RING_NOTIFY   86
+#define SYS_IPC_RING_WAIT     87
+#define SYS_IPC_RING_DESTROY  88
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

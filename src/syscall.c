@@ -23,6 +23,7 @@
 #include "ipc.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "ipc_ring.h"
 #include "cpu.h"
 #include "dev.h"
 #include "service.h"
@@ -1862,6 +1863,13 @@ static uint64_t sys_cap_revoke(uint64_t idx) {
                                 (uint32_t)idx, c.generation);
     if (c.type == CAP_TYPE_SBUF)
         sbuf_purge_slot(cur->cspace, c.object_ptr);
+    if (c.type == CAP_TYPE_IPC_RING) {
+        int role = ipc_ring_role_from_rights(c.rights);
+        if (role >= 0 &&
+            ipc_ring_purge_slot(cur->cspace, c.object_ptr,
+                                (uint32_t)role) > 0)
+            sched_wake_blocked();
+    }
     return 0;
 }
 
@@ -1877,6 +1885,13 @@ static uint64_t sys_cap_delete(uint64_t idx) {
                                 (uint32_t)idx, c.generation);
     if (c.type == CAP_TYPE_SBUF)
         sbuf_purge_slot(cur->cspace, c.object_ptr);
+    if (c.type == CAP_TYPE_IPC_RING) {
+        int role = ipc_ring_role_from_rights(c.rights);
+        if (role >= 0 &&
+            ipc_ring_purge_slot(cur->cspace, c.object_ptr,
+                                (uint32_t)role) > 0)
+            sched_wake_blocked();
+    }
     return 0;
 }
 
@@ -2075,6 +2090,94 @@ static uint64_t sys_sbuf_destroy(uint64_t cap_idx) {
     if (!cur || !cur->cspace) return (uint64_t)-1;
     return sbuf_destroy(cur->cspace, (uint32_t)cap_idx) == SBUF_OK ? 0
                                                                    : (uint64_t)-1;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy IPC ring syscalls (Roadmap 2.0 item 1). A ring is shared memory
+// bound to two endpoint capabilities (producer: WRITE|REVOKE; consumer:
+// READ|REVOKE) in the calling task's CSpace. The kernel never copies ring
+// payload bytes: user space maps the shared pages directly and uses the
+// lock-free SPSC protocol from include/ipc_ring_proto.h. SYS_IPC_RING_NOTIFY
+// rings the doorbell and wakes any peer blocked in SYS_IPC_RING_WAIT; the
+// wait syscall blocks via the scheduler wait generation (no lost wakeups) and
+// reports IPC_RING_ECLOSED once the peer endpoint is gone.
+// ---------------------------------------------------------------------------
+static uint64_t sys_ipc_ring_create(uint64_t entries, uint64_t slot_size,
+                                    uint32_t *out_caps) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !out_caps) return (uint64_t)-1;
+    // Reject values that would truncate before the module's validation.
+    if (entries > UINT32_MAX || slot_size > UINT32_MAX) return (uint64_t)-1;
+    uint32_t prod = 0, cons = 0;
+    int rc = ipc_ring_create(cur->cspace, cur->cspace, (uint32_t)entries,
+                             (uint32_t)slot_size, &prod, &cons);
+    if (rc != IPC_RING_OK) return (uint64_t)-1;
+    uint32_t caps[2] = { prod, cons };
+    if (copy_to_user(out_caps, caps, sizeof(caps)) < 0) {
+        // Roll back both endpoints so a failed copy never leaks pages/caps.
+        (void)ipc_ring_destroy(cur->cspace, prod);
+        (void)ipc_ring_destroy(cur->cspace, cons);
+        return (uint64_t)-1;
+    }
+    return 0;
+}
+
+static uint64_t sys_ipc_ring_map(uint64_t cap_idx, uint64_t va) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !cur->ttbr0_pa ||
+        cap_idx >= CSPACE_SIZE)
+        return (uint64_t)-1;
+    uint64_t out_va = 0;
+    int rc = ipc_ring_map(cur->cspace, (uint32_t)cap_idx, va,
+                          cur->ttbr0_pa, cur->asid, &out_va);
+    return rc == IPC_RING_OK ? 0 : (uint64_t)-1;
+}
+
+static uint64_t sys_ipc_ring_unmap(uint64_t va) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return (uint64_t)-1;
+    return ipc_ring_unmap(cur->cspace, va) == IPC_RING_OK ? 0
+                                                          : (uint64_t)-1;
+}
+
+static uint64_t sys_ipc_ring_info(uint64_t cap_idx, void *user_info) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !user_info || cap_idx >= CSPACE_SIZE)
+        return (uint64_t)-1;
+    ipc_ring_info_t info;
+    int rc = ipc_ring_info(cur->cspace, (uint32_t)cap_idx, &info);
+    if (rc != IPC_RING_OK) return (uint64_t)-1;
+    if (copy_to_user(user_info, &info, sizeof(info)) < 0)
+        return (uint64_t)-1;
+    return 0;
+}
+
+static uint64_t sys_ipc_ring_notify(uint64_t cap_idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || cap_idx >= CSPACE_SIZE)
+        return (uint64_t)-1;
+    int rc = ipc_ring_notify(cur->cspace, (uint32_t)cap_idx);
+    if (rc != IPC_RING_OK) return (uint64_t)-1;
+    sched_wake_blocked();
+    return 0;
+}
+
+static uint64_t sys_ipc_ring_wait(uint64_t cap_idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || cap_idx >= CSPACE_SIZE)
+        return (uint64_t)-1;
+    int rc = ipc_ring_wait_probe(cur->cspace, (uint32_t)cap_idx);
+    return (uint64_t)(int64_t)rc;
+}
+
+static uint64_t sys_ipc_ring_destroy(uint64_t cap_idx) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || cap_idx >= CSPACE_SIZE)
+        return (uint64_t)-1;
+    int rc = ipc_ring_destroy(cur->cspace, (uint32_t)cap_idx);
+    if (rc != IPC_RING_OK) return (uint64_t)-1;
+    sched_wake_blocked();
+    return 0;
 }
 
 // Return the logical CPU id this task is currently executing on. Used by the
@@ -2539,6 +2642,15 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);
+    if (nr == SYS_IPC_RING_CREATE)
+        ret = sys_ipc_ring_create(a0, a1, (uint32_t *)a2);
+    if (nr == SYS_IPC_RING_MAP) ret = sys_ipc_ring_map(a0, a1);
+    if (nr == SYS_IPC_RING_UNMAP) ret = sys_ipc_ring_unmap(a0);
+    if (nr == SYS_IPC_RING_INFO)
+        ret = sys_ipc_ring_info(a0, (void *)a1);
+    if (nr == SYS_IPC_RING_NOTIFY) ret = sys_ipc_ring_notify(a0);
+    if (nr == SYS_IPC_RING_WAIT) ret = sys_ipc_ring_wait(a0);
+    if (nr == SYS_IPC_RING_DESTROY) ret = sys_ipc_ring_destroy(a0);
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||
@@ -2557,8 +2669,13 @@ uint64_t syscall_dispatch(uint64_t sp) {
     int block_console_uart_read = nr == SYS_READ && (int)a0 == 0 &&
                                   a2 != 0 && ret == 0 && cur &&
                                   cur->console_server;
+    // A ring wait that cannot make progress blocks until a doorbell notify or
+    // peer close bumps the scheduler wake generation; the syscall is retried
+    // on wake (sched_block_retry_gen rewinds ELR), so no wakeup is lost.
+    int block_ring_wait = nr == SYS_IPC_RING_WAIT &&
+                          (int64_t)ret == IPC_RING_AGAIN;
     if (block_ipc || block_console_read || block_console_write ||
-        block_console_uart_read) {
+        block_console_uart_read || block_ring_wait) {
         uint64_t saved_elr = f[0x100 / 8];
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
         // If the scheduler rewound ELR to re-run the syscall after a wake

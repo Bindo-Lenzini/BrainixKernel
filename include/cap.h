@@ -44,6 +44,7 @@ typedef enum {
     CAP_TYPE_DMA_BUF,    // device DMA buffer (bounded by range_len)
     CAP_TYPE_CRYPTO_KEY, // Crypto Vault key slot (object_ptr = slot index)
     CAP_TYPE_SBUF,       // shared zero-copy buffer (bounded by range_len)
+    CAP_TYPE_IPC_RING,   // zero-copy IPC ring endpoint (bounded by range_len)
 } cap_type_t;
 
 #define CAP_NO_SLOT (-1)
@@ -172,8 +173,8 @@ int32_t cap_next_sibling(cspace_t *cs, int32_t index);
 #define SVC_CAP_TEMPLATE_MAX 8
 
 // A single capability a service instance is authorized to hold. For
-// CAP_TYPE_MMIO / CAP_TYPE_DMA_BUF the bounded range is range_len; for all
-// other types range_len is ignored (0).
+// CAP_TYPE_MMIO / CAP_TYPE_DMA_BUF / CAP_TYPE_SBUF / CAP_TYPE_IPC_RING the
+// bounded range is range_len; for all other types range_len is ignored (0).
 typedef struct {
     cap_type_t type;
     uint64_t   object_ptr;   // opaque object reference (base for MMIO/DMA)

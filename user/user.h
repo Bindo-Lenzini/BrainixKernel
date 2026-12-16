@@ -3,6 +3,7 @@
 #define USER_H
 
 #include <stdint.h>
+#include "ipc_ring_proto.h"
 
 #define SYS_WRITE   0
 #define SYS_EXIT    1
@@ -115,6 +116,21 @@ long sbuf_unmap(void *va);
 long sbuf_access(unsigned int cap_idx, unsigned long offset,
                  unsigned long len, unsigned int access_right);
 long sbuf_destroy(unsigned int cap_idx);
+// Zero-copy IPC ring (Roadmap 2.0): create mints producer (out_caps[0]) and
+// consumer (out_caps[1]) endpoint capabilities; map installs the shared
+// ring window at a page-aligned VA; wait blocks until the end can make
+// progress (returns 1), the peer closed and no data remains (-7), or another
+// negative error; notify rings the peer's doorbell.
+long ipc_ring_create(unsigned int entries, unsigned int slot_size,
+                     unsigned int out_caps[2]);
+long ipc_ring_map(unsigned int cap_idx, void *va);
+long ipc_ring_unmap(void *va);
+long ipc_ring_info(unsigned int cap_idx, ipc_ring_info_t *info);
+long ipc_ring_notify(unsigned int cap_idx);
+long ipc_ring_wait(unsigned int cap_idx);
+long ipc_ring_destroy(unsigned int cap_idx);
+#define IPC_RING_WAIT_READY  1
+#define IPC_RING_WAIT_CLOSED (-7)
 int  getcpu(void);
 long dev_map(unsigned int cap_idx, void *va, unsigned long offset,
              unsigned long len, unsigned int access_right);

@@ -136,6 +136,7 @@ C_SOURCES := \
     $(SRC_DIR)/sha256_selftest.c \
     $(SRC_DIR)/cryptovault.c \
     $(SRC_DIR)/sbuf.c \
+    $(SRC_DIR)/ipc_ring.c \
     $(SRC_DIR)/random.c \
     $(SRC_DIR)/icmp.c
 
@@ -166,10 +167,10 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/io.o \
     $(BUILD_DIR)/user/vfs_client.o
 
-USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash
+USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo ringdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
-        smp-wake-race smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
+        smp-wake-race ipc-ring-stress ipc-ring-fuzz smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
         cap-resource-stress cap-resource-fuzz svc-reincarnate-stress \
         svc-reincarnate-fuzz cap-descriptor-stress cap-descriptor-fuzz \
         crypto-vault-stress crypto-vault-fuzz
@@ -201,7 +202,7 @@ $(BUILD_DIR)/user/io.o: $(USER_DIR)/io.c $(USER_DIR)/vfs.h $(USER_DIR)/user.h in
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define build_user_prog
-$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h include/ipc_ring_proto.h | $(BUILD_DIR)/user
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
 
 $(BUILD_DIR)/user/$(1).elf: $(USER_OBJS_BASE) $(BUILD_DIR)/user/$(1).o $(USER_DIR)/linker.ld
@@ -519,7 +520,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/cap_resource_test $(BUILD_DIR)/svc_reincarnate_test \
            $(BUILD_DIR)/cap_descriptor_test \
            $(BUILD_DIR)/cryptovault_test \
-           $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/fb_test \
+           $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/ipc_ring_test \
+           $(BUILD_DIR)/fb_test \
            $(BUILD_DIR)/ttf_test \
            $(BUILD_DIR)/input_priority_test \
            $(BUILD_DIR)/kms_test \
@@ -549,6 +551,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cap_descriptor_test
 	$(BUILD_DIR)/cryptovault_test
 	$(BUILD_DIR)/sbuf_test
+	$(BUILD_DIR)/ipc_ring_test
 	$(BUILD_DIR)/fb_test
 	$(BUILD_DIR)/ttf_test
 	$(BUILD_DIR)/input_priority_test
@@ -639,28 +642,32 @@ cap-resource-fuzz: $(BUILD_DIR)/cap_resource_test_libfuzzer
 $(BUILD_DIR)/svc_reincarnate_test: tests/svc_reincarnate_test.c \
                                 $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
                                 $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c \
-                                $(SRC_DIR)/sbuf.c \
+                                $(SRC_DIR)/sbuf.c $(SRC_DIR)/ipc_ring.c \
                                 include/service.h include/cap.h \
                                 include/spinlock.h | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
 	    -DSERVICE_HOST_TEST -DSBUF_HOST_TEST -DMMU_HOST_TEST \
+	    -DIPC_RING_HOST_TEST \
 	    -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -Iinclude \
 	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
-	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c $(SRC_DIR)/sbuf.c -o $@
+	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c $(SRC_DIR)/sbuf.c \
+	    $(SRC_DIR)/ipc_ring.c -o $@
 
 $(BUILD_DIR)/svc_reincarnate_test_libfuzzer: tests/svc_reincarnate_test.c \
                                 $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
                                 $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c \
-                                $(SRC_DIR)/sbuf.c \
+                                $(SRC_DIR)/sbuf.c $(SRC_DIR)/ipc_ring.c \
                                 include/service.h include/cap.h \
                                 include/spinlock.h | $(BUILD_DIR)
 	$(CC) -std=c11 -Wall -Wextra -pthread \
 	    -DSERVICE_HOST_TEST -DSBUF_HOST_TEST -DMMU_HOST_TEST \
+	    -DIPC_RING_HOST_TEST \
 	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
 	    -Iinclude \
 	    tests/svc_reincarnate_test.c $(SRC_DIR)/service.c $(SRC_DIR)/cap.c \
-	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c $(SRC_DIR)/sbuf.c -o $@
+	    $(SRC_DIR)/cryptovault.c $(SRC_DIR)/sha256.c $(SRC_DIR)/sbuf.c \
+	    $(SRC_DIR)/ipc_ring.c -o $@
 
 svc-reincarnate-stress: $(BUILD_DIR)/svc_reincarnate_test
 	$(BUILD_DIR)/svc_reincarnate_test
@@ -769,6 +776,48 @@ $(BUILD_DIR)/sbuf_test_libfuzzer: tests/sbuf_test.c $(SRC_DIR)/sbuf.c \
 
 sbuf-fuzz: $(BUILD_DIR)/sbuf_test_libfuzzer
 	$(BUILD_DIR)/sbuf_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
+
+# Zero-copy IPC ring harness (src/ipc_ring.c + src/cap.c). Standalone mode runs
+# deterministic regressions for the CAP_TYPE_IPC_RING gate (type, rights/role,
+# owner CSpace, bounded range, no-derive), create validation and page
+# accounting, cross-CSpace endpoint isolation, mapping protection (control RW
+# both ends, data RW producer / read-only consumer), the lock-free SPSC
+# protocol over shared memory (zero kernel payload copy), doorbell/notify and
+# wait-probe readiness (AGAIN/READY/ECLOSED/EPROTO), revoke/delete/purge
+# teardown (EOF/closed, windows unmapped, pages freed only when both ends are
+# gone), the same-CSpace syscall shape, a 4-thread concurrent create/map/destroy
+# stress, and a real two-thread SPSC zero-copy stream; built with
+# -DIPC_RING_HOST_TEST -DMMU_HOST_TEST -DSTANDALONE and run by
+# `make ipc-ring-stress`. The default libFuzzer target drives the ring API state
+# machine with randomized operations and checks the ring/mapping/page
+# accounting invariants after every step; run by `make ipc-ring-fuzz`.
+$(BUILD_DIR)/ipc_ring_test: tests/ipc_ring_test.c $(SRC_DIR)/ipc_ring.c \
+                            $(SRC_DIR)/cap.c src/ipc_ring.h \
+                            include/ipc_ring_proto.h include/cap.h \
+                            include/spinlock.h src/mmu.h src/physmem.h \
+                            | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -pthread -DSTANDALONE \
+	    -DIPC_RING_HOST_TEST -DMMU_HOST_TEST \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -Iinclude -Isrc \
+	    tests/ipc_ring_test.c $(SRC_DIR)/ipc_ring.c $(SRC_DIR)/cap.c -o $@
+
+ipc-ring-stress: $(BUILD_DIR)/ipc_ring_test
+	$(BUILD_DIR)/ipc_ring_test
+
+$(BUILD_DIR)/ipc_ring_test_libfuzzer: tests/ipc_ring_test.c \
+                                $(SRC_DIR)/ipc_ring.c $(SRC_DIR)/cap.c \
+                                src/ipc_ring.h include/ipc_ring_proto.h \
+                                include/cap.h include/spinlock.h src/mmu.h \
+                                src/physmem.h | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -pthread \
+	    -DIPC_RING_HOST_TEST -DMMU_HOST_TEST \
+	    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+	    -Iinclude -Isrc \
+	    tests/ipc_ring_test.c $(SRC_DIR)/ipc_ring.c $(SRC_DIR)/cap.c -o $@
+
+ipc-ring-fuzz: $(BUILD_DIR)/ipc_ring_test_libfuzzer
+	$(BUILD_DIR)/ipc_ring_test_libfuzzer -runs=5000000 -timeout=30 -max_len=128
 
 # IPC wake chain harness (src/ipc.c + src/sched.c + src/cpu.c). Standalone mode
 # runs a deterministic lost-wakeup regression through the real sched generation

@@ -50,6 +50,7 @@
 #include "random.h"
 #include "cryptovault.h"
 #include "sbuf.h"
+#include "ipc_ring.h"
 #include "dev.h"
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
@@ -1434,6 +1435,8 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 5] init shared zero-copy buffers\n");
     sbuf_init();
+    uart_puts("[step 5] init zero-copy IPC rings\n");
+    ipc_ring_init();
 
     uart_puts("[step 5] init per-CPU idle tasks\n");
     if (!sched_init_idle_tasks()) panic("idle task init failed");
