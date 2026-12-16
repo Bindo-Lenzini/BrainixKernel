@@ -44,6 +44,7 @@ struct kms_object {
     uint64_t *vals;        // parallel to defs
     void     *opaque;      // kind-specific: fb backing, blob data
     uint32_t opaque_len;   // blob data length (0 otherwise)
+    uint8_t  opaque_dmabuf;// fb backing is a dma-buf (release on destroy)
 };
 
 struct kms_device {
@@ -104,6 +105,8 @@ static void destroy_object(kms_device_t *dev, kms_object_t *obj) {
     }
     // Free the object's own storage first so it cannot be found again.
     if (obj->opaque && obj->kind == KMS_OBJ_BLOB) kms_free(obj->opaque);
+    if (obj->opaque && obj->kind == KMS_OBJ_FB && obj->opaque_dmabuf)
+        dmabuf_unref((dmabuf_t *)obj->opaque);
     if (obj->vals) kms_free(obj->vals);
     dev->objs[idx] = dev->objs[dev->count - 1];   // swap-with-last
     dev->count--;
@@ -300,6 +303,23 @@ void *kms_fb_backing(kms_device_t *dev, uint32_t fb_id) {
     kms_object_t *o = find_obj(dev, fb_id);
     if (!o || o->kind != KMS_OBJ_FB) return 0;
     return o->opaque;
+}
+
+uint32_t kms_fb_create_dmabuf(kms_device_t *dev, dmabuf_t *d) {
+    if (!dev || !d) return 0;
+    uint32_t id = kms_fb_create(dev, dmabuf_width(d), dmabuf_height(d),
+                                dmabuf_fourcc(d), 0, dmabuf_stride(d), d);
+    if (!id) return 0;
+    kms_object_t *o = find_obj(dev, id);
+    o->opaque_dmabuf = 1;
+    dmabuf_ref(d);                       // the fb keeps the buffer alive
+    return id;
+}
+
+dmabuf_t *kms_fb_dmabuf(kms_device_t *dev, uint32_t fb_id) {
+    kms_object_t *o = find_obj(dev, fb_id);
+    if (!o || o->kind != KMS_OBJ_FB || !o->opaque_dmabuf) return 0;
+    return (dmabuf_t *)o->opaque;
 }
 
 uint32_t kms_blob_create(kms_device_t *dev, const void *data, uint32_t len) {

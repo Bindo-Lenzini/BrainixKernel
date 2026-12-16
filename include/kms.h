@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "dmabuf.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -267,6 +268,14 @@ uint32_t kms_fb_create(kms_device_t *dev, uint32_t w, uint32_t h,
                        uint32_t fourcc, uint64_t modifier, uint32_t stride,
                        void *backing);
 void    *kms_fb_backing(kms_device_t *dev, uint32_t fb_id);
+
+// Create a framebuffer backed by a dma-buf (the renderer's exported buffer).
+// The fb's geometry (w/h/fourcc/stride) comes from the dma-buf, and the fb
+// holds a reference on it (so the buffer stays alive while the fb is in use).
+// Returns the fb object id (>=1) or 0 on failure.
+uint32_t kms_fb_create_dmabuf(kms_device_t *dev, dmabuf_t *d);
+// The dma-buf backing a dmabuf-backed fb, or 0 if the fb is not dmabuf-backed.
+dmabuf_t *kms_fb_dmabuf(kms_device_t *dev, uint32_t fb_id);
 
 // Blob creation (a KMS_OBJ_BLOB holds an opaque copy of `data`). Used for
 // modes (kms_mode_t), damage regions, and other variable payloads. Returns the

@@ -99,6 +99,8 @@ C_SOURCES := \
     $(SRC_DIR)/vmo.c \
     $(SRC_DIR)/kms.c \
     $(SRC_DIR)/kms_display.c \
+    $(SRC_DIR)/dmabuf.c \
+    $(SRC_DIR)/wsi.c \
     $(SRC_DIR)/fb.c \
     $(SRC_DIR)/input.c \
     $(SRC_DIR)/win.c \
@@ -427,20 +429,38 @@ $(BUILD_DIR)/input_priority_test: tests/input_priority_test.c | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror \
 	    tests/input_priority_test.c -o $@
 
-$(BUILD_DIR)/kms_test: tests/kms_test.c $(SRC_DIR)/kms.c include/kms.h \
-                        | $(BUILD_DIR)
-	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DKMS_HOST_TEST \
+$(BUILD_DIR)/kms_test: tests/kms_test.c $(SRC_DIR)/kms.c $(SRC_DIR)/dmabuf.c \
+                        include/kms.h include/dmabuf.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DKMS_HOST_TEST -DDMABUF_HOST_TEST \
 	    -iquote $(SRC_DIR) -Iinclude \
-	    tests/kms_test.c $(SRC_DIR)/kms.c -o $@
+	    tests/kms_test.c $(SRC_DIR)/kms.c $(SRC_DIR)/dmabuf.c -o $@
 
 $(BUILD_DIR)/kms_display_test: tests/kms_display_test.c $(SRC_DIR)/kms.c \
-                               $(SRC_DIR)/kms_display.c include/kms.h \
+                               $(SRC_DIR)/kms_display.c $(SRC_DIR)/dmabuf.c \
+                               include/kms.h include/dmabuf.h \
                                include/kms_display.h include/kms_proto.h \
                                | $(BUILD_DIR)
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DKMS_HOST_TEST \
-	    -iquote $(SRC_DIR) -Iinclude \
+	    -DDMABUF_HOST_TEST -iquote $(SRC_DIR) -Iinclude \
 	    tests/kms_display_test.c $(SRC_DIR)/kms.c $(SRC_DIR)/kms_display.c \
-	    -o $@
+	    $(SRC_DIR)/dmabuf.c -o $@
+
+$(BUILD_DIR)/dmabuf_test: tests/dmabuf_test.c $(SRC_DIR)/dmabuf.c \
+                          $(SRC_DIR)/kms.c include/dmabuf.h include/kms.h \
+                          | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DDMABUF_HOST_TEST -DKMS_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/dmabuf_test.c $(SRC_DIR)/dmabuf.c $(SRC_DIR)/kms.c -o $@
+
+$(BUILD_DIR)/wsi_test: tests/wsi_test.c $(SRC_DIR)/wsi.c $(SRC_DIR)/dmabuf.c \
+                       $(SRC_DIR)/kms.c $(SRC_DIR)/kms_display.c \
+                       include/wsi.h include/dmabuf.h include/kms.h \
+                       include/kms_display.h include/kms_proto.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -DWSI_HOST_TEST -DKMS_HOST_TEST \
+	    -DDMABUF_HOST_TEST \
+	    -iquote $(SRC_DIR) -Iinclude \
+	    tests/wsi_test.c $(SRC_DIR)/wsi.c $(SRC_DIR)/dmabuf.c $(SRC_DIR)/kms.c \
+	    $(SRC_DIR)/kms_display.c -o $@
 
 $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
                                 $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \
@@ -470,6 +490,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/input_priority_test \
            $(BUILD_DIR)/kms_test \
            $(BUILD_DIR)/kms_display_test \
+           $(BUILD_DIR)/dmabuf_test \
+           $(BUILD_DIR)/wsi_test \
            $(BUILD_DIR)/image_decode_fuzz
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
@@ -495,6 +517,8 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/input_priority_test
 	$(BUILD_DIR)/kms_test
 	$(BUILD_DIR)/kms_display_test
+	$(BUILD_DIR)/dmabuf_test
+	$(BUILD_DIR)/wsi_test
 	$(BUILD_DIR)/image_decode_fuzz
 
 sched-stress: $(BUILD_DIR)/sched_stress
