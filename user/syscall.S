@@ -124,6 +124,13 @@
 .global __bk_fsync
 .global __bk_fdatasync
 .global __bk_sync
+.global __bk_renameat
+.global __bk_renameat2
+.global __bk_fchmod
+.global __bk_fchmodat
+.global __bk_fchown
+.global __bk_fchownat
+.global __bk_utimensat
 .global __bk_clone
 .global __bk_wait4
 .global __bk_waitid
@@ -772,6 +779,41 @@ __bk_fdatasync:
 
 __bk_sync:
     mov x8, #157
+    svc #0
+    ret
+
+__bk_renameat:
+    mov x8, #158
+    svc #0
+    ret
+
+__bk_renameat2:
+    mov x8, #159
+    svc #0
+    ret
+
+__bk_fchmod:
+    mov x8, #160
+    svc #0
+    ret
+
+__bk_fchmodat:
+    mov x8, #161
+    svc #0
+    ret
+
+__bk_fchown:
+    mov x8, #162
+    svc #0
+    ret
+
+__bk_fchownat:
+    mov x8, #163
+    svc #0
+    ret
+
+__bk_utimensat:
+    mov x8, #164
     svc #0
     ret
 

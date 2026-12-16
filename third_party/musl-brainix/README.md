@@ -16,8 +16,8 @@ process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
 - `hello.c` — the bring-up smoke program (`BRAINIX_MUSL_OK`). It reads
   `/hello.txt`, lists the root with `opendir`/`readdir`, creates and unlinks a
   file, polls a pipe, forks children to exercise `waitpid`/`waitid`, checks
-  its identity, process group and resource limits, and resizes, stats and
-  syncs a file.
+  its identity, process group and resource limits, resizes, stats and syncs a
+  file, and chmods and renames a file.
 
 ## Build
 
@@ -49,7 +49,10 @@ shell (`hello`). The kernel loads it like any other ELF.
   task's own id, `setpgid`/`setsid` are no-ops) and resource limits are
   reported but not enforced; `umask` does not change BKFS modes.
 - `ftruncate`/`truncate` resize BKFS files to an exact length (growth reads
-  as zeros) and `fsync`/`fdatasync` validate the descriptor; there are no
-  timestamps, `rename`, `mkdir` or `statfs` yet.
+  as zeros) and `fsync`/`fdatasync` validate the descriptor. `rename` moves a
+  file within the flat root (replacing an existing target), and
+  `fchmod`/`fchmodat`/`fchown`/`fchownat` change metadata by descriptor or
+  path. There are no timestamps, so `utimensat` only validates the file;
+  `mkdir`, symlinks, `statfs` and `linkat` are still unsupported.
 - The namespace is flat: only `/` and the initrd/BKFS files exist. There are
   no `mkdirat`/`renameat`/`rmdir` calls; `unlinkat` removes BKFS files.

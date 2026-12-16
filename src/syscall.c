@@ -3238,6 +3238,184 @@ static uint64_t sys_fsync(int fd) {
 }
 
 // ------------------------------------------------------------------
+// File metadata: renameat, fchmod/fchown (by descriptor or path), utimensat
+// ------------------------------------------------------------------
+// The namespace is flat, so both rename directories are the root: a relative
+// path needs AT_FDCWD or a live directory descriptor.
+static int flat_dirfd_ok(int dirfd, const char *path) {
+    if (path[0] == '/') return 0;
+    return dirfd_relative_ok(dirfd);
+}
+
+static uint64_t sys_renameat2(int olddirfd, const char *user_old,
+                              int newdirfd, const char *user_new,
+                              int flags) {
+    if (flags != 0) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char old_path[128], new_path[128];
+    int rc = copy_user_path_errno(old_path, user_old, sizeof(old_path));
+    if (rc < 0) return syscall_errno(-rc);
+    rc = copy_user_path_errno(new_path, user_new, sizeof(new_path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (old_path[0] == 0 || new_path[0] == 0)
+        return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(olddirfd, old_path);
+    if (rc < 0) return syscall_errno(-rc);
+    rc = flat_dirfd_ok(newdirfd, new_path);
+    if (rc < 0) return syscall_errno(-rc);
+
+    const char *old_name = old_path;
+    while (*old_name == '/') old_name++;
+    const char *new_name = new_path;
+    while (*new_name == '/') new_name++;
+    if (*old_name == 0 || *new_name == 0) return syscall_errno(POSIX_EBUSY);
+    if (initrd_find(old_name) || initrd_find(new_name))
+        return syscall_errno(POSIX_EROFS);
+
+    int result = bkfs_rename_for(old_name, new_name, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    if (result == BKFS_EEXIST) return syscall_errno(POSIX_EEXIST);
+    if (result == BKFS_EBUSY) return syscall_errno(POSIX_EBUSY);
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EACCES);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+static uint64_t sys_renameat(int olddirfd, const char *user_old,
+                             int newdirfd, const char *user_new) {
+    return sys_renameat2(olddirfd, user_old, newdirfd, user_new, 0);
+}
+
+// Descriptors that can carry a mode/owner: BKFS inodes. The console, pipes,
+// sockets and initrd have fixed metadata (EINVAL), like Linux on a read-only
+// filesystem.
+static uint64_t metadata_fd_inode(int fd, int *inode_out) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+    task_fd_t *f = fd_used(fd);
+    if (!f) {
+        if (fd >= 0 && fd <= 2) return syscall_errno(POSIX_EINVAL);
+        return syscall_errno(POSIX_EBADF);
+    }
+    if (f->src == TFD_INITRD) return syscall_errno(POSIX_EROFS);
+    if (f->src != TFD_BKFS) return syscall_errno(POSIX_EINVAL);
+    if (!task_fd_rights_cap_ok(cur, fd, f)) return syscall_errno(POSIX_EBADF);
+    *inode_out = f->bkfs_inode;
+    return 0;
+}
+
+static uint64_t sys_fchmod(int fd, uint32_t mode) {
+    if (mode > 07777u) return syscall_errno(POSIX_EINVAL);
+    int inode = -1;
+    uint64_t ready = metadata_fd_inode(fd, &inode);
+    if (ready != 0) return ready;
+    task_t *cur = sched_current();
+    int result = bkfs_chmod_inode_for(inode, mode, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EACCES);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+static uint64_t sys_fchown(int fd, uint32_t uid, uint32_t gid) {
+    int inode = -1;
+    uint64_t ready = metadata_fd_inode(fd, &inode);
+    if (ready != 0) return ready;
+    task_t *cur = sched_current();
+    int result = bkfs_chown_inode_for(inode, uid, gid, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EACCES);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+static uint64_t sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
+                             int flags) {
+    if (flags & ~POSIX_AT_SYMLINK_NOFOLLOW) return syscall_errno(POSIX_EINVAL);
+    if (mode > 07777u) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(dirfd, path);
+    if (rc < 0) return syscall_errno(-rc);
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EINVAL);
+    if (initrd_find(name)) return syscall_errno(POSIX_EROFS);
+
+    int result = bkfs_chmod_for(name, mode, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EACCES);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+static uint64_t sys_fchownat(int dirfd, const char *user_path, uint32_t uid,
+                             uint32_t gid, int flags) {
+    if (flags & ~POSIX_AT_SYMLINK_NOFOLLOW) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(dirfd, path);
+    if (rc < 0) return syscall_errno(-rc);
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EINVAL);
+    if (initrd_find(name)) return syscall_errno(POSIX_EROFS);
+
+    int result = bkfs_chown_for(name, uid, gid, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EACCES);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+// BKFS stores no timestamps: accept the request for an existing file (and for
+// a descriptor with AT_EMPTY_PATH) without changing anything. `times` is
+// validated like Linux so a bad pointer still faults.
+static uint64_t sys_utimensat(int dirfd, const char *user_path,
+                              const posix_timespec_t *user_times, int flags) {
+    if (flags & ~(POSIX_AT_SYMLINK_NOFOLLOW | POSIX_AT_EMPTY_PATH))
+        return syscall_errno(POSIX_EINVAL);
+    if (user_times &&
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_times,
+                             2 * sizeof(posix_timespec_t)))
+        return syscall_errno(POSIX_EFAULT);
+
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    if (!user_path) {
+        if (!(flags & POSIX_AT_EMPTY_PATH)) return syscall_errno(POSIX_EFAULT);
+        if (!fd_used(dirfd)) return syscall_errno(POSIX_EBADF);
+        return 0;
+    }
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(dirfd, path);
+    if (rc < 0) return syscall_errno(-rc);
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EISDIR);
+    if (initrd_find(name)) return syscall_errno(POSIX_EROFS);
+    if (bkfs_open(name) < 0) return syscall_errno(POSIX_ENOENT);
+    return 0;
+}
+
+// ------------------------------------------------------------------
 // POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 // The legacy read/write/close return the bare -1 sentinel. A stock libc
@@ -4835,6 +5013,23 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_TRUNCATE) ret = sys_truncate((const char *)a0, (int64_t)a1);
     if (nr == SYS_FSYNC || nr == SYS_FDATASYNC) ret = sys_fsync((int)a0);
     if (nr == SYS_SYNC) ret = 0;
+    if (nr == SYS_RENAMEAT)
+        ret = sys_renameat((int)a0, (const char *)a1, (int)a2,
+                           (const char *)a3);
+    if (nr == SYS_RENAMEAT2)
+        ret = sys_renameat2((int)a0, (const char *)a1, (int)a2,
+                            (const char *)a3, (int)a4);
+    if (nr == SYS_FCHMOD) ret = sys_fchmod((int)a0, (uint32_t)a1);
+    if (nr == SYS_FCHMODAT)
+        ret = sys_fchmodat((int)a0, (const char *)a1, (uint32_t)a2, (int)a3);
+    if (nr == SYS_FCHOWN)
+        ret = sys_fchown((int)a0, (uint32_t)a1, (uint32_t)a2);
+    if (nr == SYS_FCHOWNAT)
+        ret = sys_fchownat((int)a0, (const char *)a1, (uint32_t)a2,
+                           (uint32_t)a3, (int)a4);
+    if (nr == SYS_UTIMENSAT)
+        ret = sys_utimensat((int)a0, (const char *)a1,
+                            (const posix_timespec_t *)a2, (int)a3);
     if (nr == SYS_WAITID) ret = sys_waitid((int)a0, (int)a1,
                                            (posix_siginfo_t *)a2, (int)a3,
                                            (posix_rusage_t *)a4);

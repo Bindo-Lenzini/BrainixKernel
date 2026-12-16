@@ -46,6 +46,16 @@ int     truncate(const char *path, int64_t length);
 int     fsync(int fd);
 int     fdatasync(int fd);
 void    sync(void);
+int     rename(const char *old_path, const char *new_path);
+int     renameat(int olddirfd, const char *old_path, int newdirfd,
+                 const char *new_path);
+int     fchmod(int fd, unsigned int mode);
+int     fchmodat(int dirfd, const char *path, unsigned int mode, int flags);
+int     fchown(int fd, unsigned int uid, unsigned int gid);
+int     fchownat(int dirfd, const char *path, unsigned int uid,
+                 unsigned int gid, int flags);
+int     utimensat(int dirfd, const char *path,
+                  const posix_timespec_t times[2], int flags);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

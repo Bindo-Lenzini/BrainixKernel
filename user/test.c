@@ -875,6 +875,105 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // rename/chmod/chown/utimensat: flat-root rename (with replacement),
+    // metadata changes by descriptor and by path, and the no-op timestamp
+    // call.
+    unsigned mt_bad = 0;
+    posix_stat_t mst;
+    int mfd = openat(AT_FDCWD, "posix-meta.tmp",
+                     POSIX_O_CREAT | POSIX_O_RDWR | POSIX_O_TRUNC, 0600);
+    if (mfd < 0) {
+        mt_bad |= 1u << 0;
+    } else {
+        if (write(mfd, "hello", 5) != 5) mt_bad |= 1u << 1;
+        if (__bk_fchmod(mfd, 0600) != 0) mt_bad |= 1u << 2;
+        if (fstat(mfd, &mst) != 0 || (mst.st_mode & 0777) != 0600)
+            mt_bad |= 1u << 3;
+        if (__bk_fchmod(mfd, 010000) != -EINVAL) mt_bad |= 1u << 4;
+        if (__bk_fchown(mfd, (unsigned)-1, (unsigned)-1) != 0)
+            mt_bad |= 1u << 5;
+        if (__bk_fchmod(900, 0600) != -EBADF) mt_bad |= 1u << 6;
+        if (__bk_fchmod(1, 0600) != -EINVAL) mt_bad |= 1u << 7;
+        if (__bk_fchown(900, 0, 0) != -EBADF) mt_bad |= 1u << 8;
+
+        if (__bk_fchmodat(AT_FDCWD, "posix-meta.tmp", 0640, 0) != 0)
+            mt_bad |= 1u << 9;
+        if (stat("posix-meta.tmp", &mst) != 0 ||
+            (mst.st_mode & 0777) != 0640)
+            mt_bad |= 1u << 10;
+        if (__bk_fchmodat(AT_FDCWD, "posix-meta.tmp", 0640,
+                          AT_SYMLINK_NOFOLLOW) != 0)
+            mt_bad |= 1u << 11;
+        if (__bk_fchmodat(AT_FDCWD, "posix-meta.tmp", 0640, 0x4000) !=
+            -EINVAL)
+            mt_bad |= 1u << 12;
+        if (__bk_fchmodat(AT_FDCWD, "posix-nope.tmp", 0644, 0) != -ENOENT)
+            mt_bad |= 1u << 13;
+
+        // rename to a fresh name, then onto an existing file.
+        if (__bk_renameat(AT_FDCWD, "posix-meta.tmp", AT_FDCWD,
+                          "posix-meta2.tmp") != 0)
+            mt_bad |= 1u << 14;
+        if (stat("posix-meta.tmp", &mst) != -1 || errno != ENOENT)
+            mt_bad |= 1u << 15;
+        if (stat("posix-meta2.tmp", &mst) != 0 || mst.st_size != 5)
+            mt_bad |= 1u << 16;
+
+        int ofd = openat(AT_FDCWD, "posix-meta3.tmp",
+                         POSIX_O_CREAT | POSIX_O_RDWR | POSIX_O_TRUNC, 0600);
+        if (ofd < 0) {
+            mt_bad |= 1u << 17;
+        } else {
+            if (write(ofd, "x", 1) != 1) mt_bad |= 1u << 18;
+            close(ofd);
+            if (__bk_renameat(AT_FDCWD, "posix-meta2.tmp", AT_FDCWD,
+                              "posix-meta3.tmp") != 0)
+                mt_bad |= 1u << 19;
+            if (stat("posix-meta3.tmp", &mst) != 0 || mst.st_size != 5)
+                mt_bad |= 1u << 20;
+        }
+
+        if (__bk_renameat(AT_FDCWD, "motd.txt", AT_FDCWD, "posix-other.tmp") !=
+            -EROFS)
+            mt_bad |= 1u << 21;
+        if (__bk_renameat(AT_FDCWD, "posix-missing.tmp", AT_FDCWD,
+                          "posix-other.tmp") != -ENOENT)
+            mt_bad |= 1u << 22;
+        if (__bk_renameat(AT_FDCWD, "posix-meta3.tmp", AT_FDCWD, "/") !=
+            -EBUSY)
+            mt_bad |= 1u << 23;
+        if (__bk_renameat2(AT_FDCWD, "posix-meta3.tmp", AT_FDCWD,
+                           "posix-meta3.tmp", 1) != -EINVAL)
+            mt_bad |= 1u << 24;
+
+        // utimensat: accepted for an existing file, validated otherwise.
+        if (__bk_utimensat(AT_FDCWD, "posix-meta3.tmp", 0, 0) != 0)
+            mt_bad |= 1u << 25;
+        if (__bk_utimensat(AT_FDCWD, "posix-missing.tmp", 0, 0) != -ENOENT)
+            mt_bad |= 1u << 26;
+        if (__bk_utimensat(AT_FDCWD, "posix-meta3.tmp",
+                           (const posix_timespec_t *)1, 0) != -EFAULT)
+            mt_bad |= 1u << 27;
+        int ufd = openat(AT_FDCWD, "posix-meta3.tmp", POSIX_O_RDONLY, 0);
+        if (ufd < 0) {
+            mt_bad |= 1u << 28;
+        } else {
+            if (__bk_utimensat(ufd, 0, 0, AT_EMPTY_PATH) != 0)
+                mt_bad |= 1u << 29;
+            close(ufd);
+        }
+        close(mfd);
+    }
+    (void)__bk_unlinkat(AT_FDCWD, "posix-meta3.tmp", 0);
+    (void)__bk_unlinkat(AT_FDCWD, "posix-meta.tmp", 0);
+    (void)__bk_unlinkat(AT_FDCWD, "posix-meta2.tmp", 0);
+    if (mt_bad == 0) {
+        puts("[posix] rename, fchmod/fchown and utimensat manage file metadata");
+    } else {
+        printf("[posix] metadata syscalls failed: bad=0x%x\n", mt_bad);
+        failures++;
+    }
+
     // fcntl/ioctl: descriptor status flags, F_DUPFD, FD_CLOEXEC across exec,
     // and the tty metadata ioctls answered by the kernel console.
     unsigned fc_bad = 0;

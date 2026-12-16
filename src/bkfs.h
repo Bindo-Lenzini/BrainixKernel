@@ -46,6 +46,11 @@ int  bkfs_read_for(const char *name, void *buf, uint32_t max,
                    const struct cred *cred);
 int  bkfs_delete_for(const char *name, const struct cred *cred);
 int  bkfs_chmod_for(const char *name, uint32_t mode, const struct cred *cred);
+int  bkfs_chmod_inode_for(int inode, uint32_t mode, const struct cred *cred);
+int  bkfs_chown_inode_for(int inode, uint32_t uid, uint32_t gid,
+                          const struct cred *cred);
+int  bkfs_rename_for(const char *old_name, const char *new_name,
+                     const struct cred *cred);
 int  bkfs_chown_for(const char *name, uint32_t uid, uint32_t gid,
                     const struct cred *cred);
 int  bkfs_format_for(const struct cred *cred);

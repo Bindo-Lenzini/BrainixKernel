@@ -659,11 +659,10 @@ static int inode_access_for_impl(const struct cred *cred, int inode, int want,
     return cred_may_access(cred, mode, uid, gid, want);
 }
 
-static int bkfs_chmod_for_impl(const char *name, uint32_t mode,
-                               const struct cred *cred) {
+static int bkfs_chmod_inode_for_impl(int inode, uint32_t mode,
+                                     const struct cred *cred) {
     if (!cred || mode > 07777u) return BKFS_EINVAL;
-    int inode = bkfs_open_impl(name);
-    if (inode < 0) return inode;
+    if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
     uint32_t uid, gid, old_mode;
     if (bkfs_get_metadata_impl(inode, &uid, &gid, &old_mode) != BKFS_OK)
         return BKFS_EIO;
@@ -674,18 +673,26 @@ static int bkfs_chmod_for_impl(const char *name, uint32_t mode,
 
     bkfs_inode_t in;
     if (!inode_load((uint32_t)inode, &in)) return BKFS_EIO;
+    if (in.type == 0) return BKFS_ENOENT;
     in.mode = (uint16_t)mode;
     return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
 }
 
-static int bkfs_chown_for_impl(const char *name, uint32_t uid, uint32_t gid,
+static int bkfs_chmod_for_impl(const char *name, uint32_t mode,
                                const struct cred *cred) {
+    if (!cred || mode > 07777u) return BKFS_EINVAL;
+    int inode = bkfs_open_impl(name);
+    if (inode < 0) return inode;
+    return bkfs_chmod_inode_for_impl(inode, mode, cred);
+}
+
+static int bkfs_chown_inode_for_impl(int inode, uint32_t uid, uint32_t gid,
+                                     const struct cred *cred) {
     if (!cred || (uid != UINT32_MAX && uid > BKFS_MAX_ID) ||
         (gid != UINT32_MAX && gid > BKFS_MAX_ID)) {
         return BKFS_EINVAL;
     }
-    int inode = bkfs_open_impl(name);
-    if (inode < 0) return inode;
+    if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
     uint32_t old_uid, old_gid, mode;
     if (bkfs_get_metadata_impl(inode, &old_uid, &old_gid, &mode) != BKFS_OK)
         return BKFS_EIO;
@@ -702,11 +709,23 @@ static int bkfs_chown_for_impl(const char *name, uint32_t uid, uint32_t gid,
 
     bkfs_inode_t in;
     if (!inode_load((uint32_t)inode, &in)) return BKFS_EIO;
+    if (in.type == 0) return BKFS_ENOENT;
     if (uid != UINT32_MAX) in.uid = (uint16_t)uid;
     if (gid != UINT32_MAX) in.gid = (uint16_t)gid;
     if (uid != UINT32_MAX || gid != UINT32_MAX)
         in.mode &= (uint16_t)~06000u;
     return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
+}
+
+static int bkfs_chown_for_impl(const char *name, uint32_t uid, uint32_t gid,
+                               const struct cred *cred) {
+    if (!cred || (uid != UINT32_MAX && uid > BKFS_MAX_ID) ||
+        (gid != UINT32_MAX && gid > BKFS_MAX_ID)) {
+        return BKFS_EINVAL;
+    }
+    int inode = bkfs_open_impl(name);
+    if (inode < 0) return inode;
+    return bkfs_chown_inode_for_impl(inode, uid, gid, cred);
 }
 
 static int bkfs_size_impl(int inode) {
@@ -926,6 +945,45 @@ static int bkfs_write_for_impl(const char *name, const void *data,
     return bkfs_write_at_for_impl(inode, 0, data, len, cred);
 }
 
+// Rename within the flat root. BKFS keeps the name inside the inode, so a
+// rename is a single inode rewrite; an existing target is replaced like
+// rename(2) (and, like unlink, requires ownership of the target).
+static int bkfs_rename_for_impl(const char *old_name, const char *new_name,
+                                const struct cred *cred) {
+    if (!g_ready) return BKFS_EIO;
+    if (!cred || !old_name || !new_name || new_name[0] == 0)
+        return BKFS_EINVAL;
+
+    int inode = bkfs_open_impl(old_name);
+    if (inode < 0) return inode;
+
+    int existing = bkfs_open_impl(new_name);
+    if (existing == inode) return BKFS_OK;
+    if (existing >= 0) {
+        int removed = bkfs_delete_for_impl(new_name, cred);
+        if (removed != BKFS_OK) return removed;
+    }
+
+    uint32_t uid;
+    if (bkfs_get_metadata_impl(inode, &uid, 0, 0) != BKFS_OK)
+        return BKFS_EIO;
+    if (cred->euid != uid && !cred_has_cap(cred, CAP_FOWNER))
+        return BKFS_EINVAL;
+
+    bkfs_inode_t in;
+    if (!inode_load((uint32_t)inode, &in)) return BKFS_EIO;
+    if (in.type == 0) return BKFS_ENOENT;
+    bytes_zero(in.name, sizeof(in.name));
+    int i = 0;
+    while (new_name[i] && i < (int)sizeof(in.name) - 1) {
+        in.name[i] = new_name[i];
+        i++;
+    }
+    if (new_name[i] != 0) return BKFS_EINVAL;
+    in.name[i] = 0;
+    return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
+}
+
 static int bkfs_delete_for_impl(const char *name, const struct cred *cred) {
     if (!cred) return BKFS_EINVAL;
     int inode = bkfs_open_impl(name);
@@ -1071,6 +1129,29 @@ int bkfs_chown_for(const char *name, uint32_t uid, uint32_t gid,
                    const struct cred *cred) {
     spinlock_lock(&g_bkfs_lock);
     int result = bkfs_chown_for_impl(name, uid, gid, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_chmod_inode_for(int inode, uint32_t mode, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_chmod_inode_for_impl(inode, mode, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_chown_inode_for(int inode, uint32_t uid, uint32_t gid,
+                         const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_chown_inode_for_impl(inode, uid, gid, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_rename_for(const char *old_name, const char *new_name,
+                    const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_rename_for_impl(old_name, new_name, cred);
     spinlock_unlock(&g_bkfs_lock);
     return result;
 }

@@ -379,6 +379,30 @@ int main(void) {
           bkfs_size(resize_inode) == 0 &&
           bkfs_delete_for("resize-me", &owner) == BKFS_OK,
           "truncate_to rejects oversized lengths and non-owners");
+    // Rename rewrites the inode name in place and replaces an existing
+    // target, while still requiring ownership of both entries.
+    int rename_a = -1;
+    check(bkfs_create_for("ren-a", &owner, 0600) == BKFS_OK &&
+          (rename_a = bkfs_open("ren-a")) >= 0 &&
+          bkfs_write_at_for(rename_a, 0, "abc", 3, &owner) == 3 &&
+          bkfs_rename_for("ren-a", "ren-b", &owner) == BKFS_OK &&
+          bkfs_open("ren-a") == BKFS_ENOENT &&
+          bkfs_size(bkfs_open("ren-b")) == 3,
+          "rename moves a file to a fresh name");
+    uint8_t rename_buf[4] = {0};
+    check(bkfs_create_for("ren-c", &owner, 0600) == BKFS_OK &&
+          bkfs_write_for("ren-c", "z", 1, &owner) == 1 &&
+          bkfs_rename_for("ren-b", "ren-c", &owner) == BKFS_OK &&
+          bkfs_open("ren-b") == BKFS_ENOENT &&
+          bkfs_size(bkfs_open("ren-c")) == 3 &&
+          bkfs_read_at(bkfs_open("ren-c"), 0, rename_buf, 3) == 3 &&
+          memcmp(rename_buf, "abc", 3) == 0,
+          "rename replaces an existing target");
+    check(bkfs_rename_for("ren-c", "ren-c", &owner) == BKFS_OK &&
+          bkfs_rename_for("ren-c", "ren-d", &other) == BKFS_EINVAL &&
+          bkfs_rename_for("ren-missing", "ren-e", &owner) == BKFS_ENOENT &&
+          bkfs_delete_for("ren-c", &owner) == BKFS_OK,
+          "rename validates the source, target ownership and self-rename");
     int held_inode = -1;
     check(bkfs_create_for("delete-me", &owner, 0600) == BKFS_OK &&
           (held_inode = bkfs_open_or_create_retain(

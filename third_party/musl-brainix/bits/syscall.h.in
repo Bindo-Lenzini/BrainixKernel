@@ -45,7 +45,7 @@
 #define __NR_unlinkat 134
 #define __NR_symlinkat 999
 #define __NR_linkat 999
-#define __NR_renameat 999
+#define __NR_renameat 158
 #define __NR_umount2 999
 #define __NR_mount 999
 #define __NR_pivot_root 999
@@ -59,10 +59,10 @@
 #define __NR_chdir 999
 #define __NR_fchdir 999
 #define __NR_chroot 999
-#define __NR_fchmod 999
-#define __NR_fchmodat 999
-#define __NR_fchownat 999
-#define __NR_fchown 999
+#define __NR_fchmod 160
+#define __NR_fchmodat 161
+#define __NR_fchownat 163
+#define __NR_fchown 162
 #define __NR_openat 113
 #define __NR_close 116
 #define __NR_vhangup 999
@@ -95,7 +95,7 @@
 #define __NR_timerfd_create 999
 #define __NR_timerfd_settime 999
 #define __NR_timerfd_gettime 999
-#define __NR_utimensat 999
+#define __NR_utimensat 164
 #define __NR_acct 999
 #define __NR_capget 999
 #define __NR_capset 999
@@ -267,7 +267,7 @@
 #define __NR_finit_module 999
 #define __NR_sched_setattr 999
 #define __NR_sched_getattr 999
-#define __NR_renameat2 999
+#define __NR_renameat2 159
 #define __NR_seccomp 999
 #define __NR_getrandom 97
 #define __NR_memfd_create 999

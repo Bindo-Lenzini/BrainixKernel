@@ -189,6 +189,15 @@
 #define SYS_FSYNC             155
 #define SYS_FDATASYNC         156
 #define SYS_SYNC              157
+// File metadata: rename and ownership/permission changes by path or descriptor,
+// plus the timestamp call (BKFS keeps no timestamps, so it validates only).
+#define SYS_RENAMEAT          158
+#define SYS_RENAMEAT2         159
+#define SYS_FCHMOD            160
+#define SYS_FCHMODAT          161
+#define SYS_FCHOWN            162
+#define SYS_FCHOWNAT          163
+#define SYS_UTIMENSAT         164
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

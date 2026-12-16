@@ -253,6 +253,37 @@ void sync(void) {
     (void)__bk_sync();
 }
 
+int renameat(int olddirfd, const char *old_path, int newdirfd,
+             const char *new_path) {
+    return posix_result(__bk_renameat(olddirfd, old_path, newdirfd, new_path));
+}
+
+int rename(const char *old_path, const char *new_path) {
+    return renameat(AT_FDCWD, old_path, AT_FDCWD, new_path);
+}
+
+int fchmod(int fd, unsigned int mode) {
+    return posix_result(__bk_fchmod(fd, mode));
+}
+
+int fchmodat(int dirfd, const char *path, unsigned int mode, int flags) {
+    return posix_result(__bk_fchmodat(dirfd, path, mode, flags));
+}
+
+int fchown(int fd, unsigned int uid, unsigned int gid) {
+    return posix_result(__bk_fchown(fd, uid, gid));
+}
+
+int fchownat(int dirfd, const char *path, unsigned int uid, unsigned int gid,
+             int flags) {
+    return posix_result(__bk_fchownat(dirfd, path, uid, gid, flags));
+}
+
+int utimensat(int dirfd, const char *path, const posix_timespec_t times[2],
+              int flags) {
+    return posix_result(__bk_utimensat(dirfd, path, times, flags));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

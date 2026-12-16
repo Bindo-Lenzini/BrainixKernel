@@ -132,6 +132,25 @@ int main(int argc, char **argv) {
         unlink("/musl-trunc.tmp");
     }
 
+    // rename/fchmod/utimensat through musl: metadata on the flat root.
+    int meta_ok = 0;
+    int mf = open("/musl-meta.tmp", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (mf >= 0) {
+        struct stat mst;
+        if (write(mf, "meta", 4) == 4 &&
+            fchmod(mf, 0640) == 0 &&
+            fstat(mf, &mst) == 0 && (mst.st_mode & 0777) == 0640 &&
+            utimensat(AT_FDCWD, "/musl-meta.tmp", 0, 0) == 0 &&
+            rename("/musl-meta.tmp", "/musl-meta2.tmp") == 0 &&
+            stat("/musl-meta2.tmp", &mst) == 0 && mst.st_size == 4 &&
+            (mst.st_mode & 0777) == 0640) {
+            errno = 0;
+            meta_ok = stat("/musl-meta.tmp", &mst) == -1 && errno == ENOENT;
+        }
+        close(mf);
+        unlink("/musl-meta2.tmp");
+    }
+
     // Identity, process groups, umask and resource limits through musl.
     int id_ok = 0;
     struct rlimit rl;
@@ -147,13 +166,14 @@ int main(int argc, char **argv) {
     }
 
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
-           "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d\n",
+           "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
+           "meta=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok);
+           trunc_ok, meta_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
-            wait_ok && id_ok && trunc_ok)
+            wait_ok && id_ok && trunc_ok && meta_ok)
         ? 0 : 2;
 }

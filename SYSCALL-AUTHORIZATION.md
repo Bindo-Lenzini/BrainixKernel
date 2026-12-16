@@ -115,8 +115,15 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 155 | `SYS_FSYNC` | A live BKFS or initrd descriptor | `sys_fsync`; BKFS writes go straight to the block device, so this only validates the descriptor and returns 0. Bad fd `EBADF`, pipes/sockets/console/directories `EINVAL` |
 | 156 | `SYS_FDATASYNC` | Same as `SYS_FSYNC` | `sys_fsync`; identical validation-only flush |
 | 157 | `SYS_SYNC` | No arguments | `0`; nothing is buffered in the kernel |
+| 158 | `SYS_RENAMEAT` | A writable BKFS source the caller owns; `newdirfd`/`olddirfd` are the root | `sys_renameat`; rewrites the inode name and replaces an existing target (same ownership rule as unlink). Missing source `ENOENT`, initrd `EROFS`, root target `EBUSY`, no ownership `EACCES` |
+| 159 | `SYS_RENAMEAT2` | Same as `SYS_RENAMEAT` | `sys_renameat2`; any flag other than 0 is `EINVAL` |
+| 160 | `SYS_FCHMOD` | A live BKFS descriptor the caller owns (or `CAP_FOWNER`) | `sys_fchmod`; sets the mode through `bkfs_chmod_inode_for`. Mode > `07777` `EINVAL`, bad fd `EBADF`, console/pipe/socket/directory `EINVAL`, initrd `EROFS`, not the owner `EACCES` |
+| 161 | `SYS_FCHMODAT` | A BKFS path the caller owns | `sys_fchmodat`; same rules by path; flags other than `AT_SYMLINK_NOFOLLOW` `EINVAL`, missing file `ENOENT` |
+| 162 | `SYS_FCHOWN` | A live BKFS descriptor | `sys_fchown`; changes UID/GID through `bkfs_chown_inode_for` (unprivileged only selects member groups), clearing the setuid/setgid bits |
+| 163 | `SYS_FCHOWNAT` | A BKFS path | `sys_fchownat`; the same ownership rules by path, `AT_SYMLINK_NOFOLLOW` accepted |
+| 164 | `SYS_UTIMENSAT` | An existing BKFS path or a descriptor with `AT_EMPTY_PATH` | `sys_utimensat`; BKFS stores no timestamps, so the request is validated and accepted without a change. Missing file `ENOENT`, root `EISDIR`, unreadable `times` `EFAULT`, unknown flags `EINVAL` |
 
-POSIX ABI syscalls 89–157 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–164 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are

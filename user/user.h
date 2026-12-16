@@ -275,6 +275,17 @@ long __bk_truncate(const char *path, int64_t length);
 long __bk_fsync(int fd);
 long __bk_fdatasync(int fd);
 long __bk_sync(void);
+long __bk_renameat(int olddirfd, const char *old_path, int newdirfd,
+                   const char *new_path);
+long __bk_renameat2(int olddirfd, const char *old_path, int newdirfd,
+                    const char *new_path, int flags);
+long __bk_fchmod(int fd, unsigned int mode);
+long __bk_fchmodat(int dirfd, const char *path, unsigned int mode, int flags);
+long __bk_fchown(int fd, unsigned int uid, unsigned int gid);
+long __bk_fchownat(int dirfd, const char *path, unsigned int uid,
+                   unsigned int gid, int flags);
+long __bk_utimensat(int dirfd, const char *path,
+                    const posix_timespec_t times[2], int flags);
 long __bk_wait4(int pid, int *status, int options, void *rusage);
 long __bk_waitid(int idtype, int id, posix_siginfo_t *info, int options);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
