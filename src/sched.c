@@ -185,13 +185,22 @@ void sched_mark_current_dead(uint64_t exit_code) {
 
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
     task_t *current = cpu->current;
+    uint64_t parent_id = 0;
     if (current && current->state != TASK_DEAD &&
         current->state != TASK_REAPED) {
         current->exit_code = exit_code;
         current->state = TASK_DEAD;
+        parent_id = current->parent_id;
         sched_reparent_children_unlocked(current->id);
     }
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+    // POSIX: a child's death posts SIGCHLD to its parent (default: ignored).
+#ifndef SCHED_HOST_TEST
+    if (parent_id != 0) signal_notify_child_exit(parent_id);
+#else
+    (void)parent_id;
+#endif
 
 #ifndef SCHED_HOST_TEST
     // Stage 4: a dying task may be a managed service. Revoke its CSpace
@@ -566,3 +575,12 @@ task_t *sched_current(void) {
 }
 
 task_t *sched_first(void) { return g_head; }
+
+int sched_with_task(uint64_t id, int (*fn)(task_t *, void *), void *ctx) {
+    if (!fn || id == 0) return 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *t = find_task_unlocked(id);
+    int result = t ? fn(t, ctx) : 0;
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+    return result;
+}

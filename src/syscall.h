@@ -115,6 +115,11 @@
 #define SYS_MMAP              99
 #define SYS_MUNMAP            100
 #define SYS_MPROTECT          101
+// POSIX signals (Roadmap 2.0 item 3).
+#define SYS_RT_SIGACTION      102
+#define SYS_RT_SIGPROCMASK    103
+#define SYS_KILL              104
+#define SYS_RT_SIGRETURN      105
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

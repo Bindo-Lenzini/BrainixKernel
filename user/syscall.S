@@ -89,6 +89,10 @@
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
+.global __bk_rt_sigaction
+.global __bk_rt_sigprocmask
+.global __bk_kill
+.global __bk_sigreturn_trampoline
 
 write_backend:
     mov x8, #0
@@ -549,3 +553,27 @@ __bk_mprotect:
     mov x8, #101
     svc #0
     ret
+
+__bk_rt_sigaction:
+    mov x8, #102
+    svc #0
+    ret
+
+__bk_rt_sigprocmask:
+    mov x8, #103
+    svc #0
+    ret
+
+__bk_kill:
+    mov x8, #104
+    svc #0
+    ret
+
+// The kernel enters a handler with LR pointing here and SP at the signal
+// frame. Pass the frame pointer in x0 so SYS_RT_SIGRETURN can restore the
+// interrupted context.
+__bk_sigreturn_trampoline:
+    mov x0, sp
+    mov x8, #105
+    svc #0
+    brk #0

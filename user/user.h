@@ -74,6 +74,10 @@
 #define SYS_MMAP           99
 #define SYS_MUNMAP         100
 #define SYS_MPROTECT       101
+#define SYS_RT_SIGACTION   102
+#define SYS_RT_SIGPROCMASK 103
+#define SYS_KILL           104
+#define SYS_RT_SIGRETURN   105
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -211,6 +215,14 @@ long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
                long offset);
 long __bk_munmap(void *addr, unsigned long len);
 long __bk_mprotect(void *addr, unsigned long len, int prot);
+long __bk_rt_sigaction(int signo, const posix_sigaction_t *act,
+                       posix_sigaction_t *old, unsigned long sigsetsize);
+long __bk_rt_sigprocmask(int how, const posix_sigset_t *set,
+                         posix_sigset_t *old, unsigned long sigsetsize);
+long __bk_kill(long pid, int signo);
+// User-space sigreturn trampoline (assembly): handler returns into it, it
+// issues SYS_RT_SIGRETURN with the signal frame pointer in x0.
+void __bk_sigreturn_trampoline(void);
 
 // Credentials (uid/gid) — inline stubs.
 static inline long __bk_syscall0(long nr) {

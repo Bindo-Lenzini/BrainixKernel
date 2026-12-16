@@ -8,6 +8,7 @@
 #include "cred.h"
 #include "ipc.h"
 #include "fp.h"
+#include "signal.h"
 
 #define TASK_NAME_MAX   16
 #define TASK_STACK_SIZE 8192
@@ -104,6 +105,8 @@ typedef struct task {
     uint64_t      sleep_deadline_ns;
     // Next free user VA in the anonymous mmap arena; 0 means uninitialized.
     uint64_t      mmap_base;
+    // POSIX signal handlers, masks, and pending set (Roadmap 2.0 item 3).
+    task_signal_t sig;
     task_fd_t     fds[TASK_MAX_FDS];
     struct cred  *cred;
     // Full SIMD/FP context (V0-V31 + FPCR + FPSR), FP_STATE_WORDS words. Only

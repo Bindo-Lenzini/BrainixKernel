@@ -25,6 +25,12 @@ void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,
              int64_t offset);
 int     munmap(void *addr, unsigned long len);
 int     mprotect(void *addr, unsigned long len, int prot);
+int     sigaction(int signo, const posix_sigaction_t *act,
+                  posix_sigaction_t *old);
+int     sigprocmask(int how, const posix_sigset_t *set, posix_sigset_t *old);
+int     kill(posix_pid_t pid, int signo);
+int     raise(int signo);
+void  (*signal(int signo, void (*handler)(int)))(int);
 
 // ---------- string.h ----------
 unsigned long strlen(const char *s);

@@ -1,58 +1,53 @@
 // BrainixKernel — signal.h
-// Минимальная POSIX-подобная реализация сигналов.
+// POSIX signal state and delivery (Roadmap 2.0 item 3).
 #ifndef BRAINIX_SIGNAL_H
 #define BRAINIX_SIGNAL_H
 
 #include <stdint.h>
-#include "task.h"
-#include "mmu.h"
+#include <posix_abi.h>
 
-#define NSIG 32
+#define SIGNAL_MAX POSIX_NSIG
 
-// Номера сигналов (совместимы с Linux там, где есть).
-#define SIGHUP     1
-#define SIGINT     2
-#define SIGQUIT    3
-#define SIGILL     4
-#define SIGABRT    6
-#define SIGFPE     8
-#define SIGKILL    9
-#define SIGUSR1    10
-#define SIGSEGV    11
-#define SIGUSR2    12
-#define SIGPIPE    13
-#define SIGALRM    14
-#define SIGTERM    15
-#define SIGCHLD    17
-#define SIGCONT    18
-#define SIGSTOP    19
+// Per-task signal state. Signal numbers are 1..31; bit 0 is unused.
+typedef struct {
+    uint64_t handler[SIGNAL_MAX];   // 0 = SIG_DFL, 1 = SIG_IGN, else user VA
+    uint64_t flags[SIGNAL_MAX];
+    uint64_t restorer[SIGNAL_MAX];  // user-space sigreturn trampoline
+    uint64_t mask[SIGNAL_MAX];      // extra signals blocked while running
+    uint64_t pending;               // signals posted but not yet delivered
+    uint64_t blocked;               // current blocked mask
+} task_signal_t;
 
-#define SIG_DFL ((sig_handler_t)0)
-#define SIG_IGN ((sig_handler_t)1)
+struct task;
 
-// Для sigprocmask.
-#define SIG_BLOCK   0
-#define SIG_UNBLOCK 1
-#define SIG_SETMASK 2
+void signal_task_init(task_signal_t *sig);
+void signal_task_fork(task_signal_t *dst, const task_signal_t *src);
+// exec resets caught handlers to SIG_DFL (ignored ones stay ignored) and
+// clears the pending/blocked sets, as POSIX requires for a fresh image.
+void signal_task_exec(task_signal_t *sig);
 
-// Фиксированный VA trampoline-страницы в каждом user-AS.
-// Ниже стека (стек: [0x7FFFB000, 0x7FFFF000)), вне зоны кода/heap.
-#define SIGTRAMP_VA  0x0000000007FFF000ULL
+// rt_sigaction / rt_sigprocmask helpers (validate and copy in/out).
+int signal_action_set(task_signal_t *sig, int signo,
+                      const posix_sigaction_t *act, posix_sigaction_t *old);
+int signal_mask_set(task_signal_t *sig, int how, uint64_t set,
+                    uint64_t *old_bits);
 
-#define USER_STACK_LIMIT (USER_STACK_TOP - USER_STACK_SIZE)
+// Post a signal with no permission check (kernel-generated signals).
+void signal_post(task_signal_t *sig, int signo);
+// kill(2): resolve the target, check credentials, post.
+int signal_send(uint64_t target_id, int signo);
+// Permission-only check for kill(pid, 0); returns 0 or -errno.
+int signal_probe(uint64_t target_id);
+// SIGCHLD to a parent when one of its children exits.
+void signal_notify_child_exit(uint64_t parent_id);
 
-// Магия сигнального фрейма (проверка в sigreturn).
-#define SIG_FRAME_MAGIC 0xB4A1D00D5A17CAFEULL
+// Deliver the lowest pending, unblocked signal by rewriting the EL0 exception
+// frame at `sp`. Returns the frame to restore; `*switched` is set when a fatal
+// default action made the current task die (the returned frame then belongs to
+// another task).
+uint64_t signal_deliver_frame(uint64_t sp, int *switched);
 
-struct sigaction {
-    sig_handler_t sa_handler;   // SIG_DFL / SIG_IGN / функция
-    uint64_t      sa_mask;      // маскируемые на время обработки
-};
-
-void     signal_init(void);                                  // один раз в kernel_main
-void     signal_map_tramp(uint64_t l0_pa, uint16_t asid);    // при create/fork/exec
-int      signal_send(task_t *t, int sig);                    // пометить pending
-uint64_t signal_deliver(uint64_t sp);                        // на пути в EL0
-task_t  *task_by_id(uint64_t id);                            // для SIGCHLD
+// SYS_RT_SIGRETURN: restore the context saved in the user frame pointer in x0.
+uint64_t signal_rt_sigreturn(uint64_t sp);
 
 #endif

@@ -1171,6 +1171,14 @@ uint64_t irq_handler(uint64_t sp) {
     }
     *GICC_EOIR = iar;
     dsb_sy();
+    // Deliver pending signals to a task returning to EL0. Doing this here (not
+    // only on syscall exit) means a compute-bound task still observes SIGKILL
+    // and other signals on the next timer tick.
+    if (!in_syscall && current && current == sched_current()) {
+        int switched = 0;
+        sp = signal_deliver_frame(sp, &switched);
+        if (switched) return sp;
+    }
     if (do_switch) return sched_yield_from_frame(sp);
     return sp;
 }

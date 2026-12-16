@@ -1,132 +1,351 @@
 // BrainixKernel — signal.c
-#include <stdint.h>
+// POSIX signal state, kill(2), and EL0 delivery (Roadmap 2.0 item 3).
+//
+// Delivery is frame-based: when a task is about to return to EL0, the kernel
+// rewrites its exception frame to enter the user handler with the interrupted
+// context saved in a small frame on the user stack. The handler returns through
+// a user-space trampoline that issues SYS_RT_SIGRETURN, which restores the
+// saved context and blocked mask.
 #include "signal.h"
+#include "task.h"
 #include "sched.h"
 #include "uaccess.h"
+#include "mmu.h"
+#include "cred.h"
 
-// ============================================================
-// Trampoline-страница (mini-vDSO).
-// EL0-код, в который «возвращается» signal handler:
-//   movz x8, #22      ; SYS_SIGRETURN
-//   svc  #0
-//   ; сюда не должны попасть; если попали — exit(127)
-//   movz x8, #1       ; SYS_EXIT
-//   movz x0, #127
-//   svc  #0
-//   b    .
-// ============================================================
+#define FRAME_ELR   (0x100 / 8)
+#define FRAME_SPSR  (0x108 / 8)
+#define FRAME_SP    (0x110 / 8)
 
-static uint8_t g_sigtramp_page[4096] __attribute__((aligned(4096)));
+typedef struct {
+    uint64_t x[31];    // x0..x30
+    uint64_t elr;      // interrupted PC
+    uint64_t spsr;     // interrupted PSTATE
+    uint64_t sp;       // interrupted user SP
+    uint64_t signo;
+    uint64_t oldmask;  // blocked mask to restore on sigreturn
+} signal_frame_t;
 
-void signal_init(void) {
-    uint32_t *p = (uint32_t *)g_sigtramp_page;
-    p[0] = 0xD28002C8;  // movz x8, #22
-    p[1] = 0xD4000001;  // svc  #0
-    p[2] = 0xD2800028;  // movz x8, #1
-    p[3] = 0xD2800FE0;  // movz x0, #127
-    p[4] = 0xD4000001;  // svc  #0
-    p[5] = 0x14000000;  // b .
-}
+_Static_assert(sizeof(signal_frame_t) == 0x120, "signal frame must be 0x120");
 
-void signal_map_tramp(uint64_t l0_pa, uint16_t asid) {
-    if (!l0_pa) return;
-    mmu_map_user_page(l0_pa, SIGTRAMP_VA, KVA_TO_PA(g_sigtramp_page), 1, asid);
-}
-
-// ============================================================
-// Ядро сигнальной логики.
-// ============================================================
-
-task_t *task_by_id(uint64_t id) {
-    task_t *head = sched_first();
-    if (!head) return 0;
-    task_t *p = head;
-    do {
-        if (p->id == id) return p;
-        p = p->next;
-    } while (p != head);
-    return 0;
-}
-
-int signal_send(task_t *t, int sig) {
-    if (!t) return -1;
-    if (sig <= 0 || sig >= NSIG) return -1;
-    if (t->state == TASK_DEAD || t->state == TASK_REAPED) return -1;
-    // Игнорируемые сигналы не копим (кроме неубиваемых).
-    if (t->sig_handler[sig] == SIG_IGN && sig != SIGKILL && sig != SIGSTOP)
-        return 0;
-    t->sig_pending |= (1ULL << sig);
-    return 0;
-}
-
-// Убийство по сигналу: конвенция Unix — exit code = 128 + sig.
-static uint64_t signal_terminate(uint64_t sp, int sig) {
-    task_t *t = sched_current();
-    if (t) {
-        t->exit_code = 128 + (uint64_t)sig;
-        t->state     = TASK_DEAD;
-        sched_reparent_children(t->id);
+void signal_task_init(task_signal_t *sig) {
+    if (!sig) return;
+    for (int i = 0; i < SIGNAL_MAX; i++) {
+        sig->handler[i] = 0;
+        sig->flags[i] = 0;
+        sig->restorer[i] = 0;
+        sig->mask[i] = 0;
     }
+    sig->pending = 0;
+    sig->blocked = 0;
+}
+
+void signal_task_fork(task_signal_t *dst, const task_signal_t *src) {
+    if (!dst) return;
+    if (!src) { signal_task_init(dst); return; }
+    for (int i = 0; i < SIGNAL_MAX; i++) {
+        dst->handler[i] = src->handler[i];
+        dst->flags[i] = src->flags[i];
+        dst->restorer[i] = src->restorer[i];
+        dst->mask[i] = src->mask[i];
+    }
+    // Handlers and the blocked mask are inherited; a fresh child has no
+    // pending signals of its own.
+    dst->pending = 0;
+    dst->blocked = src->blocked;
+}
+
+void signal_task_exec(task_signal_t *sig) {
+    if (!sig) return;
+    for (int i = 0; i < SIGNAL_MAX; i++) {
+        // Ignored signals stay ignored across exec; caught handlers reset.
+        sig->handler[i] = (sig->handler[i] == 1) ? 1 : 0;
+        sig->flags[i] = 0;
+        sig->restorer[i] = 0;
+        sig->mask[i] = 0;
+    }
+    sig->pending = 0;
+    sig->blocked = 0;
+}
+
+int signal_action_set(task_signal_t *sig, int signo,
+                      const posix_sigaction_t *act, posix_sigaction_t *old) {
+    if (!sig || !posix_signal_valid(signo)) return -POSIX_EINVAL;
+    if (signo == POSIX_SIGKILL || signo == POSIX_SIGSTOP)
+        return -POSIX_EINVAL;
+
+    if (old) {
+        old->handler = (void (*)(int))(uintptr_t)sig->handler[signo];
+        old->flags = sig->flags[signo];
+        old->restorer = (void (*)(void))(uintptr_t)sig->restorer[signo];
+        old->mask = sig->mask[signo];
+    }
+    if (!act) return 0;
+
+    uint64_t handler = (uint64_t)(uintptr_t)act->handler;
+    uint64_t restorer = (uint64_t)(uintptr_t)act->restorer;
+    if (handler > 1) {
+        if (handler < USER_CODE_BASE || handler >= USER_VA_LIMIT)
+            return -POSIX_EFAULT;
+        // A real handler must be able to return to user space through the
+        // sigreturn trampoline; reject an action that cannot.
+        if (restorer < USER_CODE_BASE || restorer >= USER_VA_LIMIT)
+            return -POSIX_EINVAL;
+    } else {
+        restorer = 0;
+    }
+
+    sig->handler[signo] = handler;
+    sig->flags[signo] = act->flags & ~((uint64_t)POSIX_SA_RESTART);
+    sig->restorer[signo] = restorer;
+    sig->mask[signo] = posix_sigset_sanitize(act->mask);
+    return 0;
+}
+
+int signal_mask_set(task_signal_t *sig, int how, uint64_t set,
+                    uint64_t *old_bits) {
+    if (!sig) return -POSIX_ESRCH;
+    if (how != POSIX_SIG_BLOCK && how != POSIX_SIG_UNBLOCK &&
+        how != POSIX_SIG_SETMASK)
+        return -POSIX_EINVAL;
+
+    uint64_t mask = posix_sigset_sanitize(set);
+    if (old_bits) *old_bits = sig->blocked;
+    switch (how) {
+    case POSIX_SIG_BLOCK:
+        sig->blocked = posix_sigset_sanitize(sig->blocked | mask);
+        break;
+    case POSIX_SIG_UNBLOCK:
+        sig->blocked &= ~mask;
+        break;
+    default:
+        sig->blocked = mask;
+        break;
+    }
+    return 0;
+}
+
+void signal_post(task_signal_t *sig, int signo) {
+    if (!sig || !posix_signal_valid(signo)) return;
+    __atomic_fetch_or(&sig->pending, 1ULL << signo, __ATOMIC_RELEASE);
+}
+
+typedef struct {
+    int blocked;
+} wake_ctx_t;
+
+static int post_child_exit_cb(task_t *t, void *v) {
+    wake_ctx_t *ctx = (wake_ctx_t *)v;
+    if (t->state == TASK_DEAD || t->state == TASK_REAPED) return 1;
+    signal_post(&t->sig, POSIX_SIGCHLD);
+    if (t->state == TASK_BLOCKED) ctx->blocked = 1;
+    return 1;
+}
+
+void signal_notify_child_exit(uint64_t parent_id) {
+    if (parent_id == 0) return;
+    wake_ctx_t ctx = { 0 };
+    (void)sched_with_task(parent_id, post_child_exit_cb, &ctx);
+    if (ctx.blocked) (void)sched_wake_blocked();
+}
+
+typedef struct {
+    task_t *sender;
+    int     signo;
+    int     result;
+    int     blocked;
+} send_ctx_t;
+
+static int signal_send_cb(task_t *t, void *v) {
+    send_ctx_t *ctx = (send_ctx_t *)v;
+    ctx->result = 0;
+    if (t->state == TASK_DEAD || t->state == TASK_REAPED) {
+        ctx->result = -POSIX_ESRCH;
+        return 1;
+    }
+    if (t != ctx->sender) {
+        if (!ctx->sender->cred || !t->cred) {
+            ctx->result = -POSIX_EPERM;
+            return 1;
+        }
+        if (ctx->sender->cred->euid != 0 &&
+            ctx->sender->cred->euid != t->cred->euid &&
+            !cred_has_cap(ctx->sender->cred, CAP_KILL)) {
+            ctx->result = -POSIX_EPERM;
+            return 1;
+        }
+    }
+    signal_post(&t->sig, ctx->signo);
+    if (t->state == TASK_BLOCKED) ctx->blocked = 1;
+    return 1;
+}
+
+int signal_send(uint64_t target_id, int signo) {
+    task_t *sender = sched_current();
+    if (!sender) return -POSIX_ESRCH;
+    if (!posix_signal_valid(signo)) return -POSIX_EINVAL;
+
+    send_ctx_t ctx = { sender, signo, -POSIX_ESRCH, 0 };
+    (void)sched_with_task(target_id, signal_send_cb, &ctx);
+    // A blocked task only observes the signal once it returns to EL0, so make
+    // it runnable now instead of waiting for its original wakeup.
+    if (ctx.blocked) (void)sched_wake_blocked();
+    return ctx.result;
+}
+
+static int signal_probe_cb(task_t *t, void *v) {
+    int *result = (int *)v;
+    task_t *sender = sched_current();
+    if (t->state == TASK_DEAD || t->state == TASK_REAPED) {
+        *result = -POSIX_ESRCH;
+        return 1;
+    }
+    if (t != sender) {
+        if (!sender || !sender->cred || !t->cred) {
+            *result = -POSIX_EPERM;
+            return 1;
+        }
+        if (sender->cred->euid != 0 &&
+            sender->cred->euid != t->cred->euid &&
+            !cred_has_cap(sender->cred, CAP_KILL)) {
+            *result = -POSIX_EPERM;
+            return 1;
+        }
+    }
+    *result = 0;
+    return 1;
+}
+
+int signal_probe(uint64_t target_id) {
+    if (!sched_current()) return -POSIX_ESRCH;
+    int result = -POSIX_ESRCH;
+    (void)sched_with_task(target_id, signal_probe_cb, &result);
+    return result;
+}
+
+static int signal_default_ignored(int signo) {
+    switch (signo) {
+    case POSIX_SIGCHLD:
+    case POSIX_SIGCONT:
+    case POSIX_SIGURG:
+    case POSIX_SIGWINCH:
+    case POSIX_SIGIO:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// Job-control stop signals are accepted but not acted on yet: there is no
+// stopped task state or process-group model, so they behave like SIG_IGN.
+static int signal_default_stops(int signo) {
+    switch (signo) {
+    case POSIX_SIGSTOP:
+    case POSIX_SIGTSTP:
+    case POSIX_SIGTTIN:
+    case POSIX_SIGTTOU:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static uint64_t signal_terminate(task_t *cur, int signo, uint64_t sp) {
+    cur->exit_code = (uint64_t)(128 + signo);
+    sched_mark_current_dead(cur->exit_code);
     return sched_yield_from_frame(sp);
 }
 
-// Доставка старшего незамаскированного pending-сигнала.
-// Вызывается на пути возврата в EL0 (из SVC-обработчика и из IRQ).
-// Может переключить задачу (действие по умолчанию = terminate).
-uint64_t signal_deliver(uint64_t sp) {
-    task_t *t = sched_current();
-    if (!t || !t->ttbr0_pa) return sp;                 // kernel-задачи — мимо
-    if (t->state == TASK_DEAD || t->state == TASK_REAPED) return sp;
+uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
+    if (switched) *switched = 0;
+    task_t *cur = sched_current();
+    if (!cur) return sp;
+
+    uint64_t *f = (uint64_t *)sp;
+    // Only frames returning to EL0 can take a user signal, and a nested IRQ
+    // during a syscall must leave delivery to the syscall-exit path.
+    if ((f[FRAME_SPSR] & 0xF) != 0) return sp;
+    if (cur->in_syscall) return sp;
 
     for (;;) {
-        uint64_t ready = t->sig_pending & ~t->sig_mask;
-        if (t->sig_pending & (1ULL << SIGKILL))        // SIGKILL не маскируется
-            ready |= (1ULL << SIGKILL);
-        if (!ready) return sp;
+        uint64_t deliverable = cur->sig.pending & ~cur->sig.blocked;
+        if (!deliverable) return sp;
 
-        int sig = __builtin_ctzll(ready);
-        t->sig_pending &= ~(1ULL << sig);
+        int signo = 1;
+        while (signo < SIGNAL_MAX &&
+               !(deliverable & (1ULL << signo))) signo++;
+        if (signo >= SIGNAL_MAX) return sp;
 
-        sig_handler_t h = t->sig_handler[sig];
-        if (h == SIG_IGN) continue;
-        if (h == SIG_DFL) {
-            if (sig == SIGCHLD || sig == SIGCONT || sig == SIGSTOP)
-                continue;                              // default: ignore
-            return signal_terminate(sp, sig);
+        uint64_t bit = 1ULL << signo;
+        cur->sig.pending &= ~bit;
+
+        uint64_t handler = cur->sig.handler[signo];
+        if (signo == POSIX_SIGKILL || signo == POSIX_SIGSTOP)
+            handler = 0;   // cannot be caught
+
+        if (handler == 1) continue;          // SIG_IGN
+        if (handler == 0) {
+            if (signal_default_ignored(signo)) continue;
+            if (signal_default_stops(signo)) continue;
+            if (switched) *switched = 1;
+            return signal_terminate(cur, signo, sp);
         }
 
-        // ---- Доставка: сигнальный фрейм на user-стеке ----
-        uint64_t *f = (uint64_t *)sp;
-        uint64_t sp_el0 = f[0x110 / 8];
+        // Build the user signal frame below the interrupted stack pointer.
+        uint64_t user_sp = f[FRAME_SP];
+        if (user_sp < sizeof(signal_frame_t))
+            return signal_terminate(cur, POSIX_SIGSEGV, sp);
+        uint64_t frame_va = (user_sp - sizeof(signal_frame_t)) & ~0xFULL;
 
-        // Лейаут фрейма в юзер-памяти (0x120 байт):
-        //   +0x00..+0xF7  x0..x30
-        //   +0xF8         elr (куда вернуться после handler'а)
-        //   +0x100        spsr
-        //   +0x108        saved sig_mask
-        //   +0x110        SIG_FRAME_MAGIC
-        uint64_t uf[36];
-        for (int i = 0; i <= 30; i++) uf[i] = f[i];    // x0..x30
-        uf[31] = f[0x100 / 8];                         // elr
-        uf[32] = f[0x108 / 8];                         // spsr
-        uf[33] = t->sig_mask;                          // saved mask
-        uf[34] = SIG_FRAME_MAGIC;
-        uf[35] = 0;
+        signal_frame_t sf;
+        for (int i = 0; i < 31; i++) sf.x[i] = f[i];
+        sf.elr = f[FRAME_ELR];
+        sf.spsr = f[FRAME_SPSR];
+        sf.sp = user_sp;
+        sf.signo = (uint64_t)signo;
+        sf.oldmask = cur->sig.blocked;
 
-        uint64_t nsp = (sp_el0 - 0x120) & ~0xFULL;
-        if (nsp < USER_STACK_LIMIT || nsp + 0x120 > USER_STACK_TOP)
-            return signal_terminate(sp, SIGSEGV);      // переполнение стека
+        if (copy_to_user((void *)(uintptr_t)frame_va, &sf, sizeof(sf)) < 0) {
+            if (switched) *switched = 1;
+            return signal_terminate(cur, POSIX_SIGSEGV, sp);
+        }
 
-        if (copy_to_user((void *)nsp, uf, 0x120) < 0)
-            return signal_terminate(sp, SIGSEGV);
+        uint64_t newmask = cur->sig.blocked | cur->sig.mask[signo];
+        if (!(cur->sig.flags[signo] & POSIX_SA_NODEFER)) newmask |= bit;
+        cur->sig.blocked = posix_sigset_sanitize(newmask);
+        if (cur->sig.flags[signo] & POSIX_SA_RESETHAND)
+            cur->sig.handler[signo] = 0;
 
-        f[0x110 / 8] = nsp;                // user SP → на наш фрейм
-        f[0x100 / 8] = SIGTRAMP_VA;        // ELR → trampoline
-        f[0x108 / 8] = SPSR_EL0T_UNMASKED; // SPSR → EL0
-        f[0x0F0 / 8] = SIGTRAMP_VA;        // x30 → trampoline (ret из handler'а)
-        f[0x000 / 8] = (uint64_t)sig;      // x0 = номер сигнала
-
-        t->sig_mask = t->sig_hmask[sig] | (1ULL << sig);
+        f[0] = (uint64_t)signo;                     // x0 = signal number
+        f[30] = cur->sig.restorer[signo];           // x30 = trampoline
+        f[FRAME_ELR] = handler;
+        f[FRAME_SPSR] = SPSR_EL0T_UNMASKED;
+        f[FRAME_SP] = frame_va;
         return sp;
     }
+}
+
+uint64_t signal_rt_sigreturn(uint64_t sp) {
+    task_t *cur = sched_current();
+    uint64_t *f = (uint64_t *)sp;
+    uint64_t frame_va = f[0];
+
+    signal_frame_t sf;
+    if (!cur ||
+        copy_from_user(&sf, (const void *)(uintptr_t)frame_va, sizeof(sf)) < 0 ||
+        sf.elr == 0 || sf.elr >= USER_VA_LIMIT ||
+        sf.sp >= USER_VA_LIMIT) {
+        if (cur) {
+            cur->exit_code = (uint64_t)(128 + POSIX_SIGSEGV);
+            sched_mark_current_dead(cur->exit_code);
+        }
+        return sched_yield_from_frame(sp);
+    }
+
+    for (int i = 0; i < 31; i++) f[i] = sf.x[i];
+    f[FRAME_ELR] = sf.elr;
+    f[FRAME_SPSR] = SPSR_EL0T_UNMASKED;
+    f[FRAME_SP] = sf.sp;
+    cur->sig.blocked = posix_sigset_sanitize(sf.oldmask);
+    return sp;
 }

@@ -1443,6 +1443,7 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     cur->asid     = new_asid;
     cur->heap_end = USER_HEAP_BASE;
     cur->mmap_base = 0;
+    signal_task_exec(&cur->sig);
     task_clear_service_roles(cur);
 
     mmu_switch_ttbr0(new_l0, new_asid);
@@ -2116,6 +2117,83 @@ static uint64_t sys_nanosleep(const posix_timespec_t *user_req,
     if (deadline == 0) return syscall_errno(POSIX_EOVERFLOW);
     cur->sleep_deadline_ns = deadline;
     return SYSCALL_NANOSLEEP_PENDING;
+}
+
+// ------------------------------------------------------------------
+// POSIX signals (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+static uint64_t sys_rt_sigaction(int signo,
+                                 const posix_sigaction_t *user_act,
+                                 posix_sigaction_t *user_old,
+                                 uint64_t sigsetsize) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (sigsetsize != sizeof(uint64_t)) return syscall_errno(POSIX_EINVAL);
+    if (!posix_signal_valid(signo)) return syscall_errno(POSIX_EINVAL);
+    if (signo == POSIX_SIGKILL || signo == POSIX_SIGSTOP)
+        return syscall_errno(POSIX_EINVAL);
+
+    posix_sigaction_t act;
+    const posix_sigaction_t *act_ptr = 0;
+    if (user_act) {
+        if (copy_from_user(&act, user_act, sizeof(act)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        act_ptr = &act;
+    }
+
+    posix_sigaction_t old;
+    int rc = signal_action_set(&cur->sig, signo, act_ptr, &old);
+    if (rc < 0) return syscall_errno(-rc);
+
+    if (user_old && copy_to_user(user_old, &old, sizeof(old)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static uint64_t sys_rt_sigprocmask(int how,
+                                   const posix_sigset_t *user_set,
+                                   posix_sigset_t *user_old,
+                                   uint64_t sigsetsize) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (sigsetsize != sizeof(uint64_t)) return syscall_errno(POSIX_EINVAL);
+
+    posix_sigset_t set;
+    set.bits = 0;
+    if (user_set) {
+        if (copy_from_user(&set, user_set, sizeof(set)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+
+    uint64_t old = 0;
+    int rc = signal_mask_set(&cur->sig, how, set.bits, &old);
+    if (rc < 0) return syscall_errno(-rc);
+
+    if (user_old) {
+        posix_sigset_t out;
+        out.bits = old;
+        if (copy_to_user(user_old, &out, sizeof(out)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+    return 0;
+}
+
+static uint64_t sys_kill(int64_t pid, int signo) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    // No process groups or broadcast targets yet.
+    if (pid <= 0) return syscall_errno(POSIX_EINVAL);
+
+    if (signo == 0) {
+        int rc = signal_probe((uint64_t)pid);
+        if (rc < 0) return syscall_errno(-rc);
+        return 0;
+    }
+    if (!posix_signal_valid(signo)) return syscall_errno(POSIX_EINVAL);
+
+    int rc = signal_send((uint64_t)pid, signo);
+    if (rc < 0) return syscall_errno(-rc);
+    return 0;
 }
 
 // Anonymous private mmap arena. Mappings live between USER_MMAP_BASE and
@@ -3139,6 +3217,14 @@ uint64_t syscall_dispatch(uint64_t sp) {
         ret = sys_munmap((void *)a0, a1);
     if (nr == SYS_MPROTECT)
         ret = sys_mprotect((void *)a0, a1, (int)a2);
+    if (nr == SYS_RT_SIGACTION)
+        ret = sys_rt_sigaction((int)a0, (const posix_sigaction_t *)a1,
+                               (posix_sigaction_t *)a2, a3);
+    if (nr == SYS_RT_SIGPROCMASK)
+        ret = sys_rt_sigprocmask((int)a0, (const posix_sigset_t *)a1,
+                                 (posix_sigset_t *)a2, a3);
+    if (nr == SYS_KILL)
+        ret = sys_kill((int64_t)a0, (int)a1);
 
     // nanosleep stores a per-task monotonic deadline and must block until the
     // timer IRQ advances it past that deadline; on wake the SVC is retried

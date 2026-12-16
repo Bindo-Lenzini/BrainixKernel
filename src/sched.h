@@ -23,6 +23,11 @@ uint64_t sched_block_retry(uint64_t sp);
 int sched_wake_sleepers(uint64_t now_ns);
 task_t *sched_current(void);
 task_t *sched_first(void);
+// Look up a task by id under the scheduler lock and run fn(task, ctx). Returns
+// fn's value, or 0 when the task does not exist. fn must not take sched_lock.
+int sched_with_task(uint64_t id, int (*fn)(task_t *, void *), void *ctx);
+// Look up a task by id under the scheduler lock. Returns NULL if absent.
+task_t *sched_find(uint64_t id);
 void jump_to_frame(uint64_t sp) __attribute__((noreturn));
 
 // Разбудить все TASK_BLOCKED → TASK_READY. Возвращает 1, если хотя бы одна

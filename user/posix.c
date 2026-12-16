@@ -111,3 +111,44 @@ int munmap(void *addr, unsigned long len) {
 int mprotect(void *addr, unsigned long len, int prot) {
     return posix_result(__bk_mprotect(addr, len, prot));
 }
+
+int sigaction(int signo, const posix_sigaction_t *act,
+              posix_sigaction_t *old) {
+    posix_sigaction_t kact;
+    const posix_sigaction_t *kp = 0;
+    if (act) {
+        kact = *act;
+        // Real handlers must return through the user-space sigreturn
+        // trampoline; the kernel rejects a caught signal without one.
+        if ((uintptr_t)act->handler > 1)
+            kact.restorer = __bk_sigreturn_trampoline;
+        kp = &kact;
+    }
+    return posix_result(__bk_rt_sigaction(signo, kp, old,
+                                          sizeof(uint64_t)));
+}
+
+int sigprocmask(int how, const posix_sigset_t *set, posix_sigset_t *old) {
+    return posix_result(__bk_rt_sigprocmask(how, set, old,
+                                            sizeof(uint64_t)));
+}
+
+int kill(posix_pid_t pid, int signo) {
+    return posix_result(__bk_kill((long)pid, signo));
+}
+
+int raise(int signo) {
+    return kill(getpid(), signo);
+}
+
+void (*signal(int signo, void (*handler)(int)))(int) {
+    posix_sigaction_t act;
+    posix_sigaction_t old;
+    act.handler = handler;
+    act.flags = 0;
+    act.restorer = __bk_sigreturn_trampoline;
+    act.mask = 0;
+    if (sigaction(signo, &act, &old) != 0)
+        return POSIX_SIG_ERR;
+    return old.handler;
+}

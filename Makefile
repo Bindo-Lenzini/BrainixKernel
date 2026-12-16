@@ -83,6 +83,7 @@ C_SOURCES := \
     $(SRC_DIR)/cpu.c \
     $(SRC_DIR)/sched.c \
     $(SRC_DIR)/smp.c \
+    $(SRC_DIR)/signal.c \
     $(SRC_DIR)/syscall.c \
     $(SRC_DIR)/pipe.c \
     $(SRC_DIR)/ipc.c \
@@ -168,7 +169,7 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/vfs_client.o \
     $(BUILD_DIR)/user/posix.o
 
-USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo ringdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash
+USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo ringdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash kill
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race ipc-ring-stress ipc-ring-fuzz smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \

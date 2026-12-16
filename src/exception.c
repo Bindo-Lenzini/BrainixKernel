@@ -136,9 +136,21 @@ uint64_t exception_sync_handler(uint64_t sp) {
             // the task (or idle task) that runs next.
             task_t *cur = sched_current();
             if (cur) cur->in_syscall = 1;
+            uint64_t *frame = (uint64_t *)sp;
+            // sigreturn must rewrite this exact exception frame, so it cannot
+            // go through the generic argument-only dispatcher.
+            if (frame[0x40 / 8] == SYS_RT_SIGRETURN) {
+                if (cur) cur->in_syscall = 0;
+                return signal_rt_sigreturn(sp);
+            }
             uint64_t r = syscall_dispatch(sp);
             if (cur && sched_current() == cur) {
                 cur->in_syscall = 0;
+                // Deliver any pending signal by rewriting the frame to enter
+                // the user handler (or terminate on a fatal default action).
+                int switched = 0;
+                r = signal_deliver_frame(sp, &switched);
+                if (switched) return r;
                 // A reschedule IPI may have been deferred while we were in the
                 // syscall (irq_handler set resched_pending). Now that the
                 // syscall has completed and no lock is held, honor it.

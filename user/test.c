@@ -103,6 +103,114 @@ static int run_posix_mmap_tests(void) {
     return failures;
 }
 
+// POSIX signals: handler install/invoke, masking, kill, SIGKILL termination and
+// SIGCHLD on child exit. Handlers only touch volatile counters.
+static volatile int g_sig_usr1;
+static volatile int g_sig_usr2;
+static volatile int g_sig_chld;
+
+static void sig_usr1_handler(int signo) {
+    if (signo == SIGUSR1) g_sig_usr1++;
+    else g_sig_usr1 += 100;
+}
+static void sig_usr2_handler(int signo) { (void)signo; g_sig_usr2++; }
+static void sig_chld_handler(int signo) { (void)signo; g_sig_chld++; }
+
+static int wait_child(int child) {
+    int status = IPC_EAGAIN;
+    while (status == IPC_EAGAIN) {
+        status = wait(child);
+        if (status == IPC_EAGAIN) yield();
+    }
+    return status;
+}
+
+static int run_posix_signal_tests(void) {
+    int failures = 0;
+    int ok = 1;
+
+    g_sig_usr1 = 0;
+    void (*prev)(int) = signal(SIGUSR1, sig_usr1_handler);
+    if (prev == SIG_ERR) ok = 0;
+    if (ok && raise(SIGUSR1) != 0) ok = 0;
+    if (ok && g_sig_usr1 != 1) ok = 0;
+    if (ok && kill(getpid(), SIGUSR1) != 0) ok = 0;
+    if (ok && g_sig_usr1 != 2) ok = 0;
+
+    // Handler must not run on signal()/sigaction() itself.
+    (void)signal(SIGUSR1, prev == SIG_ERR ? SIG_DFL : prev);
+    if (ok && g_sig_usr1 != 2) ok = 0;
+
+    // Blocked signals stay pending until the mask is cleared.
+    g_sig_usr2 = 0;
+    (void)signal(SIGUSR2, sig_usr2_handler);
+    posix_sigset_t set, oldset;
+    posix_sigset_empty(&set);
+    (void)posix_sigset_add(&set, SIGUSR2);
+    if (ok && sigprocmask(SIG_BLOCK, &set, &oldset) != 0) ok = 0;
+    if (ok && raise(SIGUSR2) != 0) ok = 0;
+    if (ok && g_sig_usr2 != 0) ok = 0;
+    if (ok && sigprocmask(SIG_UNBLOCK, &set, 0) != 0) ok = 0;
+    if (ok && g_sig_usr2 != 1) ok = 0;
+    if (ok && sigprocmask(SIG_SETMASK, &oldset, 0) != 0) ok = 0;
+    (void)signal(SIGUSR2, SIG_DFL);
+
+    // SIGKILL/SIGSTOP cannot be caught; bad targets/signals are rejected.
+    posix_sigaction_t sa;
+    sa.handler = sig_usr1_handler;
+    sa.flags = 0;
+    sa.restorer = 0;
+    sa.mask = 0;
+    errno = 0;
+    int kill_action = sigaction(SIGKILL, &sa, 0);
+    int kill_errno = errno;
+    errno = 0;
+    int bad_sig = kill(getpid(), 99);
+    int bad_sig_errno = errno;
+    errno = 0;
+    int bad_pid = kill(0, SIGUSR1);
+    int bad_pid_errno = errno;
+    if (ok && !(kill_action == -1 && kill_errno == EINVAL &&
+                bad_sig == -1 && bad_sig_errno == EINVAL &&
+                bad_pid == -1 && bad_pid_errno == EINVAL))
+        ok = 0;
+
+    // SIGCHLD is posted when a child exits.
+    g_sig_chld = 0;
+    (void)signal(SIGCHLD, sig_chld_handler);
+    int child = ok ? fork() : -1;
+    if (child == 0) exit(7);
+    if (child > 0) {
+        if (wait_child(child) != 7) ok = 0;
+        for (int i = 0; i < 2000 && g_sig_chld == 0; i++) yield();
+        if (g_sig_chld == 0) ok = 0;
+    } else {
+        ok = 0;
+    }
+    (void)signal(SIGCHLD, SIG_DFL);
+
+    // A fatal default action terminates the target with status 128+signo.
+    child = ok ? fork() : -1;
+    if (child == 0) {
+        for (int i = 0; i < 2000; i++) yield();
+        exit(0);
+    }
+    if (child > 0) {
+        if (kill(child, SIGKILL) != 0) ok = 0;
+        if (wait_child(child) != 128 + SIGKILL) ok = 0;
+    } else {
+        ok = 0;
+    }
+
+    if (ok) {
+        puts("[posix] signals: handler, mask, kill, SIGKILL and SIGCHLD");
+    } else {
+        puts("[posix] signals failed");
+        failures++;
+    }
+    return failures;
+}
+
 // Roadmap 2.0 item 3: POSIX/musl ABI foundation. Exercises the new syscalls
 // (getpid/getppid, uname, clock_gettime/res, getrandom, nanosleep), stat/fstat
 // and lseek over both the VFS proxy (initrd + BKFS backend) and direct paths,
@@ -403,6 +511,7 @@ int main(int argc, char **argv) {
 
     failures += run_posix_tests();
     failures += run_posix_mmap_tests();
+    failures += run_posix_signal_tests();
 
     if (console_stdio_requires_capability()) {
         puts("[console] stdin/stdout require the inherited IPC capability");

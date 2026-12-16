@@ -238,6 +238,108 @@ typedef struct {
 #define POSIX_MAP_NORESERVE 0x4000
 #define POSIX_MAP_FAILED    ((void *)(intptr_t)-1)
 
+// ---------------------------------------------------------------------------
+// Signals (Linux generic AArch64 numbers, 1..31)
+// ---------------------------------------------------------------------------
+#define POSIX_SIGHUP     1
+#define POSIX_SIGINT     2
+#define POSIX_SIGQUIT    3
+#define POSIX_SIGILL     4
+#define POSIX_SIGTRAP    5
+#define POSIX_SIGABRT    6
+#define POSIX_SIGBUS     7
+#define POSIX_SIGFPE     8
+#define POSIX_SIGKILL    9
+#define POSIX_SIGUSR1   10
+#define POSIX_SIGSEGV   11
+#define POSIX_SIGUSR2   12
+#define POSIX_SIGPIPE   13
+#define POSIX_SIGALRM   14
+#define POSIX_SIGTERM   15
+#define POSIX_SIGSTKFLT 16
+#define POSIX_SIGCHLD   17
+#define POSIX_SIGCONT   18
+#define POSIX_SIGSTOP   19
+#define POSIX_SIGTSTP   20
+#define POSIX_SIGTTIN   21
+#define POSIX_SIGTTOU   22
+#define POSIX_SIGURG    23
+#define POSIX_SIGXCPU   24
+#define POSIX_SIGXFSZ   25
+#define POSIX_SIGVTALRM 26
+#define POSIX_SIGPROF   27
+#define POSIX_SIGWINCH  28
+#define POSIX_SIGIO     29
+#define POSIX_SIGPWR    30
+#define POSIX_SIGSYS    31
+#define POSIX_NSIG      32
+
+// Handler sentinels. A real handler is any other non-null user address.
+#define POSIX_SIG_DFL   ((void (*)(int))0)
+#define POSIX_SIG_IGN   ((void (*)(int))1)
+#define POSIX_SIG_ERR   ((void (*)(int))-1)
+
+#define POSIX_SA_NOCLDSTOP 0x00000001u
+#define POSIX_SA_NOCLDWAIT 0x00000002u
+#define POSIX_SA_SIGINFO   0x00000004u
+#define POSIX_SA_ONSTACK   0x08000000u
+#define POSIX_SA_RESTART   0x10000000u
+#define POSIX_SA_NODEFER   0x40000000u
+#define POSIX_SA_RESETHAND 0x80000000u
+
+#define POSIX_SIG_BLOCK   0
+#define POSIX_SIG_UNBLOCK 1
+#define POSIX_SIG_SETMASK 2
+
+// Kernel sigset ABI: 8-byte bit mask (bit N = signal N), matching the
+// `sigsetsize == 8` contract of rt_sigprocmask on Linux AArch64.
+typedef struct {
+    uint64_t bits;
+} posix_sigset_t;
+
+// Kernel sigaction ABI (musl k_sigaction layout): handler, flags, restorer,
+// then the 8-byte mask.
+typedef struct {
+    void    (*handler)(int);
+    uint64_t flags;
+    void    (*restorer)(void);
+    uint64_t mask;
+} posix_sigaction_t;
+
+static inline int posix_signal_valid(int sig) {
+    return sig >= 1 && sig < POSIX_NSIG;
+}
+
+static inline void posix_sigset_empty(posix_sigset_t *set) {
+    if (set) set->bits = 0;
+}
+
+static inline void posix_sigset_full(posix_sigset_t *set) {
+    if (set) set->bits = ~0ULL;
+}
+
+static inline int posix_sigset_add(posix_sigset_t *set, int sig) {
+    if (!set || !posix_signal_valid(sig)) return -POSIX_EINVAL;
+    set->bits |= 1ULL << sig;
+    return 0;
+}
+
+static inline int posix_sigset_del(posix_sigset_t *set, int sig) {
+    if (!set || !posix_signal_valid(sig)) return -POSIX_EINVAL;
+    set->bits &= ~(1ULL << sig);
+    return 0;
+}
+
+static inline int posix_sigset_member(const posix_sigset_t *set, int sig) {
+    if (!set || !posix_signal_valid(sig)) return 0;
+    return (set->bits & (1ULL << sig)) != 0;
+}
+
+// SIGKILL/SIGSTOP can never be blocked.
+static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
+    return bits & ~((1ULL << POSIX_SIGKILL) | (1ULL << POSIX_SIGSTOP));
+}
+
 // Standard unprefixed POSIX/musl names (safe against already-included system
 // headers: the values are identical on Linux/musl).
 #ifndef CLOCK_REALTIME
@@ -294,6 +396,53 @@ typedef struct {
 #define MAP_ANON      POSIX_MAP_ANONYMOUS
 #define MAP_NORESERVE POSIX_MAP_NORESERVE
 #define MAP_FAILED    POSIX_MAP_FAILED
+#endif
+#ifndef SIGHUP
+#define SIGHUP    POSIX_SIGHUP
+#define SIGINT    POSIX_SIGINT
+#define SIGQUIT   POSIX_SIGQUIT
+#define SIGILL    POSIX_SIGILL
+#define SIGTRAP   POSIX_SIGTRAP
+#define SIGABRT   POSIX_SIGABRT
+#define SIGBUS    POSIX_SIGBUS
+#define SIGFPE    POSIX_SIGFPE
+#define SIGKILL   POSIX_SIGKILL
+#define SIGUSR1   POSIX_SIGUSR1
+#define SIGSEGV   POSIX_SIGSEGV
+#define SIGUSR2   POSIX_SIGUSR2
+#define SIGPIPE   POSIX_SIGPIPE
+#define SIGALRM   POSIX_SIGALRM
+#define SIGTERM   POSIX_SIGTERM
+#define SIGSTKFLT POSIX_SIGSTKFLT
+#define SIGCHLD   POSIX_SIGCHLD
+#define SIGCONT   POSIX_SIGCONT
+#define SIGSTOP   POSIX_SIGSTOP
+#define SIGTSTP   POSIX_SIGTSTP
+#define SIGTTIN   POSIX_SIGTTIN
+#define SIGTTOU   POSIX_SIGTTOU
+#define SIGURG    POSIX_SIGURG
+#define SIGXCPU   POSIX_SIGXCPU
+#define SIGXFSZ   POSIX_SIGXFSZ
+#define SIGVTALRM POSIX_SIGVTALRM
+#define SIGPROF   POSIX_SIGPROF
+#define SIGWINCH  POSIX_SIGWINCH
+#define SIGIO     POSIX_SIGIO
+#define SIGPWR    POSIX_SIGPWR
+#define SIGSYS    POSIX_SIGSYS
+#define NSIG      POSIX_NSIG
+#define SIG_DFL   POSIX_SIG_DFL
+#define SIG_IGN   POSIX_SIG_IGN
+#define SIG_ERR   POSIX_SIG_ERR
+#define SA_NOCLDSTOP POSIX_SA_NOCLDSTOP
+#define SA_NOCLDWAIT POSIX_SA_NOCLDWAIT
+#define SA_SIGINFO   POSIX_SA_SIGINFO
+#define SA_ONSTACK   POSIX_SA_ONSTACK
+#define SA_RESTART   POSIX_SA_RESTART
+#define SA_NODEFER   POSIX_SA_NODEFER
+#define SA_RESETHAND POSIX_SA_RESETHAND
+#define SIG_BLOCK    POSIX_SIG_BLOCK
+#define SIG_UNBLOCK  POSIX_SIG_UNBLOCK
+#define SIG_SETMASK  POSIX_SIG_SETMASK
 #endif
 
 // ---------------------------------------------------------------------------

@@ -62,14 +62,21 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 99 | `SYS_MMAP` | Current address space; page-aligned hint; length rounded to pages; private+anonymous flags only | `sys_mmap`; arena is bounded to `[USER_MMAP_BASE, USER_MMAP_MAX)` with a 1 MB guard below the stack. Rejects `MAP_SHARED`/`MAP_FIXED`/unknown flags, non-`MAP_PRIVATE|MAP_ANONYMOUS` requests, writable+executable protections (W^X), non-`-1` `fd`/non-zero offset (`ENODEV`), zero/overflowing lengths, and arena exhaustion (`ENOMEM`). Pages are freshly allocated and zeroed; no file/device mapping is possible through this call |
 | 100 | `SYS_MUNMAP` | Current address space; page-aligned range inside the mmap arena | `sys_munmap`; rejects null/unaligned addresses, zero or overflowing lengths, and ranges outside the arena (`EINVAL`). Unmapped holes are tolerated; the page tables and physical pages are released |
 | 101 | `SYS_MPROTECT` | Current address space; page-aligned range inside the mmap arena | `sys_mprotect`; validates range and protection (`PROT_NONE`/read/write/exec, W^X), breaks COW before granting write, and copies fork-shared read-only pages before write access so a child cannot modify the parent. Fails with `ENOMEM` if a page is absent, still COW-shared after the unshare attempt, or the protection change violates W^X bookkeeping. Device mappings are never in the arena, so `mprotect` cannot rewrite MMIO attributes |
+| 102 | `SYS_RT_SIGACTION` | Current task; `sigsetsize == 8`; user handler and restorer inside the user VA range | `sys_rt_sigaction`; `SIGKILL`/`SIGSTOP` rejected (`EINVAL`), invalid signal `EINVAL`, bad `act`/`oldact` pointers `EFAULT`, handler outside user space `EFAULT`, caught signal without a valid user restorer `EINVAL`. Only the calling task's own action table is modified |
+| 103 | `SYS_RT_SIGPROCMASK` | Current task; `sigsetsize == 8` | `sys_rt_sigprocmask`; `how` must be `SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK` (`EINVAL`), `SIGKILL`/`SIGSTOP` are force-cleared from any requested mask, bad `set`/`oldset` pointers `EFAULT`. Affects only the caller |
+| 104 | `SYS_KILL` | Target task exists and is not dead/reaped; sender is the target, the same effective uid, uid 0, or holds `CAP_KILL` | `sys_kill`; `pid <= 0` (no process groups/broadcast) `EINVAL`, invalid signal `EINVAL`, unknown target or permission failure `ESRCH`/`EPERM`. `kill(pid, 0)` is a permission-only probe. Posts to the target's pending set and wakes a blocked target. `SIGCHLD` is posted by the kernel when a child exits |
+| 105 | `SYS_RT_SIGRETURN` | Current task; frame pointer in `x0` must be readable user memory | `signal_rt_sigreturn`; validates the saved frame (readable via `copy_from_user`, non-zero `ELR`/`SP` below `USER_VA_LIMIT`), restores x0–x30/ELR/SP, forces `SPSR_EL0t`, and restores the saved blocked mask. A bad frame terminates the task with `SIGSEGV` instead of returning to a privileged state |
 
-POSIX ABI syscalls 89–101 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–105 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are
 subject to the same gate. The `mmap`/`munmap`/`mprotect` arena is entirely
 per-task and is not reachable by `brk`, device mappings, shared buffers, or IPC
-ring windows.
+ring windows. Signal delivery rewrites the EL0 exception frame in the kernel
+stack: the user frame is copied in/out with the uaccess helpers, the handler
+runs at EL0 with `SPSR_EL0t`, and `rt_sigreturn` cannot raise the privilege
+level because the saved `SPSR` is discarded.
 
 ## Confirmed gap closed in this audit
 

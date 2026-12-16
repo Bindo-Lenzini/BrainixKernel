@@ -265,6 +265,65 @@ static void test_mmap_helpers(void) {
           "NULL page round up output rejected");
 }
 
+static void test_signal_helpers(void) {
+    check(SIGHUP == 1 && SIGINT == 2 && SIGQUIT == 3 && SIGILL == 4 &&
+          SIGTRAP == 5 && SIGABRT == 6 && SIGBUS == 7 && SIGFPE == 8 &&
+          SIGKILL == 9 && SIGUSR1 == 10 && SIGSEGV == 11 && SIGUSR2 == 12 &&
+          SIGPIPE == 13 && SIGALRM == 14 && SIGTERM == 15 && SIGCHLD == 17 &&
+          SIGCONT == 18 && SIGSTOP == 19 && SIGTSTP == 20 && SIGWINCH == 28 &&
+          SIGSYS == 31 && NSIG == 32,
+          "Linux aarch64 signal numbers match");
+    check((uintptr_t)SIG_DFL == 0 && (uintptr_t)SIG_IGN == 1,
+          "SIG_DFL/SIG_IGN sentinels");
+    check(SA_NOCLDSTOP == 0x1 && SA_NOCLDWAIT == 0x2 && SA_SIGINFO == 0x4 &&
+          SA_ONSTACK == 0x08000000 && SA_RESTART == 0x10000000 &&
+          SA_NODEFER == 0x40000000 && SA_RESETHAND == 0x80000000,
+          "SA_* flag values match Linux AArch64");
+    check(SIG_BLOCK == 0 && SIG_UNBLOCK == 1 && SIG_SETMASK == 2,
+          "sigprocmask how values match");
+    check(sizeof(posix_sigset_t) == 8, "sigset is an 8-byte mask");
+    check(sizeof(posix_sigaction_t) == 32,
+          "kernel sigaction is 32 bytes");
+    check(offsetof(posix_sigaction_t, handler) == 0 &&
+          offsetof(posix_sigaction_t, flags) == 8 &&
+          offsetof(posix_sigaction_t, restorer) == 16 &&
+          offsetof(posix_sigaction_t, mask) == 24,
+          "kernel sigaction field offsets");
+
+    check(posix_signal_valid(1) && posix_signal_valid(SIGKILL) &&
+          posix_signal_valid(31) && !posix_signal_valid(0) &&
+          !posix_signal_valid(32) && !posix_signal_valid(-1),
+          "signal number validation");
+
+    posix_sigset_t set;
+    posix_sigset_empty(&set);
+    check(set.bits == 0, "empty sigset");
+    check(posix_sigset_add(&set, SIGUSR1) == 0 &&
+          posix_sigset_add(&set, SIGTERM) == 0 &&
+          posix_sigset_member(&set, SIGUSR1) &&
+          posix_sigset_member(&set, SIGTERM) &&
+          !posix_sigset_member(&set, SIGUSR2),
+          "sigset add/member");
+    check(posix_sigset_del(&set, SIGUSR1) == 0 &&
+          !posix_sigset_member(&set, SIGUSR1) &&
+          posix_sigset_member(&set, SIGTERM),
+          "sigset delete");
+    check(posix_sigset_add(&set, 0) == -POSIX_EINVAL &&
+          posix_sigset_add(&set, 32) == -POSIX_EINVAL &&
+          posix_sigset_del(&set, 32) == -POSIX_EINVAL &&
+          !posix_sigset_member(0, SIGUSR1),
+          "sigset rejects invalid signals");
+    posix_sigset_full(&set);
+    check(set.bits == ~0ULL, "full sigset");
+
+    uint64_t sanitized = posix_sigset_sanitize(~0ULL);
+    check(!(sanitized & (1ULL << SIGKILL)) &&
+          !(sanitized & (1ULL << SIGSTOP)) &&
+          (sanitized & (1ULL << SIGTERM)) &&
+          posix_sigset_sanitize(1ULL << SIGKILL) == 0,
+          "SIGKILL/SIGSTOP cannot be blocked");
+}
+
 static void test_stat_helpers(void) {
     posix_stat_t st;
     memset(&st, 0xAA, sizeof(st));
@@ -314,6 +373,7 @@ int main(void) {
     test_timespec();
     test_seek();
     test_mmap_helpers();
+    test_signal_helpers();
     test_stat_helpers();
     printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
     if (g_fail == 0) {

@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–101, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–105, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -102,20 +102,26 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
-- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–101
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–105
   (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
-  `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`)
+  `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`,
+  `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`)
   return negative POSIX errnos and have `errno`-translating wrappers in
   `user/posix.c`. `include/posix_abi.h` defines Linux/musl AArch64-compatible
   errno values, a 128-byte `struct stat` layout, `utsname`, `timespec`, clocks,
-  file modes, `PROT_*`/`MAP_*`, and pure conversion/validation helpers.
+  file modes, `PROT_*`/`MAP_*`, signals/`sigset_t`/`sigaction`, and pure
+  conversion/validation helpers.
   `nanosleep` blocks on a per-task monotonic deadline woken by the timer IRQ;
   VFS proxy descriptors support `lseek` and `fstat` through validated broker
   RPCs. `mmap` implements private anonymous mappings from a per-task arena with
   demand-zero pages, `munmap` frees them, and `mprotect` supports
   `PROT_NONE`/read-only/writable transitions (writable+executable is rejected by
   the kernel W^X invariant; fork COW and read-only pages are unshared before a
-  writable `mprotect`). Legacy syscalls keep their historical `-1`/`-2`
+  writable `mprotect`). Signals are delivered by rewriting the EL0 exception
+  frame to enter the user handler with the interrupted context saved on the user
+  stack; the handler returns through a user-space `sigreturn` trampoline, and
+  `kill` posts signals (with a same-uid/`CAP_KILL` check) including `SIGCHLD` on
+  child exit. Legacy syscalls keep their historical `-1`/`-2`
   sentinels (`EAGAIN` is now the POSIX value 11; the legacy channel sentinel is
   `IPC_EAGAIN`/`BK_EAGAIN`). Full musl integration remains in progress.
 - User tasks default to UID/GID `1000` and empty effective/permitted capability
@@ -250,6 +256,50 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — POSIX signals (Roadmap 2.0 item 3)
+
+Added the signal subsystem a shell or musl program needs: handlers, blocking,
+`kill`, `SIGCHLD`, and fatal default actions. Delivery is frame-based and stays
+entirely in the EL0 return path, so no signal work happens in interrupt
+contexts other than rewriting the frame the CPU is about to restore.
+
+- **Syscalls 102–105**: `SYS_RT_SIGACTION`, `SYS_RT_SIGPROCMASK`, `SYS_KILL`,
+  `SYS_RT_SIGRETURN` (negative-errno convention). `rt_sigaction` requires the
+  Linux AArch64 `sigsetsize == 8` and a valid user restorer for a caught signal;
+  `SIGKILL`/`SIGSTOP` cannot be caught or blocked. `kill(pid, 0)` performs a
+  permission-only probe.
+- **Per-task state** (`src/signal.h`, `task_t.sig`): handler/flags/restorer/mask
+  per signal, plus pending and blocked masks. `fork` inherits handlers and the
+  mask but not pending signals; `exec` resets caught handlers to `SIG_DFL`,
+  keeps ignored ones ignored, and clears pending/blocked.
+- **Delivery** (`src/signal.c`): the lowest pending, unblocked signal is
+  delivered by writing a 0x120-byte frame (x0–x30, ELR, SPSR, SP, signal
+  number, saved mask) below the interrupted user SP and redirecting the frame
+  to the handler with `x0 = signo` and `LR = restorer`. The handler returns
+  through the user-space `__bk_sigreturn_trampoline`, which issues
+  `SYS_RT_SIGRETURN`; the kernel validates the frame, restores registers,
+  forces `SPSR_EL0t`, and restores the blocked mask. Delivery runs on syscall
+  exit and on timer-IRQ return to EL0, so a compute-bound task still observes
+  `SIGKILL`.
+- **Semantics**: `SA_NODEFER`, `SA_RESETHAND`, and per-action masks are honored;
+  `SA_RESTART` is not (there is no `EINTR`/restart yet). Default actions
+  terminate (`128 + signo` exit status) except `SIGCHLD`/`SIGCONT`/`SIGURG`/
+  `SIGWINCH`/`SIGIO` (ignored) and the job-control stop signals (accepted but
+  not acted on, since there is no stopped state or process groups).
+  `kill` requires the same effective uid, `CAP_KILL`, or uid 0; a child's exit
+  posts `SIGCHLD` to its parent.
+- **User runtime**: `sigaction`, `sigprocmask`, `kill`, `raise`, and `signal`
+  wrappers in `user/posix.c` (the wrapper always installs the sigreturn
+  trampoline), `sigset_t`/`sigaction` constants and set helpers in
+  `include/posix_abi.h`, and a working `kill` utility in the image.
+- **Validation**: `tests/posix_abi_test.c` grew 14 signal ABI checks (87 total);
+  the guest suite installs a handler and verifies `raise`/`kill`, blocked-then-
+  unblocked delivery, `SIGKILL` rejection by `sigaction`, bad pid/signal errors,
+  `SIGCHLD` on child exit, and a `SIGKILL`ed child reaped with status 137.
+  `make host-test` passes 1314 checks (0 fail) and QEMU smoke passes
+  (`SMOKE_OK` ×3). Signals that interrupt blocking syscalls, `SA_SIGINFO`
+  siginfo payloads, alternate stacks, and job control remain follow-up work.
 
 ### 2026-12-16 — Anonymous `mmap`/`munmap`/`mprotect` (Roadmap 2.0 item 3, VM prerequisite)
 
@@ -1103,8 +1153,9 @@ snapshot; guest disk writes are not persisted to `disk.img`.
     receives, VirtIO queue validation, and an ASan/UBSan malformed-packet
     corpus.
   - POSIX/musl ABI: errno/constant values, `stat`/`utsname`/`timespec` layout
-    and offsets, clock/seek/getrandom helpers, `lseek` overflow/edge cases, and
-    `mmap` flag/protection/page-rounding validation
+    and offsets, clock/seek/getrandom helpers, `lseek` overflow/edge cases,
+    `mmap` flag/protection/page-rounding validation, and signal
+    numbers/flags/`sigset_t`/`sigaction` layout
     (`tests/posix_abi_test.c`, ASan/UBSan).
 - **`make smoke`** boots QEMU and checks console IPC, kernel self-tests,
   credentials and filesystem permissions, capability transfer and endpoint
@@ -1144,7 +1195,7 @@ certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
   groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
-  POSIX syscalls (89–101) report negative POSIX errnos, while legacy syscalls
+  POSIX syscalls (89–105) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
   source), `nanosleep` has no signal interruption/remaining-time report yet, and
@@ -1152,8 +1203,13 @@ certification.
   supports only private anonymous mappings (no file-backed/shared/demand-paged
   mappings yet) and `munmap` frees pages without reusing the VA range; there is
   no `mmap`-based dynamic linker or guard-page model beyond the fixed arena
-  bounds. Initrd remains read-only, has no per-file metadata beyond mode `0444`,
-  and treats `.elf` entries as executable based on their name.
+  bounds. Signals are delivered only when a task returns to EL0: a signal sent
+  to a task blocked inside a syscall wakes it but does not abort that syscall
+  (`EINTR`/`SA_RESTART` are not implemented), `SA_SIGINFO` handlers do not
+  receive a `siginfo_t`, alternate signal stacks and process groups are absent,
+  and job-control stop signals are accepted but ignored. Initrd remains
+  read-only, has no per-file metadata beyond mode `0444`, and treats `.elf`
+  entries as executable based on their name.
 - The kernel UI has a fixed unprivileged identity rather than login/session
   credentials. Low-level BKFS sector/inode APIs remain trusted kernel
   interfaces; UI code must use the credential-checked high-level operations.
@@ -1246,7 +1302,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–101, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`); full musl integration, file-backed mappings, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–105, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn` and `SIGCHLD`); full musl integration, file-backed mappings, `EINTR`, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

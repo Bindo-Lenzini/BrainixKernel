@@ -109,6 +109,7 @@ static task_t *alloc_task(const char *name,
     t->dev_irq_count = 0;
     t->sleep_deadline_ns = 0;
     t->mmap_base = 0;
+    signal_task_init(&t->sig);
     for (int fi = 0; fi < FP_STATE_WORDS; fi++) t->fp_state[fi] = 0;
     fds_init(t->fds);
 
@@ -628,6 +629,7 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->exit_code  = 0;
     child->heap_end   = parent->heap_end;
     child->mmap_base  = parent->mmap_base;
+    signal_task_fork(&child->sig, &parent->sig);
     child->to_window  = parent->to_window;
     child->console_server = 0; // Сбрасываем роли, наследовать их опасно
     child->vfs_backend = 0;
