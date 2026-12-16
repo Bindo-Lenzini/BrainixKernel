@@ -440,6 +440,51 @@ static void test_file_control(void) {
           "winsize layout");
 }
 
+static void test_iovec(void) {
+    posix_iovec_t iov[3];
+    char a[4] = {0};
+    char b[8] = {0};
+    char c[2] = {0};
+    size_t total = 123;
+    iov[0].iov_base = a;
+    iov[0].iov_len = 4;
+    iov[1].iov_base = b;
+    iov[1].iov_len = 8;
+    iov[2].iov_base = c;
+    iov[2].iov_len = 0;
+    check(posix_iovec_validate(iov, 3, &total) == 0 && total == 12,
+          "iovec total length sums the segments");
+    check(posix_iovec_validate(iov, 0, &total) == 0 && total == 0,
+          "empty vector is valid and transfers nothing");
+    check(posix_iovec_validate(iov, -1, &total) == -POSIX_EINVAL,
+          "negative iovcnt rejected");
+    check(posix_iovec_validate(iov, POSIX_IOV_MAX + 1, &total) ==
+              -POSIX_EINVAL,
+          "iovcnt above IOV_MAX rejected");
+    check(posix_iovec_validate(0, 1, &total) == -POSIX_EFAULT,
+          "null vector with segments rejected");
+    check(posix_iovec_validate(iov, 1, 0) == -POSIX_EINVAL,
+          "null total rejected");
+    iov[0].iov_len = (size_t)INT64_MAX;
+    iov[1].iov_len = 2;
+    check(posix_iovec_validate(iov, 2, &total) == -POSIX_EOVERFLOW,
+          "vector longer than SSIZE_MAX rejected");
+    check(sizeof(posix_iovec_t) == 16 &&
+          offsetof(posix_iovec_t, iov_base) == 0 &&
+          offsetof(posix_iovec_t, iov_len) == 8,
+          "iovec layout matches the AArch64 ABI");
+    check(POSIX_IOV_MAX == 1024, "IOV_MAX matches Linux UIO_MAXIOV");
+    check(posix_user_range_ok(POSIX_USER_CODE_BASE, 16) == 1 &&
+          posix_user_range_ok(POSIX_USER_CODE_BASE, 0) == 1,
+          "user range accepts in-range buffers and empty lengths");
+    check(posix_user_range_ok(0, 16) == 0 &&
+          posix_user_range_ok(POSIX_USER_CODE_BASE - 1, 16) == 0,
+          "user range rejects null and pre-base pointers");
+    check(posix_user_range_ok(POSIX_USER_VA_LIMIT - 8, 8) == 1 &&
+          posix_user_range_ok(POSIX_USER_VA_LIMIT - 8, 9) == 0,
+          "user range rejects buffers crossing the VA limit");
+}
+
 int main(void) {
     test_errno_and_constants();
     test_constants();
@@ -451,6 +496,7 @@ int main(void) {
     test_signal_helpers();
     test_stat_helpers();
     test_file_control();
+    test_iovec();
     printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
     if (g_fail == 0) {
         printf("POSIX_ABI_TEST_OK\n");

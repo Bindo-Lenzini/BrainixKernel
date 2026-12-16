@@ -595,6 +595,97 @@ static uint64_t sys_fd_restrict(int fd, uint64_t rights) {
 }
 
 // ------------------------------------------------------------------
+// readv / writev (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+
+// A descriptor is usable for I/O when it is a live slot, or one of the implicit
+// standard descriptors 0-2 (which have no slot but are answered by the console).
+static int fd_io_valid(int fd) {
+    if (fd < 0 || fd >= TASK_MAX_FDS) return 0;
+    if (fd < FD_BASE) return 1;
+    return fd_used(fd) != 0;
+}
+
+// [base, base+len) must stay inside the user VA range. Actual unmapped pages
+// are still caught by the per-segment copy helpers; this only turns an
+// obviously bogus iov_base into EFAULT instead of a generic I/O error.
+static int user_range_ok(uint64_t base, size_t len) {
+    return posix_user_range_ok(base, len);
+}
+
+// Fetch one iovec entry without wrapping the user address.
+static int iovec_fetch(const posix_iovec_t *user_iov, int index,
+                       posix_iovec_t *out) {
+    uint64_t base = (uint64_t)(uintptr_t)user_iov;
+    uint64_t off = (uint64_t)(unsigned)index * sizeof(posix_iovec_t);
+    if (!user_iov || off > UINT64_MAX - sizeof(posix_iovec_t) ||
+        base > UINT64_MAX - off - sizeof(posix_iovec_t))
+        return -POSIX_EFAULT;
+    if (copy_from_user(out, (const void *)(uintptr_t)(base + off),
+                       sizeof(*out)) < 0)
+        return -POSIX_EFAULT;
+    return 0;
+}
+
+// Translate a legacy read/write result into the POSIX errno space: the only
+// error the per-descriptor paths report distinctly is EAGAIN.
+static uint64_t iovec_error(uint64_t ret) {
+    return syscall_errno((int64_t)ret == IPC_EAGAIN ? POSIX_EAGAIN
+                                                    : POSIX_EIO);
+}
+
+static uint64_t sys_readv(int fd, const posix_iovec_t *user_iov, int iovcnt) {
+    size_t total = 0;
+    int valid = posix_iovec_validate(user_iov, iovcnt, &total);
+    if (valid < 0) return syscall_errno(-valid);
+    if (!fd_io_valid(fd)) return syscall_errno(POSIX_EBADF);
+
+    size_t done = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        posix_iovec_t seg;
+        int err = iovec_fetch(user_iov, i, &seg);
+        if (err < 0) return done ? done : syscall_errno(-err);
+        if (seg.iov_len == 0) continue;
+        if (!user_range_ok((uint64_t)(uintptr_t)seg.iov_base, seg.iov_len))
+            return done ? done : syscall_errno(POSIX_EFAULT);
+        uint64_t r = sys_read(fd, seg.iov_base, seg.iov_len);
+        if ((int64_t)r < 0) {
+            if (done) break;
+            return iovec_error(r);
+        }
+        done += (size_t)r;
+        // A short segment (EOF, console message boundary) ends the transfer.
+        if ((size_t)r < seg.iov_len) break;
+    }
+    return done;
+}
+
+static uint64_t sys_writev(int fd, const posix_iovec_t *user_iov, int iovcnt) {
+    size_t total = 0;
+    int valid = posix_iovec_validate(user_iov, iovcnt, &total);
+    if (valid < 0) return syscall_errno(-valid);
+    if (!fd_io_valid(fd)) return syscall_errno(POSIX_EBADF);
+
+    size_t done = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        posix_iovec_t seg;
+        int err = iovec_fetch(user_iov, i, &seg);
+        if (err < 0) return done ? done : syscall_errno(-err);
+        if (seg.iov_len == 0) continue;
+        if (!user_range_ok((uint64_t)(uintptr_t)seg.iov_base, seg.iov_len))
+            return done ? done : syscall_errno(POSIX_EFAULT);
+        uint64_t r = sys_write(fd, seg.iov_base, seg.iov_len);
+        if ((int64_t)r < 0) {
+            if (done) break;
+            return iovec_error(r);
+        }
+        done += (size_t)r;
+        if ((size_t)r < seg.iov_len) break;
+    }
+    return done;
+}
+
+// ------------------------------------------------------------------
 // fcntl / ioctl (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 
@@ -3568,6 +3659,10 @@ uint64_t syscall_dispatch(uint64_t sp) {
         ret = sys_kill((int64_t)a0, (int)a1);
     if (nr == SYS_FCNTL)  ret = sys_fcntl((int)a0, (int)a1, a2);
     if (nr == SYS_IOCTL)  ret = sys_ioctl((int)a0, a1, a2);
+    if (nr == SYS_READV)  ret = sys_readv((int)a0,
+                                          (const posix_iovec_t *)a1, (int)a2);
+    if (nr == SYS_WRITEV) ret = sys_writev((int)a0,
+                                           (const posix_iovec_t *)a1, (int)a2);
 
     // nanosleep/clock_nanosleep store a per-task monotonic deadline and must
     // block until the timer IRQ advances it past that deadline; on wake the
@@ -3588,14 +3683,19 @@ uint64_t syscall_dispatch(uint64_t sp) {
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||
                      nr == SYS_IPC_RECV_WAIT) &&
                     (int64_t)ret == IPC_EAGAIN;
-    int block_console_read = nr == SYS_READ && (int)a0 == 0 &&
-                             (int64_t)ret == IPC_EAGAIN &&
+    // readv/writev return the POSIX -EAGAIN for the same condition, and a
+    // retry re-issues the whole vector only when nothing was transferred.
+    int block_console_read = ((nr == SYS_READ && (int64_t)ret == IPC_EAGAIN) ||
+                              (nr == SYS_READV &&
+                               (int64_t)ret == -POSIX_EAGAIN)) &&
+                             (int)a0 == 0 &&
                              g_console_ipc_idx >= 0 && cur &&
                              !cur->console_server && !cur->to_window &&
                              !fd_nonblocking((int)a0);
-    int block_console_write = nr == SYS_WRITE &&
+    int block_console_write = ((nr == SYS_WRITE && (int64_t)ret == IPC_EAGAIN) ||
+                               (nr == SYS_WRITEV &&
+                                (int64_t)ret == -POSIX_EAGAIN)) &&
                               ((int)a0 == 1 || (int)a0 == 2) &&
-                              (int64_t)ret == IPC_EAGAIN &&
                               g_console_ipc_idx >= 0 && cur &&
                               !cur->to_window &&
                               !fd_used((int)a0) &&

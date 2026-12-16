@@ -786,6 +786,51 @@ static inline int posix_getrandom_flags_valid(unsigned int flags) {
     return (flags & ~POSIX_GRND_ALL) == 0;
 }
 
+// ---------------------------------------------------------------------------
+// readv/writev scatter-gather I/O
+// ---------------------------------------------------------------------------
+#define POSIX_IOV_MAX 1024
+
+typedef struct {
+    void  *iov_base;
+    size_t iov_len;
+} posix_iovec_t;
+
+// User address-space bounds (mirrors the kernel's USER_CODE_BASE/USER_VA_LIMIT).
+#define POSIX_USER_CODE_BASE 0x0000000000010000ULL
+#define POSIX_USER_VA_LIMIT  0x0000800000000000ULL
+
+// True when [base, base+len) can lie inside the user address space. This does
+// not prove the pages are mapped; it only rejects obviously bogus pointers.
+static inline int posix_user_range_ok(uint64_t base, size_t len) {
+    if (len == 0) return 1;
+    if (base < POSIX_USER_CODE_BASE || base >= POSIX_USER_VA_LIMIT) return 0;
+    return (uint64_t)len <= POSIX_USER_VA_LIMIT - base;
+}
+
+// Validate a scatter-gather vector before any data is transferred. Returns 0
+// on success (with *total set to the summed length), -EINVAL for a bad count
+// or a null `total`, -EFAULT for a null vector carrying segments, and
+// -EOVERFLOW when the summed length exceeds SSIZE_MAX.
+static inline int posix_iovec_validate(const posix_iovec_t *iov, int iovcnt,
+                                       size_t *total) {
+    if (!total) return -POSIX_EINVAL;
+    if (iovcnt < 0 || iovcnt > POSIX_IOV_MAX) return -POSIX_EINVAL;
+    if (iovcnt == 0) {
+        *total = 0;
+        return 0;
+    }
+    if (!iov) return -POSIX_EFAULT;
+    size_t sum = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if ((uint64_t)iov[i].iov_len > (uint64_t)INT64_MAX - sum)
+            return -POSIX_EOVERFLOW;
+        sum += iov[i].iov_len;
+    }
+    *total = sum;
+    return 0;
+}
+
 // Anonymous private mmap validation. Shared, fixed and file-backed mappings
 // are intentionally not supported by the first mmap increment.
 static inline int posix_mmap_flags_supported(int flags) {

@@ -805,6 +805,103 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // readv/writev: scatter-gather through the kernel syscalls (a pipe) and
+    // through the VFS broker (a proxy descriptor), plus argument validation.
+    unsigned rw_bad = 0;
+    int rw_pipe[2] = {-1, -1};
+    if (pipe(rw_pipe) != 0) {
+        rw_bad |= 1u << 0;
+    } else {
+        posix_iovec_t wv[3];
+        wv[0].iov_base = "scatter";
+        wv[0].iov_len = 7;
+        wv[1].iov_base = "-";
+        wv[1].iov_len = 1;
+        wv[2].iov_base = "gather";
+        wv[2].iov_len = 6;
+        if (writev(rw_pipe[1], wv, 3) != 14) rw_bad |= 1u << 1;
+        char seg_a[8];
+        char seg_b[16];
+        memset(seg_a, 0, sizeof(seg_a));
+        memset(seg_b, 0, sizeof(seg_b));
+        posix_iovec_t rv[2];
+        rv[0].iov_base = seg_a;
+        rv[0].iov_len = sizeof(seg_a);
+        rv[1].iov_base = seg_b;
+        rv[1].iov_len = sizeof(seg_b);
+        // The pipe holds 14 bytes: the 8-byte segment fills and the 16-byte one
+        // returns the remaining 6, so the short segment ends the vector.
+        if (readv(rw_pipe[0], rv, 2) != 14 ||
+            memcmp(seg_a, "scatter-", 8) != 0 ||
+            memcmp(seg_b, "gather", 6) != 0)
+            rw_bad |= 1u << 2;
+        errno = 0;
+        if (readv(rw_pipe[0], rv, 1) != -1 || errno != EAGAIN)
+            rw_bad |= 1u << 3;
+        close(rw_pipe[0]);
+        close(rw_pipe[1]);
+    }
+
+    int proxy_fd = vfs_open("readv-proxy.tmp", O_CREAT | O_RDWR);
+    if (proxy_fd < 0) {
+        rw_bad |= 1u << 4;
+    } else {
+        posix_iovec_t pw[2];
+        pw[0].iov_base = "01234567";
+        pw[0].iov_len = 8;
+        pw[1].iov_base = "89abcdef";
+        pw[1].iov_len = 8;
+        if (writev(proxy_fd, pw, 2) != 16) rw_bad |= 1u << 5;
+        char pa[9];
+        char pb[9];
+        memset(pa, 0, sizeof(pa));
+        memset(pb, 0, sizeof(pb));
+        posix_iovec_t pr[2];
+        pr[0].iov_base = pa;
+        pr[0].iov_len = 8;
+        pr[1].iov_base = pb;
+        pr[1].iov_len = 8;
+        if (lseek(proxy_fd, 0, SEEK_SET) != 0 ||
+            readv(proxy_fd, pr, 2) != 16 ||
+            memcmp(pa, "01234567", 8) != 0 ||
+            memcmp(pb, "89abcdef", 8) != 0)
+            rw_bad |= 1u << 6;
+
+        errno = 0;
+        if (readv(proxy_fd, pr, -1) != -1 || errno != EINVAL) rw_bad |= 1u << 7;
+        errno = 0;
+        if (writev(proxy_fd, pr, POSIX_IOV_MAX + 1) != -1 || errno != EINVAL)
+            rw_bad |= 1u << 8;
+        errno = 0;
+        if (writev(proxy_fd, 0, 1) != -1 || errno != EFAULT) rw_bad |= 1u << 9;
+        errno = 0;
+        if (writev(100, pw, 1) != -1 || errno != EBADF) rw_bad |= 1u << 10;
+        posix_iovec_t too_big[2];
+        too_big[0].iov_base = pa;
+        too_big[0].iov_len = (unsigned long)INT64_MAX;
+        too_big[1].iov_base = pa;
+        too_big[1].iov_len = 2;
+        errno = 0;
+        if (readv(proxy_fd, too_big, 2) != -1 || errno != EOVERFLOW)
+            rw_bad |= 1u << 11;
+        posix_iovec_t null_seg[1];
+        null_seg[0].iov_base = 0;
+        null_seg[0].iov_len = 4;
+        errno = 0;
+        if (writev(proxy_fd, null_seg, 1) != -1 || errno != EFAULT)
+            rw_bad |= 1u << 12;
+        // An empty vector transfers nothing and succeeds.
+        if (readv(proxy_fd, pr, 0) != 0 || writev(proxy_fd, pr, 0) != 0)
+            rw_bad |= 1u << 13;
+        close(proxy_fd);
+    }
+    if (rw_bad == 0) {
+        puts("[posix] readv/writev scatter-gather over pipes and VFS proxies");
+    } else {
+        printf("[posix] readv/writev failed: bad=0x%x\n", rw_bad);
+        failures++;
+    }
+
     return failures;
 }
 

@@ -25,6 +25,8 @@ int     clock_nanosleep(int clock_id, int flags,
                         posix_timespec_t *rem);
 int     fcntl(int fd, int cmd, ...);
 int     ioctl(int fd, unsigned long request, ...);
+long    readv(int fd, const posix_iovec_t *iov, int iovcnt);
+long    writev(int fd, const posix_iovec_t *iov, int iovcnt);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

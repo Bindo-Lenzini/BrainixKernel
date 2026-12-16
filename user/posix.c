@@ -102,6 +102,52 @@ int ioctl(int fd, unsigned long request, ...) {
     return posix_result(__bk_ioctl(fd, request, (unsigned long)arg));
 }
 
+// VFS proxy descriptors have no kernel fd, so readv/writev walk the vector in
+// userland and send each segment through the broker RPC in read()/write().
+static long iovec_via_vfs(int fd, const posix_iovec_t *iov, int iovcnt,
+                          int is_write) {
+    size_t done = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len == 0) continue;
+        if (!posix_user_range_ok((uint64_t)(uintptr_t)iov[i].iov_base,
+                                 iov[i].iov_len)) {
+            if (done != 0) break;
+            errno = EFAULT;
+            return -1;
+        }
+        long r = is_write ? write(fd, iov[i].iov_base, iov[i].iov_len)
+                          : read(fd, iov[i].iov_base, iov[i].iov_len);
+        if (r < 0) {
+            if (done != 0) break;
+            return -1;
+        }
+        done += (size_t)r;
+        if ((size_t)r < iov[i].iov_len) break;
+    }
+    return (long)done;
+}
+
+static long iovec_io(int fd, const posix_iovec_t *iov, int iovcnt, int is_write) {
+    size_t total = 0;
+    int valid = posix_iovec_validate(iov, iovcnt, &total);
+    if (valid < 0) {
+        errno = -valid;
+        return -1;
+    }
+    if (vfs_fd_control(fd, 0) >= 0)
+        return iovec_via_vfs(fd, iov, iovcnt, is_write);
+    return posix_result(is_write ? __bk_writev(fd, iov, iovcnt)
+                                 : __bk_readv(fd, iov, iovcnt));
+}
+
+long readv(int fd, const posix_iovec_t *iov, int iovcnt) {
+    return iovec_io(fd, iov, iovcnt, 0);
+}
+
+long writev(int fd, const posix_iovec_t *iov, int iovcnt) {
+    return iovec_io(fd, iov, iovcnt, 1);
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

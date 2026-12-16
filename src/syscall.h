@@ -125,6 +125,9 @@
 // fcntl/ioctl (Roadmap 2.0 item 3): descriptor flags, tty metadata.
 #define SYS_FCNTL             107
 #define SYS_IOCTL             108
+// readv/writev (Roadmap 2.0 item 3): scatter-gather I/O.
+#define SYS_READV             109
+#define SYS_WRITEV            110
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

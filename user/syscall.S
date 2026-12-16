@@ -89,6 +89,8 @@
 .global __bk_clock_nanosleep
 .global __bk_fcntl
 .global __bk_ioctl
+.global __bk_readv
+.global __bk_writev
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -554,6 +556,16 @@ __bk_fcntl:
 
 __bk_ioctl:
     mov x8, #108
+    svc #0
+    ret
+
+__bk_readv:
+    mov x8, #109
+    svc #0
+    ret
+
+__bk_writev:
+    mov x8, #110
     svc #0
     ret
 
