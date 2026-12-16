@@ -5,8 +5,10 @@
 // malloc, the errno-returning descriptor calls, the flat-root path layer,
 // directory enumeration (opendir/readdir/getdents64), unlink and poll.
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,12 +72,26 @@ int main(int argc, char **argv) {
         close(p[1]);
     }
 
+    // wait4()/waitid() through musl: with no children the call must fail with
+    // ECHILD (fork() itself still needs clone()).
+    int wait_ok = 0;
+    int status = 0;
+    errno = 0;
+    if (wait4(-1, &status, WNOHANG, 0) == -1 && errno == ECHILD) {
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        errno = 0;
+        wait_ok = waitid(P_ALL, 0, &si, WEXITED | WNOHANG) == -1 &&
+                  errno == ECHILD;
+    }
+
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
-           "dir=%d/%d unlink=%d/%d poll=%d\n",
+           "dir=%d/%d unlink=%d/%d poll=%d wait=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
-           entries, saw_hello, unlinked, gone, poll_ok);
+           entries, saw_hello, unlinked, gone, poll_ok, wait_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
-            entries >= 3 && saw_hello && unlinked && gone && poll_ok)
+            entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
+            wait_ok)
         ? 0 : 2;
 }

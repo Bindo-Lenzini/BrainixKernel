@@ -160,6 +160,10 @@
 #define SYS_UNLINKAT          134
 #define SYS_POLL              135
 #define SYS_PPOLL             136
+// Child-exit reporting for a stock libc: wait4() carries the encoded status,
+// waitid() the full SIGCHLD siginfo_t.
+#define SYS_WAIT4             137
+#define SYS_WAITID            138
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

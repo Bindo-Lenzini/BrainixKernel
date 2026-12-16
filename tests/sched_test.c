@@ -256,6 +256,37 @@ int main(void) {
                     !task_is_scheduled(&waiting_child),
                     "wait removes a dead child and destroys it outside the scheduler lock");
 
+    task_t peeked_child = {
+        .id = 21,
+        .state = TASK_DEAD,
+        .switched_out = 1,
+        .parent_id = init.id,
+        .exit_code = 5,
+        .exit_signal = 15,
+    };
+    sched_add(&peeked_child);
+    uint64_t peek_code = 0;
+    int peek_signal = 0;
+    uint64_t peek_id = 0;
+    uint32_t peek_uid = 0;
+    passed &= check(sched_peek_child_status(init.id, -1, &peek_code,
+                                            &peek_signal, &peek_id,
+                                            &peek_uid) == 1 &&
+                    peek_code == 5 && peek_signal == 15 && peek_id == 21 &&
+                    task_is_scheduled(&peeked_child),
+                    "waitid(WNOWAIT) reports a dead child without reaping it");
+    passed &= check(sched_wait_child_status(init.id, 21, &peek_code,
+                                            &peek_signal, &peek_id,
+                                            &peek_uid) == 1 &&
+                    peek_code == 5 && peek_signal == 15 &&
+                    !task_is_scheduled(&peeked_child),
+                    "wait reaps a peeked child on the next call");
+
+    uint64_t generation_before = sched_wait_generation();
+    sched_bump_wake_generation();
+    passed &= check(sched_wait_generation() != generation_before,
+                    "sched_bump_wake_generation advances the wake generation");
+
     pthread_t cpu_threads[2];
     if (pthread_create(&cpu_threads[0], 0, schedule_concurrently,
                        (void *)(uintptr_t)0) != 0) {

@@ -222,9 +222,23 @@ void sched_mark_current_dead(uint64_t exit_code) {
 
 int sched_wait_child(uint64_t parent_id, int64_t child_id,
                      uint64_t *out_exit_code) {
+    return sched_wait_child_status(parent_id, child_id, out_exit_code, 0, 0,
+                                   0);
+}
+
+// Shared walk over the caller's children. With `reap` set a dead child is
+// removed from the run queue, marked TASK_REAPED and returned for destruction;
+// without it the child stays reapable (waitid(WNOWAIT)).
+static int wait_child_common(uint64_t parent_id, int64_t child_id, int reap,
+                             uint64_t *out_exit_code, int *out_exit_signal,
+                             uint64_t *out_child_id, uint32_t *out_uid) {
     if (!out_exit_code) return -1;
 
     task_t *reaped = 0;
+    uint64_t exit_code = 0;
+    int exit_signal = 0;
+    uint64_t child = 0;
+    uint32_t uid = 0;
     int result = -1;
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
     if (g_head) {
@@ -234,16 +248,32 @@ int sched_wait_child(uint64_t parent_id, int64_t child_id,
                 (child_id == -1 || (uint64_t)child_id == p->id)) {
                 if (p->state == TASK_DEAD && p->switched_out &&
                     !task_is_current_unlocked(p) &&
-                    sched_remove_unlocked(p)) {
-                    p->state = TASK_REAPED;
-                    *out_exit_code = p->exit_code;
-                    sched_reparent_children_unlocked(p->id);
-                    reaped = p;
+                    (!reap || sched_remove_unlocked(p))) {
+                    exit_code = p->exit_code;
+                    exit_signal = p->exit_signal;
+                    child = p->id;
+                    uid = p->cred ? p->cred->euid : 0;
+                    if (reap) {
+                        p->state = TASK_REAPED;
+                        sched_reparent_children_unlocked(p->id);
+                        reaped = p;
+                    }
                     result = 1;
-                } else {
-                    result = 0;
+                    break;
                 }
-                break;
+                // A dead child whose CPU has not finished the context
+                // switch yet is not reapable (its kernel stack is still in
+                // use), but the caller must not sleep through the exit:
+                // bump the wake generation so a blocking wait retries until
+                // switched_out is published at the next scheduler entry.
+                if (p->state == TASK_DEAD)
+                    __atomic_add_fetch(&g_wake_generation, 1,
+                                       __ATOMIC_RELEASE);
+                // "any child" keeps scanning past live children so an exited
+                // child later in the list is still reported; an explicit pid
+                // is pending until that very child exits.
+                result = 0;
+                if (child_id != -1) break;
             }
             p = p->next;
         } while (p != g_head);
@@ -251,7 +281,27 @@ int sched_wait_child(uint64_t parent_id, int64_t child_id,
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
 
     if (reaped) task_destroy(reaped);
+    if (result == 1) {
+        *out_exit_code = exit_code;
+        if (out_exit_signal) *out_exit_signal = exit_signal;
+        if (out_child_id) *out_child_id = child;
+        if (out_uid) *out_uid = uid;
+    }
     return result;
+}
+
+int sched_wait_child_status(uint64_t parent_id, int64_t child_id,
+                            uint64_t *out_exit_code, int *out_exit_signal,
+                            uint64_t *out_child_id, uint32_t *out_uid) {
+    return wait_child_common(parent_id, child_id, 1, out_exit_code,
+                             out_exit_signal, out_child_id, out_uid);
+}
+
+int sched_peek_child_status(uint64_t parent_id, int64_t child_id,
+                            uint64_t *out_exit_code, int *out_exit_signal,
+                            uint64_t *out_child_id, uint32_t *out_uid) {
+    return wait_child_common(parent_id, child_id, 0, out_exit_code,
+                             out_exit_signal, out_child_id, out_uid);
 }
 
 static task_t *reap_dead_orphans_unlocked(task_t *exclude) {
@@ -506,6 +556,10 @@ int sched_wake_sleepers(uint64_t now_ns) {
     if (woke) smp_reschedule_others();
 #endif
     return woke;
+}
+
+void sched_bump_wake_generation(void) {
+    __atomic_add_fetch(&g_wake_generation, 1, __ATOMIC_RELEASE);
 }
 
 int sched_wake_blocked(void) {

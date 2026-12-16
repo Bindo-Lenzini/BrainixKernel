@@ -106,6 +106,8 @@
 .global __bk_unlinkat
 .global __bk_poll
 .global __bk_ppoll
+.global __bk_wait4
+.global __bk_waitid
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -656,6 +658,19 @@ __bk_poll:
 
 __bk_ppoll:
     mov x8, #136
+    svc #0
+    ret
+
+__bk_wait4:
+    mov x8, #137
+    svc #0
+    ret
+
+__bk_waitid:
+    // The kernel's waitid() also takes a rusage pointer as the fifth
+    // argument; this wrapper never requests it.
+    mov x4, #0
+    mov x8, #138
     svc #0
     ret
 

@@ -39,6 +39,8 @@ int     unlinkat(int dirfd, const char *path, int flags);
 int     poll(posix_pollfd_t *fds, unsigned long nfds, int timeout);
 int     ppoll(posix_pollfd_t *fds, unsigned long nfds,
               const posix_timespec_t *ts, const void *mask);
+posix_pid_t wait4(posix_pid_t pid, int *status, int options, void *rusage);
+int     waitid(int idtype, int id, posix_siginfo_t *info, int options);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

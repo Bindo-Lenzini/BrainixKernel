@@ -11,6 +11,18 @@ void sched_reparent_children(uint64_t parent_id);
 void sched_mark_current_dead(uint64_t exit_code);
 int sched_wait_child(uint64_t parent_id, int64_t child_id,
                      uint64_t *out_exit_code);
+// Like sched_wait_child(), but also reports how the child died and its id.
+// `out_exit_signal` is the terminating signal (0 for a normal exit),
+// `out_child_id` the reaped task id and `out_uid` its effective uid. Any out
+// pointer may be NULL. Returns 1 when a child was reaped, 0 when a matching
+// child exists but is still alive, and -1 when there is no such child.
+int sched_wait_child_status(uint64_t parent_id, int64_t child_id,
+                            uint64_t *out_exit_code, int *out_exit_signal,
+                            uint64_t *out_child_id, uint32_t *out_uid);
+// Same, but leaves the dead child reapable (waitid() with WNOWAIT).
+int sched_peek_child_status(uint64_t parent_id, int64_t child_id,
+                            uint64_t *out_exit_code, int *out_exit_signal,
+                            uint64_t *out_child_id, uint32_t *out_uid);
 void sched_start(void);
 int sched_init_idle_tasks(void);
 uint64_t sched_wait_generation(void);
@@ -33,5 +45,10 @@ void jump_to_frame(uint64_t sp) __attribute__((noreturn));
 // Разбудить все TASK_BLOCKED → TASK_READY. Возвращает 1, если хотя бы одна
 // задача стала READY (т.е. текущий CPU должен перепланировать), иначе 0.
 int sched_wake_blocked(void);
+// Bump the wake generation without making any blocked task runnable. A syscall
+// that decides to block after the event it waits for has already happened
+// (e.g. wait4 after a child exit) still observes the change and retries
+// instead of sleeping through it.
+void sched_bump_wake_generation(void);
 
 #endif

@@ -212,6 +212,15 @@ int ppoll(posix_pollfd_t *fds, unsigned long nfds,
     return posix_result(__bk_ppoll(fds, nfds, ts, mask));
 }
 
+posix_pid_t wait4(posix_pid_t pid, int *status, int options, void *rusage) {
+    return (posix_pid_t)posix_result(__bk_wait4((int)pid, status, options,
+                                                rusage));
+}
+
+int waitid(int idtype, int id, posix_siginfo_t *info, int options) {
+    return posix_result(__bk_waitid(idtype, id, info, options));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

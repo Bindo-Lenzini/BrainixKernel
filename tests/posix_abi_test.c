@@ -481,6 +481,21 @@ static void test_poll_and_dirents(void) {
           "dirent64 records are 8-byte aligned");
 }
 
+static void test_wait_and_rusage(void) {
+    check(WNOHANG == 1 && WUNTRACED == 2 && WSTOPPED == WUNTRACED &&
+          WEXITED == 4 && WCONTINUED == 8 && WNOWAIT == 0x01000000 &&
+          WNOTHREAD == 0x20000000 && WALL == 0x40000000,
+          "wait4() option bits match asm-generic");
+    check(P_ALL == 0 && P_PID == 1 && P_PGID == 2 && P_PIDFD == 3,
+          "waitid() id types");
+    check(sizeof(posix_rusage_t) == 144 &&
+          offsetof(posix_rusage_t, ru_utime_ns) == 8 &&
+          offsetof(posix_rusage_t, ru_stime_s) == 16 &&
+          offsetof(posix_rusage_t, ru_maxrss) == 32 &&
+          offsetof(posix_rusage_t, ru_nivcsw) == 136,
+          "struct rusage layout (two timevals + 14 counters)");
+}
+
 static void test_iovec(void) {
     posix_iovec_t iov[3];
     char a[4] = {0};
@@ -564,6 +579,7 @@ int main(void) {
     test_stat_helpers();
     test_file_control();
     test_poll_and_dirents();
+    test_wait_and_rusage();
     test_iovec();
     test_path_layer();
     test_startup_stack();

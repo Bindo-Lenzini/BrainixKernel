@@ -1294,6 +1294,87 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // wait4/waitid: the encoded wait status, WNOHANG, the SIGCHLD siginfo_t
+    // and signal termination.
+    unsigned wt_bad = 0;
+    int wc = fork();
+    if (wc == 0) exit(7);
+    if (wc < 0) {
+        wt_bad |= 1u << 0;
+    } else {
+        int wst = -1;
+        if (wait4(wc, &wst, 0, 0) != wc) wt_bad |= 1u << 1;
+        if (((wst >> 8) & 0xff) != 7) wt_bad |= 1u << 2;
+        errno = 0;
+        if (wait4(wc, &wst, 0, 0) != -1 || errno != ECHILD)
+            wt_bad |= 1u << 3;
+    }
+
+    int hp[2] = { -1, -1 };
+    if (pipe2(hp, 0) != 0) {
+        wt_bad |= 1u << 4;
+    } else {
+        int wc2 = fork();
+        if (wc2 == 0) {
+            close(hp[0]);
+            close(hp[1]);
+            posix_timespec_t nap = { 0, 50000000 };   // 50 ms
+            nanosleep(&nap, 0);
+            exit(3);
+        }
+        close(hp[0]);
+        close(hp[1]);
+        if (wc2 < 0) {
+            wt_bad |= 1u << 5;
+        } else {
+            int wst = 0x7f;
+            if (wait4(wc2, &wst, WNOHANG, 0) != 0 || wst != 0)
+                wt_bad |= 1u << 6;
+            wst = 0;
+            if (wait4(wc2, &wst, 0, 0) != wc2 || ((wst >> 8) & 0xff) != 3)
+                wt_bad |= 1u << 7;
+        }
+    }
+
+    int wc3 = fork();
+    if (wc3 == 0) exit(9);
+    if (wc3 < 0) {
+        wt_bad |= 1u << 8;
+    } else {
+        posix_siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        errno = 0;
+        if (waitid(P_PID, wc3, &si, WEXITED) != 0) {
+            wt_bad |= 1u << 9;
+        } else if (si.si_signo != SIGCHLD || si.si_code != CLD_EXITED ||
+                   si._sifields._chld.si_pid != wc3 ||
+                   si._sifields._chld.si_status != 9) {
+            wt_bad |= 1u << 10;
+        }
+    }
+
+    // A killed child is reported as WIFSIGNALED: the signal is in the low 7
+    // bits of the wait4() status.
+    int wc4 = fork();
+    if (wc4 == 0) {
+        for (;;) yield();
+    }
+    if (wc4 < 0) {
+        wt_bad |= 1u << 11;
+    } else {
+        if (kill(wc4, SIGTERM) != 0) wt_bad |= 1u << 12;
+        int wst = 0;
+        if (wait4(wc4, &wst, 0, 0) != wc4 || (wst & 0x7f) != SIGTERM)
+            wt_bad |= 1u << 13;
+    }
+
+    if (wt_bad == 0) {
+        puts("[posix] wait4/waitid report exit codes, signals and SIGCHLD info");
+    } else {
+        printf("[posix] wait4/waitid failed: bad=0x%x\n", wt_bad);
+        failures++;
+    }
+
     return failures;
 }
 

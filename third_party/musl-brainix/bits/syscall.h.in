@@ -102,7 +102,7 @@
 #define __NR_personality 999
 #define __NR_exit 1
 #define __NR_exit_group 117
-#define __NR_waitid 999
+#define __NR_waitid 138
 #define __NR_set_tid_address 119
 #define __NR_unshare 999
 #define __NR_futex 124
@@ -251,7 +251,7 @@
 #define __NR_perf_event_open 999
 #define __NR_accept4 999
 #define __NR_recvmmsg 999
-#define __NR_wait4 999
+#define __NR_wait4 137
 #define __NR_prlimit64 999
 #define __NR_fanotify_init 999
 #define __NR_fanotify_mark 999

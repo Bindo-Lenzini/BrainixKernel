@@ -2852,6 +2852,153 @@ static uint64_t sys_ppoll(posix_pollfd_t *user_fds, unsigned long nfds,
 }
 
 // ------------------------------------------------------------------
+// Child-exit reporting: wait4 / waitid
+// ------------------------------------------------------------------
+// Brainix has no process groups or session leaders, so pid 0 (the caller's
+// process group) and pid -1 both mean "any child"; pid < -1 names a group
+// that cannot exist (ECHILD). Stopped/continued children are never reported:
+// job control is not implemented yet, so WUNTRACED/WCONTINUED only widen the
+// accepted option set.
+static int64_t wait_target_child(int pid) {
+    if (pid > 0) return pid;
+    if (pid == 0 || pid == -1) return -1;
+    return -2;
+}
+
+// wait4() packs the exit status the way <sys/wait.h> macros unpack it: the
+// terminating signal in the low 7 bits, or the exit code in bits 8-15.
+static uint64_t wait_status_encode(uint64_t exit_code, int exit_signal) {
+    if (exit_signal != 0) return (uint64_t)(exit_signal & 0x7f);
+    return (exit_code & 0xff) << 8;
+}
+
+static uint64_t sys_wait4(int pid, int *user_status, int options,
+                          posix_rusage_t *user_rusage) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if ((options & ~(POSIX_WNOHANG | POSIX_WUNTRACED | POSIX_WCONTINUED)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+    if (user_status &&
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_status, sizeof(int)))
+        return syscall_errno(POSIX_EFAULT);
+    if (user_rusage &&
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_rusage,
+                             sizeof(posix_rusage_t)))
+        return syscall_errno(POSIX_EFAULT);
+
+    int64_t child_id = wait_target_child(pid);
+    if (child_id == -2) return syscall_errno(POSIX_ECHILD);
+
+    uint64_t exit_code = 0;
+    int exit_signal = 0;
+    uint64_t reaped_id = 0;
+    int r = sched_wait_child_status(cur->id, child_id, &exit_code,
+                                    &exit_signal, &reaped_id, 0);
+    if (r < 0) return syscall_errno(POSIX_ECHILD);
+    if (r == 0) {
+        if (options & POSIX_WNOHANG) {
+            int zero = 0;
+            if (user_status && copy_to_user(user_status, &zero, sizeof(zero)) < 0)
+                return syscall_errno(POSIX_EFAULT);
+            return 0;
+        }
+        // Block until a child exits and bumps the wake generation; the SVC is
+        // retried, so the reaped child is found on the next attempt.
+        cur->sleep_deadline_ns = 0;
+        return SYSCALL_NANOSLEEP_PENDING;
+    }
+
+    cur->sleep_deadline_ns = 0;
+    if (user_rusage) {
+        posix_rusage_t zero = { 0 };
+        if (copy_to_user(user_rusage, &zero, sizeof(zero)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+    int status = (int)wait_status_encode(exit_code, exit_signal);
+    if (user_status && copy_to_user(user_status, &status, sizeof(status)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return reaped_id;
+}
+
+static uint64_t sys_waitid(int idtype, int id, posix_siginfo_t *user_info,
+                           int options, posix_rusage_t *user_rusage) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if ((options & ~(POSIX_WEXITED | POSIX_WSTOPPED | POSIX_WCONTINUED |
+                     POSIX_WNOHANG | POSIX_WNOWAIT)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+    if ((options & (POSIX_WEXITED | POSIX_WSTOPPED | POSIX_WCONTINUED)) == 0)
+        return syscall_errno(POSIX_EINVAL);
+    if (user_info &&
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_info,
+                             sizeof(posix_siginfo_t)))
+        return syscall_errno(POSIX_EFAULT);
+    if (user_rusage &&
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_rusage,
+                             sizeof(posix_rusage_t)))
+        return syscall_errno(POSIX_EFAULT);
+
+    int64_t child_id;
+    if (idtype == POSIX_P_ALL) {
+        child_id = -1;
+    } else if (idtype == POSIX_P_PID) {
+        child_id = id > 0 ? id : -2;
+    } else if (idtype == POSIX_P_PGID || idtype == POSIX_P_PIDFD) {
+        // No process groups and no pidfds; the only group is the caller's own.
+        child_id = id <= 0 ? -1 : -2;
+    } else {
+        return syscall_errno(POSIX_EINVAL);
+    }
+    if (child_id == -2) return syscall_errno(POSIX_ECHILD);
+
+    int nohang = (options & POSIX_WNOHANG) != 0;
+    int nowait = (options & POSIX_WNOWAIT) != 0;
+    uint64_t exit_code = 0;
+    int exit_signal = 0;
+    uint64_t reaped_id = 0;
+    uint32_t child_uid = 0;
+    int r = nowait
+        ? sched_peek_child_status(cur->id, child_id, &exit_code, &exit_signal,
+                                  &reaped_id, &child_uid)
+        : sched_wait_child_status(cur->id, child_id, &exit_code, &exit_signal,
+                                  &reaped_id, &child_uid);
+    if (r < 0) return syscall_errno(POSIX_ECHILD);
+    if (r == 0) {
+        if (nohang) {
+            // POSIX: a successful WNOHANG call with no exited child zeroes the
+            // caller's siginfo_t.
+            if (user_info) {
+                posix_siginfo_t zero = { 0 };
+                if (copy_to_user(user_info, &zero, sizeof(zero)) < 0)
+                    return syscall_errno(POSIX_EFAULT);
+            }
+            return 0;
+        }
+        cur->sleep_deadline_ns = 0;
+        return SYSCALL_NANOSLEEP_PENDING;
+    }
+
+    cur->sleep_deadline_ns = 0;
+    if (user_rusage) {
+        posix_rusage_t zero = { 0 };
+        if (copy_to_user(user_rusage, &zero, sizeof(zero)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+    if (user_info) {
+        posix_siginfo_t info = { 0 };
+        info.si_signo = POSIX_SIGCHLD;
+        info.si_code = exit_signal != 0 ? POSIX_CLD_KILLED : POSIX_CLD_EXITED;
+        info._sifields._chld.si_pid = (int32_t)reaped_id;
+        info._sifields._chld.si_uid = child_uid;
+        info._sifields._chld.si_status =
+            exit_signal != 0 ? exit_signal : (int32_t)(exit_code & 0xff);
+        if (copy_to_user(user_info, &info, sizeof(info)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------
 // POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 // The legacy read/write/close return the bare -1 sentinel. A stock libc
@@ -4424,6 +4571,11 @@ uint64_t syscall_dispatch(uint64_t sp) {
                                          (unsigned long)a1,
                                          (const posix_timespec_t *)a2,
                                          (const void *)a3);
+    if (nr == SYS_WAIT4) ret = sys_wait4((int)a0, (int *)a1, (int)a2,
+                                         (posix_rusage_t *)a3);
+    if (nr == SYS_WAITID) ret = sys_waitid((int)a0, (int)a1,
+                                           (posix_siginfo_t *)a2, (int)a3,
+                                           (posix_rusage_t *)a4);
     if (nr == SYS_POSIX_READ)
         ret = sys_posix_read((int)a0, (void *)a1, (size_t)a2);
     if (nr == SYS_POSIX_WRITE)
@@ -4460,6 +4612,14 @@ uint64_t syscall_dispatch(uint64_t sp) {
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
         if (next_sp == sp && f[0x100 / 8] == saved_elr) {
             if (syscall_take_interrupt(cur, f, nr)) return sp;
+            if (nr == SYS_WAIT4 || nr == SYS_WAITID) {
+                // A child's exit raced the decision to block (it posted
+                // SIGCHLD, so the interrupt flag is set, but its default
+                // action is to be ignored). Re-run the syscall instead of
+                // reporting a spurious EINTR.
+                f[0x100 / 8] -= 4;
+                return sp;
+            }
             sleep_report_remaining(cur, f, nr);
             f[0] = syscall_errno(POSIX_EINTR);
             return sp;

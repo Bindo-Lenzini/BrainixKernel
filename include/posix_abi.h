@@ -412,6 +412,30 @@ typedef struct {
     uint64_t mask;
 } posix_sigaction_t;
 
+// Linux AArch64 `struct rusage`: two `timeval`s plus 14 long counters
+// (144 bytes). Brainix accounts no CPU time yet, so wait4()/waitid() only ever
+// zero it.
+typedef struct {
+    int64_t ru_utime_s;
+    int64_t ru_utime_ns;
+    int64_t ru_stime_s;
+    int64_t ru_stime_ns;
+    int64_t ru_maxrss;
+    int64_t ru_ixrss;
+    int64_t ru_idrss;
+    int64_t ru_isrss;
+    int64_t ru_minflt;
+    int64_t ru_majflt;
+    int64_t ru_nswap;
+    int64_t ru_inblock;
+    int64_t ru_oublock;
+    int64_t ru_msgsnd;
+    int64_t ru_msgrcv;
+    int64_t ru_nsignals;
+    int64_t ru_nvcsw;
+    int64_t ru_nivcsw;
+} posix_rusage_t;
+
 // Linux AArch64 `siginfo_t` (128 bytes). `si_code` values and the SIGCHLD
 // sub-codes match asm-generic; `_sifields` is padded to the full 112 bytes so
 // a musl program can read the kernel-filled structure directly.
@@ -423,6 +447,22 @@ typedef struct {
 #define POSIX_SI_ASYNCIO (-4)
 #define POSIX_SI_SIGIO   (-5)
 #define POSIX_SI_TKILL   (-6)
+
+// wait4()/waitid() options (asm-generic values, shared with aarch64).
+#define POSIX_WNOHANG     1
+#define POSIX_WUNTRACED   2
+#define POSIX_WSTOPPED    POSIX_WUNTRACED
+#define POSIX_WEXITED     4
+#define POSIX_WCONTINUED  8
+#define POSIX_WNOWAIT     0x01000000
+#define POSIX_WNOTHREAD   0x20000000
+#define POSIX_WALL        0x40000000
+
+// waitid() id types.
+#define POSIX_P_ALL       0
+#define POSIX_P_PID       1
+#define POSIX_P_PGID      2
+#define POSIX_P_PIDFD     3
 
 #define POSIX_CLD_EXITED   1
 #define POSIX_CLD_KILLED   2
@@ -736,6 +776,22 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 #endif
 #ifndef SI_TKILL
 #define SI_TKILL    POSIX_SI_TKILL
+#endif
+#ifndef WNOHANG
+#define WNOHANG     POSIX_WNOHANG
+#define WUNTRACED   POSIX_WUNTRACED
+#define WSTOPPED    POSIX_WSTOPPED
+#define WEXITED     POSIX_WEXITED
+#define WCONTINUED  POSIX_WCONTINUED
+#define WNOWAIT     POSIX_WNOWAIT
+#define WNOTHREAD   POSIX_WNOTHREAD
+#define WALL        POSIX_WALL
+#endif
+#ifndef P_ALL
+#define P_ALL       POSIX_P_ALL
+#define P_PID       POSIX_P_PID
+#define P_PGID      POSIX_P_PGID
+#define P_PIDFD     POSIX_P_PIDFD
 #endif
 #ifndef CLD_EXITED
 #define CLD_EXITED    POSIX_CLD_EXITED
