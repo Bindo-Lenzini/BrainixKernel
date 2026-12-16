@@ -154,6 +154,12 @@
 #define SYS_SCHED_GETPARAM    130
 #define SYS_RT_SIGQUEUEINFO   131
 #define SYS_FACCESSAT         132
+// Directory and readiness surface (Roadmap 2.0 item 3): the flat root as a
+// directory descriptor, entry enumeration, removal, and poll/ppoll.
+#define SYS_GETDENTS64        133
+#define SYS_UNLINKAT          134
+#define SYS_POLL              135
+#define SYS_PPOLL             136
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

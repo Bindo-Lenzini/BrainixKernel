@@ -85,6 +85,10 @@ static int bkfs_read_for_impl(const char *name, void *buf, uint32_t max,
 static int bkfs_delete_for_impl(const char *name, const struct cred *cred);
 static int bkfs_list_for_impl(int idx, char *name_out, uint32_t name_max,
                               uint32_t *size_out, const struct cred *cred);
+static int bkfs_list_entry_for_impl(int idx, char *name_out,
+                                    uint32_t name_max, uint32_t *size_out,
+                                    int *inode_out, uint32_t *mode_out,
+                                    const struct cred *cred);
 
 _Static_assert(sizeof(bkfs_inode_t) == 128, "BKFS v3 inode size");
 _Static_assert(sizeof(bkfs_inode_v2_t) == 128, "BKFS v2 inode size");
@@ -859,6 +863,16 @@ static int bkfs_list_impl(int idx, char *name_out, uint32_t name_max,
 
 static int bkfs_list_for_impl(int idx, char *name_out, uint32_t name_max,
                               uint32_t *size_out, const struct cred *cred) {
+    return bkfs_list_entry_for_impl(idx, name_out, name_max, size_out, 0, 0,
+                                    cred);
+}
+
+// Enumerate the idx-th inode visible to `cred`, optionally reporting its inode
+// number and permission bits (getdents64 needs both).
+static int bkfs_list_entry_for_impl(int idx, char *name_out,
+                                    uint32_t name_max, uint32_t *size_out,
+                                    int *inode_out, uint32_t *mode_out,
+                                    const struct cred *cred) {
     if (!g_ready || idx < 0 || !name_out || name_max == 0 || !cred) return 0;
     int visible = 0;
     for (uint32_t i = 0; i < BKFS_INODE_COUNT; i++) {
@@ -869,6 +883,8 @@ static int bkfs_list_for_impl(int idx, char *name_out, uint32_t name_max,
         if (visible++ != idx) continue;
         str_copy_n(name_out, p->name, (int)name_max);
         if (size_out) *size_out = p->size;
+        if (inode_out) *inode_out = (int)i;
+        if (mode_out) *mode_out = p->mode;
         return 1;
     }
     return 0;
@@ -1089,6 +1105,16 @@ int bkfs_list_for(int idx, char *name_out, uint32_t name_max,
                   uint32_t *size_out, const struct cred *cred) {
     spinlock_lock(&g_bkfs_lock);
     int result = bkfs_list_for_impl(idx, name_out, name_max, size_out, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_list_entry_for(int idx, char *name_out, uint32_t name_max,
+                        uint32_t *size_out, int *inode_out, uint32_t *mode_out,
+                        const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_list_entry_for_impl(idx, name_out, name_max, size_out,
+                                          inode_out, mode_out, cred);
     spinlock_unlock(&g_bkfs_lock);
     return result;
 }

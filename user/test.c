@@ -500,6 +500,12 @@ static int run_startup_tests(void) {
     return 1;
 }
 
+// Compare a NUL-terminated dirent name with a literal.
+static int name_equals(const char *name, const char *literal) {
+    while (*name && *literal && *name == *literal) { name++; literal++; }
+    return *name == 0 && *literal == 0;
+}
+
 static int run_posix_tests(void) {
     int failures = 0;
 
@@ -1031,9 +1037,15 @@ static int run_posix_tests(void) {
         errno = 0;
         if (openat(AT_FDCWD, 0, POSIX_O_RDONLY, 0) != -1 || errno != EFAULT)
             pl_bad |= 1u << 17;
+        // The flat root is the one directory: a read-only open yields a
+        // directory descriptor, while write access is EISDIR.
+        int root_fd = openat(AT_FDCWD, "/",
+                             POSIX_O_RDONLY | POSIX_O_DIRECTORY, 0);
+        if (root_fd < 3) pl_bad |= 1u << 18;
+        if (root_fd >= 0) close(root_fd);
         errno = 0;
-        if (openat(AT_FDCWD, "/", POSIX_O_RDONLY, 0) != -1 || errno != EISDIR)
-            pl_bad |= 1u << 18;
+        if (openat(AT_FDCWD, "/", POSIX_O_WRONLY, 0) != -1 || errno != EISDIR)
+            pl_bad |= 1u << 20;
         errno = 0;
         if (openat(AT_FDCWD, "openat-test.tmp", 0x40000000, 0) != -1 ||
             errno != EINVAL)
@@ -1130,6 +1142,155 @@ static int run_posix_tests(void) {
         puts("[posix] errno read/write/close, fstatat, dup3 and pipe2");
     } else {
         printf("[posix] posix fd syscalls failed: bad=0x%x\n", pd_bad);
+        failures++;
+    }
+
+    // Directory enumeration, unlinkat and poll/ppoll over the flat root.
+    unsigned dd_bad = 0;
+    int dir_fd = openat(AT_FDCWD, "/",
+                        POSIX_O_RDONLY | POSIX_O_DIRECTORY, 0);
+    if (dir_fd < 3) {
+        dd_bad |= 1u << 0;
+    } else {
+        if (fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode))
+            dd_bad |= 1u << 1;
+        char ent[512];
+        int total_entries = 0, saw_dot = 0, saw_hello = 0, saw_test = 0;
+        for (;;) {
+            int n = getdents64(dir_fd, ent, sizeof(ent));
+            if (n < 0) { dd_bad |= 1u << 2; break; }
+            if (n == 0) break;
+            int off = 0;
+            while (off < n) {
+                posix_dirent64_t *d =
+                    (posix_dirent64_t *)(void *)(ent + off);
+                if (d->d_reclen < 24 || off + d->d_reclen > n) {
+                    dd_bad |= 1u << 3;
+                    break;
+                }
+                if (name_equals(d->d_name, ".")) saw_dot = 1;
+                if (name_equals(d->d_name, "hello.txt")) saw_hello = 1;
+                if (name_equals(d->d_name, "test.elf")) saw_test = 1;
+                total_entries++;
+                off += d->d_reclen;
+            }
+            if (dd_bad & (1u << 3)) break;
+        }
+        if (!saw_dot || !saw_hello || !saw_test || total_entries < 4)
+            dd_bad |= 1u << 4;
+        char dir_byte[4];
+        if (__bk_posix_read(dir_fd, dir_byte, 1) != -EISDIR)
+            dd_bad |= 1u << 5;
+        close(dir_fd);
+    }
+
+    int ufd = openat(AT_FDCWD, "unlink-test.tmp",
+                     POSIX_O_CREAT | POSIX_O_RDWR, 0600);
+    if (ufd < 3) {
+        dd_bad |= 1u << 6;
+    } else {
+        close(ufd);
+        if (unlinkat(AT_FDCWD, "unlink-test.tmp", 0) != 0)
+            dd_bad |= 1u << 7;
+        errno = 0;
+        if (openat(AT_FDCWD, "unlink-test.tmp", POSIX_O_RDONLY, 0) != -1 ||
+            errno != ENOENT)
+            dd_bad |= 1u << 8;
+    }
+    errno = 0;
+    if (unlinkat(AT_FDCWD, "unlink-test.tmp", 0) != -1 || errno != ENOENT)
+        dd_bad |= 1u << 9;
+    errno = 0;
+    if (unlinkat(AT_FDCWD, "hello.txt", 0) != -1 || errno != EROFS)
+        dd_bad |= 1u << 10;
+    errno = 0;
+    if (unlinkat(AT_FDCWD, "/", 0) != -1 || errno != EISDIR)
+        dd_bad |= 1u << 11;
+    errno = 0;
+    if (unlinkat(1, "relative.tmp", 0) != -1 || errno != ENOTDIR)
+        dd_bad |= 1u << 12;
+
+    int pp[2] = { -1, -1 };
+    if (pipe2(pp, 0) != 0) {
+        dd_bad |= 1u << 13;
+    } else {
+        posix_pollfd_t pfds[2];
+        pfds[0].fd = pp[0];
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0x7f;
+        pfds[1].fd = pp[1];
+        pfds[1].events = POLLOUT;
+        pfds[1].revents = 0x7f;
+        if (poll(pfds, 2, 0) != 1 || pfds[0].revents != 0 ||
+            (pfds[1].revents & POLLOUT) == 0)
+            dd_bad |= 1u << 14;
+        if (write(pp[1], "p", 1) != 1) dd_bad |= 1u << 15;
+        if (poll(pfds, 2, 0) != 2 || (pfds[0].revents & POLLIN) == 0)
+            dd_bad |= 1u << 16;
+        posix_pollfd_t badfd;
+        badfd.fd = 100;
+        badfd.events = POLLIN;
+        badfd.revents = 0;
+        if (poll(&badfd, 1, 0) != 1 || badfd.revents != POLLNVAL)
+            dd_bad |= 1u << 17;
+        posix_timespec_t zero_ts = { 0, 0 };
+        if (ppoll(pfds, 2, &zero_ts, 0) != 2) dd_bad |= 1u << 18;
+
+        int tp[2] = { -1, -1 };
+        if (pipe2(tp, 0) != 0) {
+            dd_bad |= 1u << 21;
+        } else {
+            posix_pollfd_t rd;
+            rd.fd = tp[0];
+            rd.events = POLLIN;
+            rd.revents = 0;
+            posix_timespec_t ts = { 0, 20000000 };   // 20 ms
+            if (ppoll(&rd, 1, &ts, 0) != 0 || rd.revents != 0)
+                dd_bad |= 1u << 19;
+            close(tp[1]);
+            rd.revents = 0;
+            if (poll(&rd, 1, 0) != 1 ||
+                (rd.revents & (POLLIN | POLLHUP)) == 0)
+                dd_bad |= 1u << 20;
+            close(tp[0]);
+        }
+        // A blocking poll(-1) must be woken by a peer's write.
+        int bp[2] = { -1, -1 };
+        if (pipe2(bp, 0) != 0) {
+            dd_bad |= 1u << 22;
+        } else {
+            int child = fork();
+            if (child == 0) {
+                close(bp[0]);
+                write(bp[1], "w", 1);
+                close(bp[1]);
+                exit(0);
+            }
+            close(bp[1]);
+            if (child < 0) {
+                dd_bad |= 1u << 23;
+            } else {
+                posix_pollfd_t bpfd;
+                bpfd.fd = bp[0];
+                bpfd.events = POLLIN;
+                bpfd.revents = 0;
+                if (poll(&bpfd, 1, -1) != 1 ||
+                    (bpfd.revents & POLLIN) == 0)
+                    dd_bad |= 1u << 24;
+                char wb;
+                if (read(bp[0], &wb, 1) != 1 || wb != 'w')
+                    dd_bad |= 1u << 25;
+                wait_child(child);
+            }
+            close(bp[0]);
+        }
+        close(pp[0]);
+        close(pp[1]);
+    }
+    if (dd_bad == 0) {
+        puts("[posix] getdents64, unlinkat and poll/ppoll over the flat root");
+    } else {
+        printf("[posix] directory/poll syscalls failed: bad=0x%x\n", dd_bad);
         failures++;
     }
 

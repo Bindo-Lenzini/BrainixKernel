@@ -134,6 +134,23 @@ int pipe_peek(int idx, void *buf, uint32_t max) {
     return result;
 }
 
+int pipe_poll(int idx, int *readable, int *writable, int *eof) {
+    if (readable) *readable = 0;
+    if (writable) *writable = 0;
+    if (eof) *eof = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_pipe_lock);
+    int live = idx >= 0 && idx < PIPE_MAX && g_pipes[idx].used;
+    if (live) {
+        pipe_t *p = &g_pipes[idx];
+        uint32_t used = pipe_available(p);
+        if (readable) *readable = used != 0;
+        if (eof) *eof = used == 0 && p->writers == 0;
+        if (writable) *writable = p->readers != 0 && used < PIPE_BUF_SIZE;
+    }
+    spinlock_unlock_irqrestore(&g_pipe_lock, irq_state);
+    return live;
+}
+
 int pipe_consume(int idx, uint32_t len) {
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_pipe_lock);
     int result = pipe_consume_unlocked(idx, len);

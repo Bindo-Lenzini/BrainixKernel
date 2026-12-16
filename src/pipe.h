@@ -29,6 +29,12 @@ int  pipe_peek_ticket(int idx, void *buf, uint32_t max, uint64_t *ticket);
 int  pipe_consume_ticket(int idx, uint64_t ticket, uint32_t len);
 int  pipe_read(int idx, void *buf, uint32_t max);
 
+// poll(2) readiness without touching the ring: *readable is set when data is
+// buffered, *eof when the buffer is empty and every writer is gone, and
+// *writable when a reader is attached and the ring still has room. Returns 1
+// for a live pipe index and 0 for a dead one.
+int  pipe_poll(int idx, int *readable, int *writable, int *eof);
+
 // Пишет до len байт.
 //   > 0 — записано (может быть меньше len при переполнении)
 //   < 0 — нет читателей

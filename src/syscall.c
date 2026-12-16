@@ -347,6 +347,9 @@ static uint64_t sys_write(int fd, const void *user_buf, size_t len) {
             done += w;
             if ((uint32_t)w < chunk) break;   // pipe полон, отдаём что есть
         }
+        // Data (or EOF from a closed end) is a readiness transition for a
+        // task blocked in poll().
+        if (done != 0) sched_wake_blocked();
         return done;
     }
 
@@ -466,6 +469,7 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
         if (copy_to_user(user_buf, kbuf, (size_t)r) < 0) return (uint64_t)-1;
         if (!pipe_consume_ticket(f->pipe_idx, read_ticket, (uint32_t)r))
             return (uint64_t)-1;
+        sched_wake_blocked();   // a writer polled for room can retry
         return (uint64_t)r;
     }
 
@@ -639,6 +643,8 @@ static uint64_t sys_readv(int fd, const posix_iovec_t *user_iov, int iovcnt) {
     int valid = posix_iovec_validate(user_iov, iovcnt, &total);
     if (valid < 0) return syscall_errno(-valid);
     if (!fd_io_valid(fd)) return syscall_errno(POSIX_EBADF);
+    task_fd_t *df = fd_used(fd);
+    if (df && df->src == TFD_DIR) return syscall_errno(POSIX_EISDIR);
 
     size_t done = 0;
     for (int i = 0; i < iovcnt; i++) {
@@ -2306,6 +2312,18 @@ static uint64_t sys_getcwd(char *user_buf, size_t size) {
     return 2;
 }
 
+// Resolve the dirfd of a relative path in the flat namespace: AT_FDCWD and a
+// live directory descriptor (always the root) are accepted, any other live
+// descriptor is not a directory (ENOTDIR), and a dead one is EBADF.
+static int dirfd_relative_ok(int dirfd) {
+    if (dirfd == POSIX_AT_FDCWD) return 0;
+    if (dirfd >= 0 && dirfd < TASK_MAX_FDS) {
+        task_fd_t *d = fd_used(dirfd);
+        if (d && d->src == TFD_DIR) return 0;
+    }
+    return fd_io_valid(dirfd) ? -POSIX_ENOTDIR : -POSIX_EBADF;
+}
+
 static uint64_t access_check(task_t *cur, const char *name, int mode) {
     if (*name == 0) return 0;      // "/" always exists
 
@@ -2355,9 +2373,9 @@ static uint64_t sys_faccessat(int dirfd, const char *user_path, int mode,
     int rc = copy_user_path_errno(path, user_path, sizeof(path));
     if (rc < 0) return syscall_errno(-rc);
     if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
-    if (path[0] != '/' && dirfd != POSIX_AT_FDCWD) {
-        if (fd_io_valid(dirfd)) return syscall_errno(POSIX_ENOTDIR);
-        return syscall_errno(POSIX_EBADF);
+    if (path[0] != '/') {
+        int drc = dirfd_relative_ok(dirfd);
+        if (drc < 0) return syscall_errno(-drc);
     }
     const char *name = path;
     while (*name == '/') name++;
@@ -2391,7 +2409,8 @@ static uint64_t sys_openat(int dirfd, const char *user_path, int flags,
 
     const int accepted = POSIX_O_ACCMODE | POSIX_O_CREAT | POSIX_O_EXCL |
                          POSIX_O_TRUNC | POSIX_O_APPEND | POSIX_O_NONBLOCK |
-                         POSIX_O_CLOEXEC | POSIX_O_LARGEFILE;
+                         POSIX_O_CLOEXEC | POSIX_O_LARGEFILE |
+                         POSIX_O_DIRECTORY;
     if ((flags & ~accepted) != 0) return syscall_errno(POSIX_EINVAL);
     int create = (flags & POSIX_O_CREAT) != 0;
     int trunc = (flags & POSIX_O_TRUNC) != 0;
@@ -2407,13 +2426,33 @@ static uint64_t sys_openat(int dirfd, const char *user_path, int flags,
     int rc = copy_user_path_errno(path, user_path, sizeof(path));
     if (rc < 0) return syscall_errno(-rc);
     if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
-    if (path[0] != '/' && dirfd != POSIX_AT_FDCWD) {
-        if (fd_io_valid(dirfd)) return syscall_errno(POSIX_ENOTDIR);
-        return syscall_errno(POSIX_EBADF);
+    if (path[0] != '/') {
+        int drc = dirfd_relative_ok(dirfd);
+        if (drc < 0) return syscall_errno(-drc);
     }
     const char *name = path;
     while (*name == '/') name++;
-    if (*name == 0) return syscall_errno(POSIX_EISDIR);
+    if (*name == 0) {
+        // The flat namespace has exactly one directory: the root. Opening it
+        // read-only yields a directory descriptor that getdents64 enumerates;
+        // creating or writing a directory is EISDIR.
+        if (writable || create || trunc) return syscall_errno(POSIX_EISDIR);
+        int dfd = fd_alloc_slot();
+        if (dfd < 0) return syscall_errno(POSIX_EMFILE);
+        task_fd_t *dir = fd_slot(dfd);
+        dir->used        = 1;
+        dir->src         = TFD_DIR;
+        dir->flags       = legacy;
+        dir->offset      = 0;
+        dir->file        = 0;
+        dir->bkfs_inode  = -1;
+        dir->pipe_idx    = -1;
+        dir->file_rights = FD_RIGHT_READ;
+        fd_apply_open_flags(cur, dfd, flags);
+        task_fd_mint_token(cur, dfd);
+        return (uint64_t)dfd;
+    }
+    if (flags & POSIX_O_DIRECTORY) return syscall_errno(POSIX_ENOTDIR);
 
     int fd = fd_alloc_slot();
     if (fd < 0) return syscall_errno(POSIX_EMFILE);
@@ -2474,6 +2513,345 @@ static uint64_t sys_openat(int dirfd, const char *user_path, int flags,
 }
 
 // ------------------------------------------------------------------
+// Directory enumeration and removal (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+
+// Copy a kernel string into `dst` and return its length. Names are bounded by
+// the source buffers (initrd 32 bytes, BKFS 59 bytes).
+static size_t kstr_copy(char *dst, size_t cap, const char *src) {
+    size_t n = 0;
+    while (src[n] && n + 1 < cap) { dst[n] = src[n]; n++; }
+    if (cap) dst[n] = 0;
+    return n;
+}
+
+// getdents64(fd, buf, count): enumerate the flat root. The descriptor must be a
+// TFD_DIR (openat("/", O_RDONLY)) and its offset indexes "." and ".." followed
+// by the initrd files and then the BKFS inodes visible to the caller.
+static uint64_t sys_getdents64(int fd, void *user_buf, size_t count) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+    task_fd_t *f = fd_used(fd);
+    if (!f) return syscall_errno(POSIX_EBADF);
+    if (f->src != TFD_DIR) return syscall_errno(POSIX_ENOTDIR);
+    if (!(f->file_rights & FD_RIGHT_READ)) return syscall_errno(POSIX_EBADF);
+    if (!user_buf) return syscall_errno(POSIX_EFAULT);
+    if (count == 0) return syscall_errno(POSIX_EINVAL);
+    if (count > 2048) count = 2048;
+
+    // d_reclen is always a multiple of 8, so an aligned backing store keeps
+    // every linux_dirent64 record naturally aligned.
+    uint64_t out_align[2048 / 8];
+    uint8_t *out = (uint8_t *)out_align;
+    size_t used = 0;
+    int emitted = 0;
+    int index = (int)f->offset;
+    int initrd_files = initrd_count();
+
+    for (;;) {
+        char kname[64];
+        const char *name;
+        uint64_t ino;
+        uint8_t type = POSIX_DT_REG;
+        size_t name_len;
+
+        if (index == 0) {
+            kname[0] = '.'; kname[1] = 0;
+            ino = 1; type = POSIX_DT_DIR;
+        } else if (index == 1) {
+            kname[0] = '.'; kname[1] = '.'; kname[2] = 0;
+            ino = 1; type = POSIX_DT_DIR;
+        } else if (index - 2 < initrd_files) {
+            const initrd_file_t *file = initrd_get(index - 2);
+            if (!file) break;
+            kstr_copy(kname, sizeof(kname), file->name);
+            ino = (uint64_t)(uint32_t)(index - 2) + 1;
+        } else {
+            int inode = -1;
+            uint32_t mode = 0;
+            if (!bkfs_list_entry_for(index - 2 - initrd_files, kname,
+                                     sizeof(kname), 0, &inode, &mode,
+                                     cur->cred))
+                break;
+            ino = (uint64_t)(uint32_t)inode + 1;
+        }
+        name = kname;
+        name_len = 0;
+        while (name[name_len]) name_len++;
+
+        uint16_t reclen = posix_dirent64_reclen((uint32_t)name_len);
+        if (used + reclen > count) {
+            if (!emitted) return syscall_errno(POSIX_EINVAL);
+            break;
+        }
+        posix_dirent64_t *d = (posix_dirent64_t *)(void *)(out + used);
+        d->d_ino = ino;
+        d->d_off = (int64_t)(index + 1);
+        d->d_reclen = reclen;
+        d->d_type = type;
+        for (size_t i = 0; i < name_len; i++) d->d_name[i] = name[i];
+        for (size_t i = name_len; i < (size_t)reclen - POSIX_DIRENT64_NAME_OFF;
+             i++)
+            d->d_name[i] = 0;
+        used += reclen;
+        index++;
+        emitted = 1;
+    }
+
+    if (used == 0) return 0;                 // end of directory
+    if (copy_to_user(user_buf, out, used) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    f->offset = (uint32_t)index;
+    return used;
+}
+
+// unlinkat(dirfd, path, flags): remove a BKFS file. The initrd is read-only
+// (EROFS) and the flat root is a directory, so removing it is EISDIR.
+static uint64_t sys_unlinkat(int dirfd, const char *user_path, int flags) {
+    const int accepted = POSIX_AT_REMOVEDIR;
+    if ((flags & ~accepted) != 0) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    if (path[0] != '/') {
+        int drc = dirfd_relative_ok(dirfd);
+        if (drc < 0) return syscall_errno(-drc);
+    }
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EISDIR);
+    if (flags & POSIX_AT_REMOVEDIR) return syscall_errno(POSIX_ENOTDIR);
+    if (initrd_find(name)) return syscall_errno(POSIX_EROFS);
+
+    int result = bkfs_delete_for(name, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EACCES);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+// ------------------------------------------------------------------
+// poll / ppoll (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+#define POSIX_POLL_MAX 32
+
+// True when the implicit console stdin has a message buffered. Mirrors the
+// rights gate in sys_read(): a task without a console receive capability has
+// no usable stdin.
+static int console_stdin_readable(task_t *cur) {
+    if (!cur || !cur->ttbr0_pa) return 0;
+    if (!cur->console_server &&
+        !task_has_console_right(cur, IPC_RIGHT_RECEIVE)) return 0;
+    if (cur->console_server) return g_uart_pending_len != 0;
+    if (g_console_ipc_idx < 0 || cur->to_window) return g_uart_pending_len != 0;
+
+    uint8_t probe[IPC_MESSAGE_MAX];
+    ipc_message_info_t info;
+    int result = ipc_peek_message(g_console_ipc_idx, CONSOLE_IPC_ENDPOINT,
+                                  probe, sizeof(probe), &info);
+    return result > 0;
+}
+
+// Compute the revents for one descriptor. `events` is the requested set.
+static short poll_fd_events(task_t *cur, int fd, short events) {
+    if (fd < 0) return 0;
+    short rev = 0;
+    int can_in = 0, can_out = 0;
+
+    if (fd <= 2 && !fd_used(fd)) {
+        if (fd == 0) {
+            can_in = 1;
+            if (console_stdin_readable(cur)) rev |= POSIX_POLLIN;
+        } else {
+            can_out = 1;
+            rev |= POSIX_POLLOUT;
+        }
+    } else {
+        task_fd_t *f = (fd < TASK_MAX_FDS) ? fd_used(fd) : 0;
+        if (!f) return POSIX_POLLNVAL;
+        switch (f->src) {
+        case TFD_DIR:
+            can_in = 1;
+            rev |= POSIX_POLLIN;
+            break;
+        case TFD_INITRD:
+            if (!(f->file_rights & FD_RIGHT_READ)) return POSIX_POLLNVAL;
+            can_in = 1;
+            rev |= POSIX_POLLIN;
+            break;
+        case TFD_BKFS:
+            if (f->file_rights & FD_RIGHT_READ) {
+                can_in = 1;
+                rev |= POSIX_POLLIN;
+            }
+            if (f->file_rights & FD_RIGHT_WRITE) {
+                can_out = 1;
+                rev |= POSIX_POLLOUT;
+            }
+            if (!can_in && !can_out) return POSIX_POLLNVAL;
+            break;
+        case TFD_PIPE_READ: {
+            int readable = 0, writable = 0, eof = 0;
+            if (!pipe_poll(f->pipe_idx, &readable, &writable, &eof))
+                return POSIX_POLLNVAL;
+            can_in = 1;
+            if (readable) rev |= POSIX_POLLIN;
+            if (eof) rev |= POSIX_POLLIN | POSIX_POLLHUP;
+            break;
+        }
+        case TFD_PIPE_WRITE: {
+            int readable = 0, writable = 0, eof = 0;
+            if (!pipe_poll(f->pipe_idx, &readable, &writable, &eof))
+                return POSIX_POLLNVAL;
+            can_out = 1;
+            if (writable) rev |= POSIX_POLLOUT;
+            else if (!readable && eof) rev |= POSIX_POLLERR;
+            break;
+        }
+        case TFD_SOCKET: {
+            uint8_t probe[1];
+            uint8_t ip[4];
+            uint16_t port = 0;
+            uint64_t ticket = 0;
+            if (sock_peek_rx(f->sock_idx, probe, 0, ip, &port, &ticket) < 0)
+                return POSIX_POLLNVAL;
+            can_in = 1;
+            can_out = 1;
+            if (ticket != 0) rev |= POSIX_POLLIN;
+            rev |= POSIX_POLLOUT;
+            break;
+        }
+        case TFD_TCP: {
+            int state = tcp_connection_state(f->tcp_idx);
+            can_in = 1;
+            can_out = 1;
+            if (tcp_rx_available(f->tcp_idx) != 0) rev |= POSIX_POLLIN;
+            if (tcp_peer_closed(f->tcp_idx)) rev |= POSIX_POLLIN | POSIX_POLLHUP;
+            if (state == TCP_ESTABLISHED) rev |= POSIX_POLLOUT;
+            break;
+        }
+        case TFD_IPC: {
+            uint8_t probe[IPC_MESSAGE_MAX];
+            ipc_message_info_t info;
+            int result = ipc_peek_message(f->ipc_idx, f->ipc_endpoint, probe,
+                                          sizeof(probe), &info);
+            if (result < 0) return POSIX_POLLNVAL;
+            can_in = 1;
+            can_out = 1;
+            if (result == 0) rev |= POSIX_POLLIN | POSIX_POLLHUP;
+            else if (result > 0) rev |= POSIX_POLLIN;
+            else rev |= POSIX_POLLOUT;   // IPC_EAGAIN: peer alive, queue empty
+            break;
+        }
+        default:
+            return POSIX_POLLNVAL;
+        }
+    }
+
+    // Asking for a direction the descriptor cannot support is POLLERR, as on
+    // Linux (temporarily full/empty descriptors simply report nothing).
+    if ((events & POSIX_POLLOUT) && !can_out) rev |= POSIX_POLLERR;
+    if ((events & (POSIX_POLLIN | POSIX_POLLRDNORM | POSIX_POLLRDBAND)) &&
+        !can_in)
+        rev |= POSIX_POLLERR;
+    return rev;
+}
+
+// Shared poll/ppoll body. `user_ts` is a relative timeout (ppoll); a NULL
+// pointer means "use timeout_ms" (poll).
+static uint64_t poll_common(posix_pollfd_t *user_fds, unsigned long nfds,
+                            int timeout_ms, const posix_timespec_t *user_ts) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (nfds > POSIX_POLL_MAX) return syscall_errno(POSIX_EINVAL);
+    if (nfds != 0 &&
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_fds,
+                             (size_t)nfds * sizeof(posix_pollfd_t)))
+        return syscall_errno(POSIX_EFAULT);
+
+    posix_pollfd_t fds[POSIX_POLL_MAX];
+    for (unsigned long i = 0; i < nfds; i++) {
+        if (copy_from_user(&fds[i], &user_fds[i], sizeof(fds[i])) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        if ((fds[i].events & ~POSIX_POLL_REQUESTED) != 0)
+            return syscall_errno(POSIX_EINVAL);
+        fds[i].revents = 0;
+    }
+
+    int block;
+    uint64_t duration_ns = 0;
+    if (user_ts) {
+        posix_timespec_t ts;
+        if (copy_from_user(&ts, user_ts, sizeof(ts)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        if (!posix_timespec_valid(&ts)) return syscall_errno(POSIX_EINVAL);
+        int rc = posix_timespec_to_ns(&ts, &duration_ns);
+        if (rc < 0) return syscall_errno(-rc);
+        block = duration_ns != 0;
+    } else if (timeout_ms < 0) {
+        block = 1;
+    } else {
+        block = timeout_ms != 0;
+        duration_ns = (uint64_t)timeout_ms * 1000000ULL;
+    }
+
+    // A previous attempt may already have stored the deadline; relative
+    // timeouts must not restart after every wakeup.
+    uint64_t deadline = cur->sleep_deadline_ns;
+    if (block && deadline == 0 && duration_ns != 0) {
+        uint64_t now = now_ns();
+        if (now > UINT64_MAX - duration_ns)
+            return syscall_errno(POSIX_EOVERFLOW);
+        deadline = now + duration_ns;
+        if (deadline == 0) return syscall_errno(POSIX_EOVERFLOW);
+    }
+
+    int ready = 0;
+    for (unsigned long i = 0; i < nfds; i++) {
+        fds[i].revents = poll_fd_events(cur, fds[i].fd, fds[i].events);
+        if (fds[i].revents != 0) ready++;
+    }
+
+    if (ready == 0 && block) {
+        if (deadline != 0 && now_ns() < deadline) {
+            cur->sleep_deadline_ns = deadline;
+            return SYSCALL_NANOSLEEP_PENDING;
+        }
+        if (deadline == 0) {
+            // No timeout at all: block until an event bumps the wake
+            // generation (console input, IPC, pipe close, ...).
+            return SYSCALL_NANOSLEEP_PENDING;
+        }
+    }
+
+    cur->sleep_deadline_ns = 0;
+    for (unsigned long i = 0; i < nfds; i++) {
+        if (copy_to_user(&user_fds[i].revents, &fds[i].revents,
+                         sizeof(fds[i].revents)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+    }
+    return (uint64_t)ready;
+}
+
+static uint64_t sys_poll(posix_pollfd_t *user_fds, unsigned long nfds,
+                         int timeout_ms) {
+    return poll_common(user_fds, nfds, timeout_ms, 0);
+}
+
+static uint64_t sys_ppoll(posix_pollfd_t *user_fds, unsigned long nfds,
+                          const posix_timespec_t *user_ts,
+                          const void *user_sigmask) {
+    // The temporary signal mask is accepted and ignored: Brainix applies the
+    // task's mask at delivery, so a per-call mask cannot be honoured yet.
+    (void)user_sigmask;
+    return poll_common(user_fds, nfds, -1, user_ts);
+}
+
+// ------------------------------------------------------------------
 // POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 // The legacy read/write/close return the bare -1 sentinel. A stock libc
@@ -2490,6 +2868,8 @@ static uint64_t sys_posix_read(int fd, void *user_buf, size_t len) {
     if (len != 0 && !posix_user_range_ok((uint64_t)(uintptr_t)user_buf, len))
         return syscall_errno(POSIX_EFAULT);
     if (!posix_fd_ready(fd)) return syscall_errno(POSIX_EBADF);
+    task_fd_t *df = fd_used(fd);
+    if (df && df->src == TFD_DIR) return syscall_errno(POSIX_EISDIR);
     uint64_t ret = sys_read(fd, user_buf, len);
     if ((int64_t)ret == IPC_EAGAIN) return syscall_errno(POSIX_EAGAIN);
     if ((int64_t)ret < 0)
@@ -2654,6 +3034,11 @@ static uint64_t sys_fstat(int fd, posix_stat_t *user_st) {
                        (uint64_t)(uint32_t)f->bkfs_inode + 1,
                        POSIX_S_IFREG | (mode & 07777u), 1,
                        file_uid, file_gid, (int64_t)size);
+        posix_stat_set_time(&st, now, 0);
+    } else if (f->src == TFD_DIR) {
+        // The flat root, reported like a Linux directory inode.
+        posix_stat_set(&st, POSIX_DEV_INITRD, 1,
+                       POSIX_S_IFDIR | 0555u, 2, uid, gid, 0);
         posix_stat_set_time(&st, now, 0);
     } else if (f->src == TFD_PIPE_READ || f->src == TFD_PIPE_WRITE) {
         posix_stat_set(&st, POSIX_DEV_PIPE,
@@ -4029,6 +4414,16 @@ uint64_t syscall_dispatch(uint64_t sp) {
                                                  (int)a2, (int)a3);
     if (nr == SYS_OPENAT) ret = sys_openat((int)a0, (const char *)a1,
                                            (int)a2, a3);
+    if (nr == SYS_GETDENTS64)
+        ret = sys_getdents64((int)a0, (void *)a1, (size_t)a2);
+    if (nr == SYS_UNLINKAT) ret = sys_unlinkat((int)a0, (const char *)a1,
+                                               (int)a2);
+    if (nr == SYS_POLL) ret = sys_poll((posix_pollfd_t *)a0,
+                                       (unsigned long)a1, (int)a2);
+    if (nr == SYS_PPOLL) ret = sys_ppoll((posix_pollfd_t *)a0,
+                                         (unsigned long)a1,
+                                         (const posix_timespec_t *)a2,
+                                         (const void *)a3);
     if (nr == SYS_POSIX_READ)
         ret = sys_posix_read((int)a0, (void *)a1, (size_t)a2);
     if (nr == SYS_POSIX_WRITE)

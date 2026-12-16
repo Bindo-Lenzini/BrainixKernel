@@ -52,6 +52,11 @@ int  bkfs_format_for(const struct cred *cred);
 int  bkfs_list(int idx, char *name_out, uint32_t name_max, uint32_t *size_out);
 int  bkfs_list_for(int idx, char *name_out, uint32_t name_max,
                    uint32_t *size_out, const struct cred *cred);
+// Like bkfs_list_for(), but also reports the inode number and permission bits
+// (getdents64). `inode_out`/`mode_out` may be NULL.
+int  bkfs_list_entry_for(int idx, char *name_out, uint32_t name_max,
+                         uint32_t *size_out, int *inode_out, uint32_t *mode_out,
+                         const struct cred *cred);
 
 // Low-level API (для syscalls).
 int  bkfs_open(const char *name);

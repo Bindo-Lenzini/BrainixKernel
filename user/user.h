@@ -95,6 +95,10 @@
 #define SYS_DUP3           120
 #define SYS_PIPE2          121
 #define SYS_FACCESSAT      132
+#define SYS_GETDENTS64     133
+#define SYS_UNLINKAT       134
+#define SYS_POLL           135
+#define SYS_PPOLL          136
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -245,6 +249,11 @@ long __bk_set_tid_address(void *tid);
 long __bk_dup3(int oldfd, int newfd, int flags);
 long __bk_pipe2(int *fds, int flags);
 long __bk_faccessat(int dirfd, const char *path, int mode, int flags);
+long __bk_getdents64(int fd, void *buf, unsigned long count);
+long __bk_unlinkat(int dirfd, const char *path, int flags);
+long __bk_poll(void *fds, unsigned long nfds, int timeout);
+long __bk_ppoll(void *fds, unsigned long nfds, const void *ts,
+                const void *mask);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
                long offset);
 long __bk_munmap(void *addr, unsigned long len);

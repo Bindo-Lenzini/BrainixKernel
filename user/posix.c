@@ -195,6 +195,23 @@ int faccessat(int dirfd, const char *path, int mode, int flags) {
     return posix_result(__bk_faccessat(dirfd, path, mode, flags));
 }
 
+int getdents64(int fd, void *buf, unsigned long count) {
+    return posix_result(__bk_getdents64(fd, buf, count));
+}
+
+int unlinkat(int dirfd, const char *path, int flags) {
+    return posix_result(__bk_unlinkat(dirfd, path, flags));
+}
+
+int poll(posix_pollfd_t *fds, unsigned long nfds, int timeout) {
+    return posix_result(__bk_poll(fds, nfds, timeout));
+}
+
+int ppoll(posix_pollfd_t *fds, unsigned long nfds,
+          const posix_timespec_t *ts, const void *mask) {
+    return posix_result(__bk_ppoll(fds, nfds, ts, mask));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

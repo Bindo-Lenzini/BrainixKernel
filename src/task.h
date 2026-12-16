@@ -28,6 +28,7 @@
 #define TFD_SOCKET      5
 #define TFD_TCP         6
 #define TFD_IPC         7
+#define TFD_DIR         8
 
 #define FD_RIGHT_READ     IPC_FILE_RIGHT_READ
 #define FD_RIGHT_WRITE    IPC_FILE_RIGHT_WRITE

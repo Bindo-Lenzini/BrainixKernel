@@ -34,6 +34,11 @@ int     fstatat(int dirfd, const char *path, posix_stat_t *st, int flags);
 int     dup3(int oldfd, int newfd, int flags);
 int     pipe2(int fds[2], int flags);
 int     faccessat(int dirfd, const char *path, int mode, int flags);
+int     getdents64(int fd, void *buf, unsigned long count);
+int     unlinkat(int dirfd, const char *path, int flags);
+int     poll(posix_pollfd_t *fds, unsigned long nfds, int timeout);
+int     ppoll(posix_pollfd_t *fds, unsigned long nfds,
+              const posix_timespec_t *ts, const void *mask);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

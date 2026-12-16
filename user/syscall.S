@@ -102,6 +102,10 @@
 .global __bk_dup3
 .global __bk_pipe2
 .global __bk_faccessat
+.global __bk_getdents64
+.global __bk_unlinkat
+.global __bk_poll
+.global __bk_ppoll
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -632,6 +636,26 @@ __bk_pipe2:
 
 __bk_faccessat:
     mov x8, #132
+    svc #0
+    ret
+
+__bk_getdents64:
+    mov x8, #133
+    svc #0
+    ret
+
+__bk_unlinkat:
+    mov x8, #134
+    svc #0
+    ret
+
+__bk_poll:
+    mov x8, #135
+    svc #0
+    ret
+
+__bk_ppoll:
+    mov x8, #136
     svc #0
     ret
 

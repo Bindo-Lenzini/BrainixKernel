@@ -268,8 +268,16 @@ void task_fd_release(task_fd_t *fd, cspace_t *cs) {
     // revokes every capability).
     if (cs && fd->cap_idx >= 0) cap_revoke(cs, (uint32_t)fd->cap_idx, 0);
     if (fd->src == TFD_BKFS) bkfs_inode_release(fd->bkfs_inode);
-    if (fd->src == TFD_PIPE_READ) pipe_close_read(fd->pipe_idx);
-    if (fd->src == TFD_PIPE_WRITE) pipe_close_write(fd->pipe_idx);
+    if (fd->src == TFD_PIPE_READ) {
+        pipe_close_read(fd->pipe_idx);
+        // A reader may be blocked in poll(): closing an end changes EOF
+        // readiness, so wake the waiters.
+        sched_wake_blocked();
+    }
+    if (fd->src == TFD_PIPE_WRITE) {
+        pipe_close_write(fd->pipe_idx);
+        sched_wake_blocked();
+    }
     if (fd->src == TFD_SOCKET) sock_free(fd->sock_idx);
     if (fd->src == TFD_TCP) tcp_free(fd->tcp_idx);
     if (fd->src == TFD_IPC) {

@@ -442,6 +442,45 @@ static void test_file_control(void) {
           "winsize layout");
 }
 
+static void test_poll_and_dirents(void) {
+    check(POLLIN == 0x0001 && POLLPRI == 0x0002 && POLLOUT == 0x0004 &&
+          POLLERR == 0x0008 && POLLHUP == 0x0010 && POLLNVAL == 0x0020 &&
+          POLLRDNORM == 0x0040 && POLLRDBAND == 0x0080 &&
+          POLLWRNORM == 0x0100 && POLLWRBAND == 0x0200 &&
+          POLLRDHUP == 0x2000,
+          "poll event bits match asm-generic AArch64");
+
+    check(sizeof(posix_pollfd_t) == 8 &&
+          offsetof(posix_pollfd_t, fd) == 0 &&
+          offsetof(posix_pollfd_t, events) == 4 &&
+          offsetof(posix_pollfd_t, revents) == 6,
+          "pollfd layout (int, short, short)");
+
+    check(POSIX_POLL_REQUESTED ==
+              (POSIX_POLLIN | POSIX_POLLPRI | POSIX_POLLOUT |
+               POSIX_POLLRDNORM | POSIX_POLLRDBAND | POSIX_POLLWRNORM |
+               POSIX_POLLWRBAND | POSIX_POLLRDHUP) &&
+          (POSIX_POLL_REQUESTED & (POSIX_POLLERR | POSIX_POLLHUP |
+                                   POSIX_POLLNVAL)) == 0,
+          "callers cannot request ERR/HUP/NVAL");
+
+    check(DT_UNKNOWN == 0 && DT_FIFO == 1 && DT_CHR == 2 && DT_DIR == 4 &&
+          DT_BLK == 6 && DT_REG == 8 && DT_LNK == 10 && DT_SOCK == 12,
+          "d_type values match the Linux ABI");
+    check(sizeof(posix_dirent64_t) == 24 &&
+          offsetof(posix_dirent64_t, d_ino) == 0 &&
+          offsetof(posix_dirent64_t, d_off) == 8 &&
+          offsetof(posix_dirent64_t, d_reclen) == 16 &&
+          offsetof(posix_dirent64_t, d_type) == 18 &&
+          offsetof(posix_dirent64_t, d_name) == 19,
+          "linux_dirent64 header layout");
+    check(posix_dirent64_reclen(1) == 24 && posix_dirent64_reclen(5) == 32 &&
+          posix_dirent64_reclen(12) == 32 &&
+          posix_dirent64_reclen(0) == 24 &&
+          (posix_dirent64_reclen(59) % 8) == 0,
+          "dirent64 records are 8-byte aligned");
+}
+
 static void test_iovec(void) {
     posix_iovec_t iov[3];
     char a[4] = {0};
@@ -524,6 +563,7 @@ int main(void) {
     test_signal_helpers();
     test_stat_helpers();
     test_file_control();
+    test_poll_and_dirents();
     test_iovec();
     test_path_layer();
     test_startup_stack();

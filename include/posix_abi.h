@@ -582,6 +582,29 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 #define F_DUPFD_CLOEXEC  POSIX_F_DUPFD_CLOEXEC
 #define FD_CLOEXEC       POSIX_FD_CLOEXEC
 #endif
+#ifndef POLLIN
+#define POLLIN      POSIX_POLLIN
+#define POLLPRI     POSIX_POLLPRI
+#define POLLOUT     POSIX_POLLOUT
+#define POLLERR     POSIX_POLLERR
+#define POLLHUP     POSIX_POLLHUP
+#define POLLNVAL    POSIX_POLLNVAL
+#define POLLRDNORM  POSIX_POLLRDNORM
+#define POLLRDBAND  POSIX_POLLRDBAND
+#define POLLWRNORM  POSIX_POLLWRNORM
+#define POLLWRBAND  POSIX_POLLWRBAND
+#define POLLRDHUP   POSIX_POLLRDHUP
+#endif
+#ifndef DT_UNKNOWN
+#define DT_UNKNOWN  POSIX_DT_UNKNOWN
+#define DT_FIFO     POSIX_DT_FIFO
+#define DT_CHR      POSIX_DT_CHR
+#define DT_DIR      POSIX_DT_DIR
+#define DT_BLK      POSIX_DT_BLK
+#define DT_REG      POSIX_DT_REG
+#define DT_LNK      POSIX_DT_LNK
+#define DT_SOCK     POSIX_DT_SOCK
+#endif
 #ifndef TCGETS
 #define TCGETS      POSIX_TCGETS
 #define TCSETS      POSIX_TCSETS
@@ -854,6 +877,62 @@ static inline void posix_stat_set_time(posix_stat_t *st, posix_time_t sec,
 
 static inline int posix_getrandom_flags_valid(unsigned int flags) {
     return (flags & ~POSIX_GRND_ALL) == 0;
+}
+
+// ---------------------------------------------------------------------------
+// poll(2) and getdents64(2)
+// ---------------------------------------------------------------------------
+#define POSIX_POLLIN      0x0001
+#define POSIX_POLLPRI     0x0002
+#define POSIX_POLLOUT     0x0004
+#define POSIX_POLLERR     0x0008
+#define POSIX_POLLHUP     0x0010
+#define POSIX_POLLNVAL    0x0020
+#define POSIX_POLLRDNORM  0x0040
+#define POSIX_POLLRDBAND  0x0080
+#define POSIX_POLLWRNORM  0x0100
+#define POSIX_POLLWRBAND  0x0200
+#define POSIX_POLLRDHUP   0x2000
+
+// Events a caller may request. ERR/HUP/NVAL are always reported regardless of
+// the requested set, as on Linux.
+#define POSIX_POLL_REQUESTED (POSIX_POLLIN | POSIX_POLLPRI | POSIX_POLLOUT | \
+                              POSIX_POLLRDNORM | POSIX_POLLRDBAND |         \
+                              POSIX_POLLWRNORM | POSIX_POLLWRBAND |         \
+                              POSIX_POLLRDHUP)
+
+typedef struct {
+    int   fd;
+    short events;
+    short revents;
+} posix_pollfd_t;
+
+#define POSIX_DT_UNKNOWN 0
+#define POSIX_DT_FIFO    1
+#define POSIX_DT_CHR     2
+#define POSIX_DT_DIR     4
+#define POSIX_DT_BLK     6
+#define POSIX_DT_REG     8
+#define POSIX_DT_LNK     10
+#define POSIX_DT_SOCK    12
+
+// Linux `struct linux_dirent64`: d_ino, d_off, d_reclen, d_type, d_name[].
+// The record is 8-byte aligned; d_reclen covers the whole record.
+typedef struct {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+} posix_dirent64_t;
+
+#define POSIX_DIRENT64_NAME_OFF 19
+
+// Total record size for a name of `name_len` bytes (without the NUL), padded
+// to the 8-byte alignment the Linux ABI requires.
+static inline uint16_t posix_dirent64_reclen(uint32_t name_len) {
+    uint32_t raw = POSIX_DIRENT64_NAME_OFF + name_len + 1;
+    return (uint16_t)((raw + 7u) & ~7u);
 }
 
 // ---------------------------------------------------------------------------

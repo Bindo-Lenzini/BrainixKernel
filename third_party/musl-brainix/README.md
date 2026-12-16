@@ -13,7 +13,9 @@ process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
   selection keeps choosing the 64-bit variants (`mmap`, `dup3`, `fstatat`,
   ...). Only the syscalls Brainix implements get a real number; the rest map
   to the reserved `ENOSYS` slot, which the kernel reports as `-ENOSYS`.
-- `hello.c` — the bring-up smoke program (`BRAINIX_MUSL_OK`).
+- `hello.c` — the bring-up smoke program (`BRAINIX_MUSL_OK`). It reads
+  `/hello.txt`, lists the root with `opendir`/`readdir`, creates and unlinks a
+  file, and polls a pipe.
 
 ## Build
 
@@ -36,5 +38,7 @@ shell (`hello`). The kernel loads it like any other ELF.
 - No threads: `futex` and `clone` are `ENOSYS`. Single-threaded programs work
   because uncontended musl locks never reach the kernel.
 - No file-backed mappings (`mmap` is anonymous-only).
-- No `poll`/`ppoll`, `getdents64`, `waitid`, or the socket syscalls yet.
-- The namespace is flat: only `/` and the initrd/BKFS files exist.
+- No `waitid`, `clone`, `getdents` (only `getdents64`), or the socket syscalls
+  yet.
+- The namespace is flat: only `/` and the initrd/BKFS files exist. There are
+  no `mkdirat`/`renameat`/`rmdir` calls; `unlinkat` removes BKFS files.

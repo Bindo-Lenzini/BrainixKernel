@@ -42,7 +42,7 @@
 #define __NR_flock 999
 #define __NR_mknodat 999
 #define __NR_mkdirat 999
-#define __NR_unlinkat 999
+#define __NR_unlinkat 134
 #define __NR_symlinkat 999
 #define __NR_linkat 999
 #define __NR_renameat 999
@@ -68,7 +68,7 @@
 #define __NR_vhangup 999
 #define __NR_pipe2 121
 #define __NR_quotactl 999
-#define __NR_getdents64 999
+#define __NR_getdents64 133
 #define __NR_lseek 91
 #define __NR_read 114
 #define __NR_write 115
@@ -80,7 +80,7 @@
 #define __NR_pwritev 999
 #define __NR_sendfile 999
 #define __NR_pselect6 999
-#define __NR_ppoll 999
+#define __NR_ppoll 136
 #define __NR_signalfd4 999
 #define __NR_vmsplice 999
 #define __NR_splice 999
