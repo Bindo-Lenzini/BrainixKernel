@@ -102,6 +102,9 @@ typedef struct task {
     // Non-zero when the task was terminated by a signal (the signal number).
     // Used for SIGCHLD si_code/si_status while exit_code stays 128+signo.
     int           exit_signal;
+    // File-creation mask set by umask(); inherited across fork/exec. BKFS
+    // permissions are fixed today, so it is reported but not applied.
+    uint32_t      umask;
     // Non-zero while the task is executing a syscall. Kept per task (not per
     // CPU) so blocking syscalls and per-CPU idle tasks cannot inherit it.
     volatile int  in_syscall;

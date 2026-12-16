@@ -167,6 +167,22 @@
 // POSIX clone(): a plain process fork (SIGCHLD, no shared VM) for a stock
 // libc's fork(); threads need the futex layer.
 #define SYS_CLONE             139
+// Identity, process groups and resource limits a stock libc queries early.
+// POSIX-shaped identity calls (140-143) are distinct from the legacy 23-26
+// numbers, which keep their historical return conventions.
+#define SYS_POSIX_GETUID      140
+#define SYS_POSIX_GETEUID     141
+#define SYS_POSIX_GETGID      142
+#define SYS_POSIX_GETEGID     143
+#define SYS_GETTID            144
+#define SYS_GETPGID           145
+#define SYS_SETPGID           146
+#define SYS_SETSID            147
+#define SYS_GETSID            148
+#define SYS_GETRLIMIT         149
+#define SYS_SETRLIMIT         150
+#define SYS_PRLIMIT64         151
+#define SYS_UMASK             152
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

@@ -256,6 +256,20 @@ long __bk_ppoll(void *fds, unsigned long nfds, const void *ts,
                 const void *mask);
 long __bk_clone(int flags, void *stack, int *ptid, void *tls,
                 int *ctid);
+long __bk_getuid(void);
+long __bk_geteuid(void);
+long __bk_getgid(void);
+long __bk_getegid(void);
+long __bk_gettid(void);
+long __bk_getpgid(int pid);
+long __bk_setpgid(int pid, int pgid);
+long __bk_setsid(void);
+long __bk_getsid(int pid);
+long __bk_getrlimit(int resource, posix_rlimit_t *lim);
+long __bk_setrlimit(int resource, const posix_rlimit_t *lim);
+long __bk_prlimit64(int pid, int resource, const posix_rlimit_t *new_lim,
+                    posix_rlimit_t *old_lim);
+long __bk_umask(int mask);
 long __bk_wait4(int pid, int *status, int options, void *rusage);
 long __bk_waitid(int idtype, int id, posix_siginfo_t *info, int options);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,

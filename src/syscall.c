@@ -3038,6 +3038,122 @@ static uint64_t sys_waitid(int idtype, int id, posix_siginfo_t *user_info,
 }
 
 // ------------------------------------------------------------------
+// Identity, process groups and resource limits
+// ------------------------------------------------------------------
+// Brainix has no process groups or sessions: a task is its own group and
+// session leader, so getpgid/getsid return its id and setpgid/setsid are
+// accepted as no-ops. Resource limits are reported but not enforced (there is
+// no per-process accounting yet); RLIMIT_NOFILE matches the descriptor table.
+static uint64_t sys_posix_getid(int which) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_ESRCH);
+    if (which == 0) return cur->cred->uid;
+    if (which == 1) return cur->cred->euid;
+    if (which == 2) return cur->cred->gid;
+    return cur->cred->egid;
+}
+
+static uint64_t sys_gettid(void) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    return cur->id;
+}
+
+static uint64_t sys_getpgid(int pid) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_ESRCH);
+    return cur->id;
+}
+
+static uint64_t sys_setpgid(int pid, int pgid) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid < 0 || pgid < 0) return syscall_errno(POSIX_EINVAL);
+    // Only the caller's own (non-existent) group can be named.
+    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_ESRCH);
+    if (pgid != 0 && (uint64_t)pgid != cur->id) return syscall_errno(POSIX_EPERM);
+    return 0;
+}
+
+static uint64_t sys_setsid(void) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    return cur->id;
+}
+
+static uint64_t sys_getsid(int pid) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_ESRCH);
+    return cur->id;
+}
+
+static void rlimit_default(int resource, posix_rlimit_t *out) {
+    out->rlim_cur = POSIX_RLIM_INFINITY;
+    out->rlim_max = POSIX_RLIM_INFINITY;
+    if (resource == POSIX_RLIMIT_NOFILE) {
+        out->rlim_cur = TASK_MAX_FDS;
+        out->rlim_max = TASK_MAX_FDS;
+    } else if (resource == POSIX_RLIMIT_STACK) {
+        out->rlim_cur = TASK_STACK_SIZE;
+    } else if (resource == POSIX_RLIMIT_NPROC) {
+        out->rlim_cur = 256;
+    }
+}
+
+static uint64_t sys_getrlimit(int resource, posix_rlimit_t *user_rlim) {
+    if (resource < 0 || resource >= POSIX_RLIMIT_NLIMITS)
+        return syscall_errno(POSIX_EINVAL);
+    if (!user_rlim ||
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_rlim,
+                             sizeof(posix_rlimit_t)))
+        return syscall_errno(POSIX_EFAULT);
+    posix_rlimit_t lim;
+    rlimit_default(resource, &lim);
+    if (copy_to_user(user_rlim, &lim, sizeof(lim)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static uint64_t sys_setrlimit(int resource, const posix_rlimit_t *user_rlim) {
+    if (resource < 0 || resource >= POSIX_RLIMIT_NLIMITS)
+        return syscall_errno(POSIX_EINVAL);
+    if (!user_rlim ||
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_rlim,
+                             sizeof(posix_rlimit_t)))
+        return syscall_errno(POSIX_EFAULT);
+    posix_rlimit_t lim;
+    if (copy_from_user(&lim, user_rlim, sizeof(lim)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    // Accepted but not enforced: there is no per-process accounting yet.
+    (void)lim;
+    return 0;
+}
+
+static uint64_t sys_prlimit64(int pid, int resource,
+                              const posix_rlimit_t *user_new,
+                              posix_rlimit_t *user_old) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_EPERM);
+    if (user_old) {
+        uint64_t r = sys_getrlimit(resource, user_old);
+        if ((int64_t)r < 0) return r;
+    }
+    if (user_new) return sys_setrlimit(resource, user_new);
+    return 0;
+}
+
+static uint64_t sys_umask(int mask) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    uint32_t old = cur->umask;
+    cur->umask = (uint32_t)mask & 0777u;
+    return old;
+}
+
+// ------------------------------------------------------------------
 // POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 // The legacy read/write/close return the bare -1 sentinel. A stock libc
@@ -4614,6 +4730,23 @@ uint64_t syscall_dispatch(uint64_t sp) {
                                          (const void *)a3);
     if (nr == SYS_WAIT4) ret = sys_wait4((int)a0, (int *)a1, (int)a2,
                                          (posix_rusage_t *)a3);
+    if (nr == SYS_POSIX_GETUID) ret = sys_posix_getid(0);
+    if (nr == SYS_POSIX_GETEUID) ret = sys_posix_getid(1);
+    if (nr == SYS_POSIX_GETGID) ret = sys_posix_getid(2);
+    if (nr == SYS_POSIX_GETEGID) ret = sys_posix_getid(3);
+    if (nr == SYS_GETTID) ret = sys_gettid();
+    if (nr == SYS_GETPGID) ret = sys_getpgid((int)a0);
+    if (nr == SYS_SETPGID) ret = sys_setpgid((int)a0, (int)a1);
+    if (nr == SYS_SETSID) ret = sys_setsid();
+    if (nr == SYS_GETSID) ret = sys_getsid((int)a0);
+    if (nr == SYS_GETRLIMIT)
+        ret = sys_getrlimit((int)a0, (posix_rlimit_t *)a1);
+    if (nr == SYS_SETRLIMIT)
+        ret = sys_setrlimit((int)a0, (const posix_rlimit_t *)a1);
+    if (nr == SYS_PRLIMIT64)
+        ret = sys_prlimit64((int)a0, (int)a1, (const posix_rlimit_t *)a2,
+                            (posix_rlimit_t *)a3);
+    if (nr == SYS_UMASK) ret = sys_umask((int)a0);
     if (nr == SYS_WAITID) ret = sys_waitid((int)a0, (int)a1,
                                            (posix_siginfo_t *)a2, (int)a3,
                                            (posix_rusage_t *)a4);

@@ -209,6 +209,10 @@ void signal_notify_child_exit(uint64_t parent_id, uint64_t child_id,
     if (parent_id == 0) return;
     wake_ctx_t ctx = { 0, child_id, child_uid, status, code };
     (void)sched_with_task(parent_id, post_child_exit_cb, &ctx);
+    // A waiter that decided to block after the child exited (but before
+    // sched_wait_child_status ran) must still observe the change: always bump
+    // the wake generation, and wake the parent if it was already blocked.
+    sched_bump_wake_generation();
     if (ctx.blocked) (void)sched_wake_blocked();
 }
 

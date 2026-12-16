@@ -1381,6 +1381,44 @@ static int run_posix_tests(void) {
             wt_bad |= 1u << 15;
     }
 
+    // Identity, process groups and resource limits.
+    unsigned id_bad = 0;
+    if (__bk_getuid() != (long)getuid()) id_bad |= 1u << 0;
+    if (__bk_geteuid() != (long)geteuid()) id_bad |= 1u << 1;
+    if (__bk_getgid() != (long)getgid()) id_bad |= 1u << 2;
+    if (__bk_getegid() != (long)getegid()) id_bad |= 1u << 3;
+    if (__bk_gettid() != (long)getpid()) id_bad |= 1u << 4;
+    if (__bk_getpgid(0) != (long)getpid()) id_bad |= 1u << 5;
+    if (__bk_getpgid(1) != -ESRCH) id_bad |= 1u << 6;
+    if (__bk_setpgid(0, 0) != 0) id_bad |= 1u << 7;
+    if (__bk_setsid() != (long)getpid()) id_bad |= 1u << 8;
+    if (__bk_getsid(0) != (long)getpid()) id_bad |= 1u << 9;
+
+    posix_rlimit_t rl;
+    memset(&rl, 0, sizeof(rl));
+    if (__bk_getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur != 16 ||
+        rl.rlim_max != 16)
+        id_bad |= 1u << 10;
+    posix_rlimit_t nl = { 64, 64 };
+    if (__bk_setrlimit(RLIMIT_NOFILE, &nl) != 0) id_bad |= 1u << 11;
+    posix_rlimit_t old_lim;
+    memset(&old_lim, 0, sizeof(old_lim));
+    if (__bk_prlimit64(0, RLIMIT_NOFILE, 0, &old_lim) != 0 ||
+        old_lim.rlim_max != 16)
+        id_bad |= 1u << 12;
+    if (__bk_getrlimit(RLIMIT_NLIMITS, &rl) != -EINVAL) id_bad |= 1u << 13;
+    if (__bk_getrlimit(RLIMIT_STACK, &rl) != 0 || rl.rlim_cur == 0)
+        id_bad |= 1u << 16;
+    if (__bk_umask(077) != 022) id_bad |= 1u << 14;
+    if (__bk_umask(022) != 077) id_bad |= 1u << 15;
+
+    if (id_bad == 0) {
+        puts("[posix] identity, process groups, rlimits and umask");
+    } else {
+        printf("[posix] identity/rlimit syscalls failed: bad=0x%x\n", id_bad);
+        failures++;
+    }
+
     if (wt_bad == 0) {
         puts("[posix] wait4/waitid report exit codes, signals and SIGCHLD info");
     } else {

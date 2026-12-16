@@ -106,6 +106,19 @@
 .global __bk_unlinkat
 .global __bk_poll
 .global __bk_ppoll
+.global __bk_getuid
+.global __bk_geteuid
+.global __bk_getgid
+.global __bk_getegid
+.global __bk_gettid
+.global __bk_getpgid
+.global __bk_setpgid
+.global __bk_setsid
+.global __bk_getsid
+.global __bk_getrlimit
+.global __bk_setrlimit
+.global __bk_prlimit64
+.global __bk_umask
 .global __bk_clone
 .global __bk_wait4
 .global __bk_waitid
@@ -664,6 +677,71 @@ __bk_ppoll:
 
 __bk_wait4:
     mov x8, #137
+    svc #0
+    ret
+
+__bk_getuid:
+    mov x8, #140
+    svc #0
+    ret
+
+__bk_geteuid:
+    mov x8, #141
+    svc #0
+    ret
+
+__bk_getgid:
+    mov x8, #142
+    svc #0
+    ret
+
+__bk_getegid:
+    mov x8, #143
+    svc #0
+    ret
+
+__bk_gettid:
+    mov x8, #144
+    svc #0
+    ret
+
+__bk_getpgid:
+    mov x8, #145
+    svc #0
+    ret
+
+__bk_setpgid:
+    mov x8, #146
+    svc #0
+    ret
+
+__bk_setsid:
+    mov x8, #147
+    svc #0
+    ret
+
+__bk_getsid:
+    mov x8, #148
+    svc #0
+    ret
+
+__bk_getrlimit:
+    mov x8, #149
+    svc #0
+    ret
+
+__bk_setrlimit:
+    mov x8, #150
+    svc #0
+    ret
+
+__bk_prlimit64:
+    mov x8, #151
+    svc #0
+    ret
+
+__bk_umask:
+    mov x8, #152
     svc #0
     ret
 

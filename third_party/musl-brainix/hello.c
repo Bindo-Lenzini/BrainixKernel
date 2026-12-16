@@ -1,4 +1,5 @@
 // BrainixKernel musl smoke program.
+#define _GNU_SOURCE
 //
 // Linked against a stock musl 1.2.5 built for aarch64-linux-musl with the
 // Brainix syscall table. It exercises the libc startup (TLS, auxv), stdio,
@@ -8,6 +9,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,13 +107,27 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Identity, process groups, umask and resource limits through musl.
+    int id_ok = 0;
+    struct rlimit rl;
+    if (getuid() == geteuid() && getgid() == getegid() &&
+        gettid() == getpid() && getpgid(0) == getpid() &&
+        getsid(0) == getpid() && setsid() == getpid() &&
+        setpgid(0, 0) == 0 &&
+        getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur >= 3 &&
+        setrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        errno = 0;
+        id_ok = getrlimit(RLIMIT_NLIMITS, &rl) == -1 && errno == EINVAL &&
+                umask(077) == 022 && umask(022) == 077;
+    }
+
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
-           "dir=%d/%d unlink=%d/%d poll=%d wait=%d\n",
+           "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
-           entries, saw_hello, unlinked, gone, poll_ok, wait_ok);
+           entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
-            wait_ok)
+            wait_ok && id_ok)
         ? 0 : 2;
 }

@@ -412,6 +412,32 @@ typedef struct {
     uint64_t mask;
 } posix_sigaction_t;
 
+// Resource limits: `getrlimit`/`setrlimit`/`prlimit64` (asm-generic resource
+// numbers shared with aarch64).
+#define POSIX_RLIM_INFINITY (~0ULL)
+#define POSIX_RLIMIT_CPU        0
+#define POSIX_RLIMIT_FSIZE      1
+#define POSIX_RLIMIT_DATA       2
+#define POSIX_RLIMIT_STACK      3
+#define POSIX_RLIMIT_CORE       4
+#define POSIX_RLIMIT_RSS        5
+#define POSIX_RLIMIT_NPROC      6
+#define POSIX_RLIMIT_NOFILE     7
+#define POSIX_RLIMIT_MEMLOCK    8
+#define POSIX_RLIMIT_AS         9
+#define POSIX_RLIMIT_LOCKS      10
+#define POSIX_RLIMIT_SIGPENDING 11
+#define POSIX_RLIMIT_MSGQUEUE   12
+#define POSIX_RLIMIT_NICE       13
+#define POSIX_RLIMIT_RTPRIO     14
+#define POSIX_RLIMIT_RTTIME     15
+#define POSIX_RLIMIT_NLIMITS    16
+
+typedef struct {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+} posix_rlimit_t;
+
 // Linux AArch64 `struct rusage`: two `timeval`s plus 14 long counters
 // (144 bytes). Brainix accounts no CPU time yet, so wait4()/waitid() only ever
 // zero it.
@@ -776,6 +802,26 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 #endif
 #ifndef SI_TKILL
 #define SI_TKILL    POSIX_SI_TKILL
+#endif
+#ifndef RLIM_INFINITY
+#define RLIM_INFINITY POSIX_RLIM_INFINITY
+#define RLIMIT_CPU        POSIX_RLIMIT_CPU
+#define RLIMIT_FSIZE      POSIX_RLIMIT_FSIZE
+#define RLIMIT_DATA       POSIX_RLIMIT_DATA
+#define RLIMIT_STACK      POSIX_RLIMIT_STACK
+#define RLIMIT_CORE       POSIX_RLIMIT_CORE
+#define RLIMIT_RSS        POSIX_RLIMIT_RSS
+#define RLIMIT_NPROC      POSIX_RLIMIT_NPROC
+#define RLIMIT_NOFILE     POSIX_RLIMIT_NOFILE
+#define RLIMIT_MEMLOCK    POSIX_RLIMIT_MEMLOCK
+#define RLIMIT_AS         POSIX_RLIMIT_AS
+#define RLIMIT_LOCKS      POSIX_RLIMIT_LOCKS
+#define RLIMIT_SIGPENDING POSIX_RLIMIT_SIGPENDING
+#define RLIMIT_MSGQUEUE   POSIX_RLIMIT_MSGQUEUE
+#define RLIMIT_NICE       POSIX_RLIMIT_NICE
+#define RLIMIT_RTPRIO     POSIX_RLIMIT_RTPRIO
+#define RLIMIT_RTTIME     POSIX_RLIMIT_RTTIME
+#define RLIMIT_NLIMITS    POSIX_RLIMIT_NLIMITS
 #endif
 #ifndef WNOHANG
 #define WNOHANG     POSIX_WNOHANG

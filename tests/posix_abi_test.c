@@ -496,6 +496,22 @@ static void test_wait_and_rusage(void) {
           "struct rusage layout (two timevals + 14 counters)");
 }
 
+static void test_identity_and_limits(void) {
+    check(RLIMIT_CPU == 0 && RLIMIT_FSIZE == 1 && RLIMIT_DATA == 2 &&
+          RLIMIT_STACK == 3 && RLIMIT_CORE == 4 && RLIMIT_RSS == 5 &&
+          RLIMIT_NPROC == 6 && RLIMIT_NOFILE == 7 && RLIMIT_MEMLOCK == 8 &&
+          RLIMIT_AS == 9 && RLIMIT_LOCKS == 10 &&
+          RLIMIT_SIGPENDING == 11 && RLIMIT_MSGQUEUE == 12 &&
+          RLIMIT_NICE == 13 && RLIMIT_RTPRIO == 14 && RLIMIT_RTTIME == 15 &&
+          RLIMIT_NLIMITS == 16,
+          "rlimit resource numbers match asm-generic");
+    check(RLIM_INFINITY == ~0ULL, "RLIM_INFINITY is all ones");
+    check(sizeof(posix_rlimit_t) == 16 &&
+          offsetof(posix_rlimit_t, rlim_cur) == 0 &&
+          offsetof(posix_rlimit_t, rlim_max) == 8,
+          "struct rlimit layout (two 64-bit fields)");
+}
+
 static void test_iovec(void) {
     posix_iovec_t iov[3];
     char a[4] = {0};
@@ -580,6 +596,7 @@ int main(void) {
     test_file_control();
     test_poll_and_dirents();
     test_wait_and_rusage();
+    test_identity_and_limits();
     test_iovec();
     test_path_layer();
     test_startup_stack();
