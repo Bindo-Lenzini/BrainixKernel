@@ -422,6 +422,12 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 #define CLOCK_THREAD_CPUTIME_ID   POSIX_CLOCK_THREAD_CPUTIME_ID
 #define CLOCK_MONOTONIC_RAW       POSIX_CLOCK_MONOTONIC_RAW
 #endif
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME            POSIX_CLOCK_BOOTTIME
+#endif
+#ifndef TIMER_ABSTIME
+#define TIMER_ABSTIME             POSIX_TIMER_ABSTIME
+#endif
 #ifndef SEEK_SET
 #define SEEK_SET  POSIX_SEEK_SET
 #define SEEK_CUR  POSIX_SEEK_CUR
@@ -583,6 +589,22 @@ static inline void posix_timespec_from_ns(uint64_t ns,
     if (!out) return;
     out->tv_sec = (posix_time_t)(ns / 1000000000ULL);
     out->tv_nsec = (int64_t)(ns % 1000000000ULL);
+}
+
+// Convert an absolute deadline on a clock whose current value is `clock_now`
+// into an absolute deadline on the monotonic clock whose current value is
+// `mono_now` (the timescale the scheduler sleeps on). Returns 1 with
+// *mono_deadline set, 0 when the deadline has already expired, or -errno.
+static inline int posix_abs_deadline_to_mono(uint64_t clock_now,
+                                             uint64_t mono_now,
+                                             uint64_t abs_ns,
+                                             uint64_t *mono_deadline) {
+    if (!mono_deadline) return -POSIX_EINVAL;
+    if (abs_ns <= clock_now) return 0;
+    uint64_t delta = abs_ns - clock_now;
+    if (mono_now > UINT64_MAX - delta) return -POSIX_EOVERFLOW;
+    *mono_deadline = mono_now + delta;
+    return 1;
 }
 
 static inline void posix_timespec_from_ticks(uint64_t ticks, uint64_t freq,

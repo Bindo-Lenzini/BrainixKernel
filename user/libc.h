@@ -19,6 +19,10 @@ int     clock_gettime(int clock_id, posix_timespec_t *ts);
 int     clock_getres(int clock_id, posix_timespec_t *res);
 long    getrandom(void *buf, unsigned long len, unsigned int flags);
 int     nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
+// Like Linux/musl, returns the error number directly (no errno).
+int     clock_nanosleep(int clock_id, int flags,
+                        const posix_timespec_t *req,
+                        posix_timespec_t *rem);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

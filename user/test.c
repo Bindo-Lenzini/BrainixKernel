@@ -284,10 +284,16 @@ static int run_posix_signal_tests(void) {
         (void)ipc_send(sync_fds[1], "g", 1);
         close(sync_fds[1]);
         posix_timespec_t req = {1, 0};
+        posix_timespec_t rem = {-1, -1};
         errno = 0;
-        int sleep_ret = nanosleep(&req, 0);
+        int sleep_ret = nanosleep(&req, &rem);
         int sleep_errno = errno;
         if (sleep_ret != -1 || sleep_errno != EINTR || g_sig_eintr != 1)
+            ok = 0;
+        // POSIX fills `rem` with the unslept time when a relative sleep is
+        // interrupted (the child fires after 200 ms of a 1 s request).
+        if (rem.tv_sec != 0 || rem.tv_nsec <= 0 ||
+            rem.tv_nsec >= 1000000000LL)
             ok = 0;
         if (wait_child(child) != 0) ok = 0;
     } else {
@@ -295,6 +301,42 @@ static int run_posix_signal_tests(void) {
     }
     if (sync_fds[0] >= 0) close(sync_fds[0]);
     if (sync_fds[1] >= 0) close(sync_fds[1]);
+
+    // clock_nanosleep reports the error number itself (not -1/errno) and also
+    // fills `rem` for a relative sleep.
+    g_sig_eintr = 0;
+    int sync2_fds[2] = {-1, -1};
+    if (ok && ipc_pair(sync2_fds) != 0) ok = 0;
+    child = ok ? fork() : -1;
+    if (child == 0) {
+        close(sync2_fds[1]);
+        char go[1];
+        (void)ipc_recv_wait(sync2_fds[0], go, sizeof(go));
+        posix_timespec_t delay = {0, 200000000LL};
+        (void)nanosleep(&delay, 0);
+        (void)kill(getppid(), SIGUSR1);
+        exit(0);
+    }
+    if (child > 0) {
+        close(sync2_fds[0]);
+        (void)ipc_send(sync2_fds[1], "g", 1);
+        close(sync2_fds[1]);
+        posix_timespec_t req = {1, 0};
+        posix_timespec_t rem = {-1, -1};
+        errno = 0;
+        int cn_ret = clock_nanosleep(CLOCK_MONOTONIC, 0, &req, &rem);
+        int cn_errno = errno;
+        if (cn_ret != EINTR || cn_errno != 0 || g_sig_eintr != 1)
+            ok = 0;
+        if (rem.tv_sec != 0 || rem.tv_nsec <= 0 ||
+            rem.tv_nsec >= 1000000000LL)
+            ok = 0;
+        if (wait_child(child) != 0) ok = 0;
+    } else {
+        ok = 0;
+    }
+    if (sync2_fds[0] >= 0) close(sync2_fds[0]);
+    if (sync2_fds[1] >= 0) close(sync2_fds[1]);
 
     step = 7;
     // SA_RESTART restarts a blocking IPC receive after the handler returns.
@@ -506,6 +548,50 @@ static int run_posix_tests(void) {
         puts("[posix] nanosleep advances CLOCK_MONOTONIC and validates input");
     } else {
         puts("[posix] nanosleep failed");
+        failures++;
+    }
+
+    // clock_nanosleep: relative, absolute, already-expired, and error returns
+    // (POSIX returns the error number directly instead of -1/errno).
+    posix_timespec_t cn_req = {0, 20000000LL};
+    posix_timespec_t cn_rem = {0, 0};
+    errno = 0;
+    int cn_rel = clock_nanosleep(CLOCK_MONOTONIC, 0, &cn_req, &cn_rem);
+    int cn_rel_errno = errno;
+    posix_timespec_t cn_abs_req;
+    int cn_abs_ok = clock_gettime(CLOCK_MONOTONIC, &cn_abs_req) == 0;
+    if (cn_abs_ok) {
+        cn_abs_req.tv_nsec += 20000000LL;
+        if (cn_abs_req.tv_nsec >= 1000000000LL) {
+            cn_abs_req.tv_nsec -= 1000000000LL;
+            cn_abs_req.tv_sec += 1;
+        }
+    }
+    int cn_abs = cn_abs_ok
+        ? clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &cn_abs_req, &cn_rem)
+        : -1;
+    posix_timespec_t cn_after;
+    long long cn_elapsed = -1;
+    if (cn_abs_ok && clock_gettime(CLOCK_MONOTONIC, &cn_after) == 0) {
+        cn_elapsed = (cn_after.tv_sec - cn_abs_req.tv_sec) * 1000000000LL +
+                     (cn_after.tv_nsec - cn_abs_req.tv_nsec);
+    }
+    posix_timespec_t cn_past = {0, 0};
+    int cn_past_ret = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME,
+                                      &cn_past, 0);
+    int cn_bad_clock = clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &cn_req, 0);
+    int cn_bad_flags = clock_nanosleep(CLOCK_MONOTONIC, 0x2, &cn_req, 0);
+    int cn_null = clock_nanosleep(CLOCK_MONOTONIC, 0, 0, 0);
+    if (cn_rel == 0 && cn_rel_errno == 0 && cn_abs_ok && cn_abs == 0 &&
+        cn_elapsed >= 0 && cn_past_ret == 0 &&
+        cn_bad_clock == EINVAL && cn_bad_flags == EINVAL &&
+        cn_null == EFAULT) {
+        puts("[posix] clock_nanosleep sleeps relative/absolute and validates input");
+    } else {
+        printf("[posix] clock_nanosleep failed: rel=%d errno=%d abs=%d "
+               "elapsed=%lld clock=%d flags=%d null=%d\n",
+               cn_rel, cn_rel_errno, cn_abs, cn_elapsed, cn_bad_clock,
+               cn_bad_flags, cn_null);
         failures++;
     }
 

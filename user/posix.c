@@ -76,6 +76,13 @@ int nanosleep(const posix_timespec_t *req, posix_timespec_t *rem) {
     return posix_result(__bk_nanosleep(req, rem));
 }
 
+// POSIX: clock_nanosleep() returns the error number itself instead of -1/errno.
+int clock_nanosleep(int clock_id, int flags, const posix_timespec_t *req,
+                    posix_timespec_t *rem) {
+    long ret = __bk_clock_nanosleep(clock_id, flags, req, rem);
+    return ret < 0 ? (int)-ret : 0;
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

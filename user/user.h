@@ -78,6 +78,7 @@
 #define SYS_RT_SIGPROCMASK 103
 #define SYS_KILL           104
 #define SYS_RT_SIGRETURN   105
+#define SYS_CLOCK_NANOSLEEP 106
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -211,6 +212,8 @@ long __bk_clock_gettime(int clock_id, posix_timespec_t *ts);
 long __bk_clock_getres(int clock_id, posix_timespec_t *res);
 long __bk_getrandom(void *buf, unsigned long len, unsigned int flags);
 long __bk_nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
+long __bk_clock_nanosleep(int clock_id, int flags,
+                          const posix_timespec_t *req, posix_timespec_t *rem);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
                long offset);
 long __bk_munmap(void *addr, unsigned long len);

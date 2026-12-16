@@ -168,6 +168,20 @@ static void test_timespec(void) {
     posix_timespec_from_ticks(24000000ULL * 1000ULL, 0, &out);
     check(out.tv_sec == 24000000000LL && out.tv_nsec == 0,
           "zero frequency fallback does not divide by zero");
+
+    uint64_t mono_deadline = 0;
+    check(posix_abs_deadline_to_mono(1000, 500, 4000, &mono_deadline) == 1 &&
+          mono_deadline == 3500,
+          "absolute deadline converts to monotonic");
+    check(posix_abs_deadline_to_mono(4000, 500, 4000, &mono_deadline) == 0,
+          "expired absolute deadline reports 0");
+    check(posix_abs_deadline_to_mono(9000, 500, 1000, &mono_deadline) == 0,
+          "past absolute deadline reports 0");
+    check(posix_abs_deadline_to_mono(0, UINT64_MAX - 10, 100,
+                                     &mono_deadline) == -POSIX_EOVERFLOW,
+          "absolute deadline overflow rejected");
+    check(posix_abs_deadline_to_mono(0, 0, 100, 0) == -POSIX_EINVAL,
+          "NULL monotonic deadline rejected");
     posix_timespec_from_ticks(1000000000ULL, 1000000000ULL, &out);
     check(out.tv_sec == 1 && out.tv_nsec == 0,
           "1 GHz counter one second");

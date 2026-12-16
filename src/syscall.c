@@ -57,6 +57,32 @@ static uint64_t syscall_errno(int err) {
     return (uint64_t)(int64_t)(-(int64_t)err);
 }
 
+// A signal that interrupted a sleep reports the unslept time through the
+// caller's `rem` pointer (POSIX: relative sleeps only) and clears the per-task
+// deadline. The pointer comes from the saved syscall arguments because the
+// signal may be delivered only after the syscall body has returned.
+static void sleep_report_remaining(task_t *cur, const uint64_t *f, uint64_t nr) {
+    uint64_t deadline = cur ? cur->sleep_deadline_ns : 0;
+    if (cur) cur->sleep_deadline_ns = 0;
+    if (!cur || !f || deadline == 0) return;
+
+    const posix_timespec_t *rem;
+    if (nr == SYS_NANOSLEEP) {
+        rem = (const posix_timespec_t *)(uintptr_t)f[1];
+    } else if (nr == SYS_CLOCK_NANOSLEEP) {
+        if (f[1] & POSIX_TIMER_ABSTIME) return;   // rem is not updated
+        rem = (const posix_timespec_t *)(uintptr_t)f[3];
+    } else {
+        return;
+    }
+    if (!rem) return;
+
+    uint64_t now = now_ns();
+    posix_timespec_t ts;
+    posix_timespec_from_ns(deadline > now ? deadline - now : 0, &ts);
+    (void)copy_to_user((void *)(uintptr_t)rem, &ts, sizeof(ts));
+}
+
 // A signal that arrived while the task was blocked in (or entering) a syscall
 // turns into EINTR, unless the handler asked for SA_RESTART and the syscall is
 // restartable. For a restart we save the syscall arguments; sigreturn rewinds
@@ -72,12 +98,12 @@ static int syscall_take_interrupt(task_t *cur, uint64_t *f, uint64_t nr) {
         return 0;
     }
 
-    // nanosleep reports EINTR and never restarts, even with SA_RESTART.
-    if (nr == SYS_NANOSLEEP) cur->sleep_deadline_ns = 0;
+    // Sleeps report EINTR and never restart, even with SA_RESTART.
+    int is_sleep = nr == SYS_NANOSLEEP || nr == SYS_CLOCK_NANOSLEEP;
+    if (is_sleep) sleep_report_remaining(cur, f, nr);
 
     int restart = cur->sig.handler[signo] > 1 &&
-                  (cur->sig.flags[signo] & POSIX_SA_RESTART) &&
-                  nr != SYS_NANOSLEEP;
+                  (cur->sig.flags[signo] & POSIX_SA_RESTART) && !is_sleep;
     if (restart) {
         for (int i = 0; i < 6; i++) cur->sig.restart_args[i] = f[i];
         cur->sig.restart_armed = 1;
@@ -2117,6 +2143,8 @@ static uint64_t sys_getrandom(void *user_buf, uint64_t len,
 
 static uint64_t sys_nanosleep(const posix_timespec_t *user_req,
                               posix_timespec_t *user_rem) {
+    // `rem` is filled from the saved argument only when a signal interrupts
+    // the sleep (see sleep_report_remaining); a normal wake never writes it.
     (void)user_rem;
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
@@ -2146,6 +2174,56 @@ static uint64_t sys_nanosleep(const posix_timespec_t *user_req,
     if (now > UINT64_MAX - duration_ns)
         return syscall_errno(POSIX_EOVERFLOW);
     uint64_t deadline = now + duration_ns;
+    if (deadline == 0) return syscall_errno(POSIX_EOVERFLOW);
+    cur->sleep_deadline_ns = deadline;
+    return SYSCALL_NANOSLEEP_PENDING;
+}
+
+// clock_nanosleep(clockid, flags, req, rem): relative or absolute sleep on a
+// POSIX clock. The scheduler still sleeps on the monotonic timescale, so an
+// absolute deadline is converted to monotonic (CLOCK_REALTIME has only
+// one-second resolution here, so absolute realtime sleeps are quantised).
+static uint64_t sys_clock_nanosleep(int clock_id, int flags,
+                                    const posix_timespec_t *user_req) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (!posix_clock_supported(clock_id)) return syscall_errno(POSIX_EINVAL);
+    if (flags & ~POSIX_TIMER_ABSTIME) return syscall_errno(POSIX_EINVAL);
+
+    // Retry after a wakeup: the absolute monotonic deadline is kept in the
+    // task so spurious wakeups never restart the full sleep.
+    if (cur->sleep_deadline_ns != 0) {
+        if (now_ns() >= cur->sleep_deadline_ns) {
+            cur->sleep_deadline_ns = 0;
+            return 0;
+        }
+        return SYSCALL_NANOSLEEP_PENDING;
+    }
+
+    if (!user_req) return syscall_errno(POSIX_EFAULT);
+    posix_timespec_t req;
+    if (copy_from_user(&req, user_req, sizeof(req)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    if (!posix_timespec_valid(&req))
+        return syscall_errno(POSIX_EINVAL);
+    uint64_t req_ns = 0;
+    int rc = posix_timespec_to_ns(&req, &req_ns);
+    if (rc < 0) return syscall_errno(-rc);
+
+    uint64_t now = now_ns();
+    uint64_t deadline;
+    if (flags & POSIX_TIMER_ABSTIME) {
+        uint64_t clock_now = clock_id == POSIX_CLOCK_REALTIME
+            ? rtc_epoch_seconds() * 1000000000ULL : now;
+        rc = posix_abs_deadline_to_mono(clock_now, now, req_ns, &deadline);
+        if (rc < 0) return syscall_errno(-rc);
+        if (rc == 0) return 0;               // already expired
+    } else {
+        if (req_ns == 0) return 0;
+        if (now > UINT64_MAX - req_ns)
+            return syscall_errno(POSIX_EOVERFLOW);
+        deadline = now + req_ns;
+    }
     if (deadline == 0) return syscall_errno(POSIX_EOVERFLOW);
     cur->sleep_deadline_ns = deadline;
     return SYSCALL_NANOSLEEP_PENDING;
@@ -3244,6 +3322,9 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_NANOSLEEP)
         ret = sys_nanosleep((const posix_timespec_t *)a0,
                             (posix_timespec_t *)a1);
+    if (nr == SYS_CLOCK_NANOSLEEP)
+        ret = sys_clock_nanosleep((int)a0, (int)a1,
+                                  (const posix_timespec_t *)a2);
     if (nr == SYS_MMAP)
         ret = sys_mmap((void *)a0, a1, (int)a2, (int)a3, (int)a4,
                        (int64_t)a5); // a5 = file offset
@@ -3260,16 +3341,16 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_KILL)
         ret = sys_kill((int64_t)a0, (int)a1);
 
-    // nanosleep stores a per-task monotonic deadline and must block until the
-    // timer IRQ advances it past that deadline; on wake the SVC is retried
-    // (ELR rewound by sched_block_retry_gen), so no wakeup is lost.
+    // nanosleep/clock_nanosleep store a per-task monotonic deadline and must
+    // block until the timer IRQ advances it past that deadline; on wake the
+    // SVC is retried (ELR rewound by sched_block_retry_gen), so no wakeup is
+    // lost.
     if (ret == SYSCALL_NANOSLEEP_PENDING) {
         uint64_t saved_elr = f[0x100 / 8];
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
         if (next_sp == sp && f[0x100 / 8] == saved_elr) {
             if (syscall_take_interrupt(cur, f, nr)) return sp;
-            task_t *sleeper = sched_current();
-            if (sleeper) sleeper->sleep_deadline_ns = 0;
+            sleep_report_remaining(cur, f, nr);
             f[0] = syscall_errno(POSIX_EINTR);
             return sp;
         }

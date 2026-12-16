@@ -120,6 +120,8 @@
 #define SYS_RT_SIGPROCMASK    103
 #define SYS_KILL              104
 #define SYS_RT_SIGRETURN      105
+// clock_nanosleep (Roadmap 2.0 item 3); returns the error number itself.
+#define SYS_CLOCK_NANOSLEEP   106
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

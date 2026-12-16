@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–105, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–106, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -102,16 +102,19 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
-- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–105
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–106
   (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
   `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`,
-  `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`)
+  `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`, `clock_nanosleep`)
   return negative POSIX errnos and have `errno`-translating wrappers in
-  `user/posix.c`. `include/posix_abi.h` defines Linux/musl AArch64-compatible
+  `user/posix.c` (`clock_nanosleep` returns the error number itself, as POSIX
+  specifies). `include/posix_abi.h` defines Linux/musl AArch64-compatible
   errno values, a 128-byte `struct stat` layout, `utsname`, `timespec`, clocks,
-  file modes, `PROT_*`/`MAP_*`, signals/`sigset_t`/`sigaction`, and pure
-  conversion/validation helpers.
-  `nanosleep` blocks on a per-task monotonic deadline woken by the timer IRQ;
+  file modes, `PROT_*`/`MAP_*`, signals/`sigset_t`/`sigaction`/`siginfo_t`, and
+  pure conversion/validation helpers.
+  `nanosleep` and `clock_nanosleep` block on a per-task monotonic deadline
+  woken by the timer IRQ (relative or `TIMER_ABSTIME`, with the unslept time
+  reported through `rem` when a signal interrupts a relative sleep);
   VFS proxy descriptors support `lseek` and `fstat` through validated broker
   RPCs. `mmap` implements private anonymous mappings from a per-task arena with
   demand-zero pages, `munmap` frees them, and `mprotect` supports
@@ -258,6 +261,35 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — `clock_nanosleep` and sleep remaining time (Roadmap 2.0 item 3)
+
+- **Syscall 106** (`SYS_CLOCK_NANOSLEEP`): `clock_nanosleep(clockid, flags,
+  req, rem)` supports relative and `TIMER_ABSTIME` sleeps on
+  `CLOCK_REALTIME`/`MONOTONIC`/`MONOTONIC_RAW`/`BOOTTIME`. The scheduler still
+  sleeps on the monotonic timescale, so an absolute deadline is converted with
+  the new `posix_abs_deadline_to_mono()` helper; an already-expired absolute
+  request returns 0 without blocking. `CLOCK_REALTIME` comes from the PL031 RTC
+  with one-second resolution, so absolute realtime sleeps are quantised.
+  Unknown clocks, extra `flags`, and invalid `timespec` values return `EINVAL`;
+  a null `req` returns `EFAULT`.
+- **Return convention**: like Linux/musl, the libc `clock_nanosleep()` returns
+  the error number itself (`EINTR`, `EINVAL`, ...) and never touches `errno`;
+  the raw syscall keeps the negative-errno convention.
+- **Remaining time**: an interrupted *relative* `nanosleep`/`clock_nanosleep`
+  now writes the unslept time to `rem` (from the saved argument, since the
+  signal is delivered after the syscall body). Absolute sleeps leave `rem`
+  untouched, as POSIX specifies.
+- **`EINTR`**: both sleeps report `EINTR` and never restart under
+  `SA_RESTART`; the per-task deadline is cleared when the signal is taken.
+- **Validation**: `tests/posix_abi_test.c` grew 5 deadline-conversion checks
+  (1325 total, 0 fail). The guest suite sleeps relative and absolute on
+  `CLOCK_MONOTONIC`, checks that an expired absolute request returns
+  immediately, validates `EINVAL`/`EFAULT`, and interrupts a 1 s relative
+  `clock_nanosleep` with `SIGUSR1` to check the returned `EINTR` and a non-zero
+  `rem`. QEMU smoke passes (`SMOKE_OK`).
+- **Follow-ups**: `fcntl`/`ioctl`, `readv`/`writev`, and the
+  `getcwd`/`access`/`openat` layer.
 
 ### 2026-12-16 — `SA_SIGINFO` and `siginfo_t` (Roadmap 2.0 item 3)
 
@@ -1261,10 +1293,11 @@ certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
   groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
-  POSIX syscalls (89–105) report negative POSIX errnos, while legacy syscalls
+  POSIX syscalls (89–106) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
-  source), `nanosleep` does not fill the remaining-time pointer yet, and
+  source), `nanosleep`/`clock_nanosleep` fill `rem` only when a signal
+  interrupts a relative sleep (absolute sleeps never report it), and
   `stat`/`fstat` report synthetic metadata for non-BKFS descriptors. `mmap`
   supports only private anonymous mappings (no file-backed/shared/demand-paged
   mappings yet) and `munmap` frees pages without reusing the VA range; there is
@@ -1272,7 +1305,8 @@ certification.
   bounds. Signals are delivered only when a task returns to EL0. A deliverable
   signal wakes a task blocked in a syscall and the syscall reports `EINTR`;
   `SA_RESTART` re-issues the interrupted syscall after the handler, but
-  `nanosleep` never restarts and its remaining-time pointer is not filled.
+  `nanosleep`/`clock_nanosleep` never restart (they report `EINTR` and the
+  unslept time).
   `SA_SIGINFO` handlers get a `siginfo_t` and a compact Brainix
   `ucontext_t` (not the full Linux 4 KB sigcontext), kernel faults do not yet
   raise catchable `SIGSEGV`/`SIGBUS`/`SIGILL` (a bad user access kills the task
@@ -1373,7 +1407,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–105, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, and `SA_SIGINFO`/`siginfo_t`); full musl integration, file-backed mappings, `clock_nanosleep`/`fcntl`/`ioctl`/`readv`/`writev`/`openat`, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–106, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, and `SA_SIGINFO`/`siginfo_t`); full musl integration, file-backed mappings, `fcntl`/`ioctl`/`readv`/`writev`/`openat`, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |
