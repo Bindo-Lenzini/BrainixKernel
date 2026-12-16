@@ -420,6 +420,25 @@ static int run_posix_signal_tests(void) {
 // (getpid/getppid, uname, clock_gettime/res, getrandom, nanosleep), stat/fstat
 // and lseek over both the VFS proxy (initrd + BKFS backend) and direct paths,
 // plus the -errno -> -1/errno wrapper translation in user/posix.c.
+// Run test.elf --cloexec-probe <fd> in a child and return its status (or -1).
+static int run_cloexec_probe(int fd) {
+    char fd_text[12];
+    itoa(fd, fd_text);
+    char *exec_args[] = {"test.elf", "--cloexec-probe", fd_text, 0};
+    int child = fork();
+    if (child == 0) {
+        exec("test.elf", exec_args);
+        exit(1);
+    }
+    if (child < 0) return -1;
+    int status = IPC_EAGAIN;
+    while (status == IPC_EAGAIN) {
+        status = wait(child);
+        if (status == IPC_EAGAIN) yield();
+    }
+    return status;
+}
+
 static int run_posix_tests(void) {
     int failures = 0;
 
@@ -704,6 +723,88 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // fcntl/ioctl: descriptor status flags, F_DUPFD, FD_CLOEXEC across exec,
+    // and the tty metadata ioctls answered by the kernel console.
+    unsigned fc_bad = 0;
+    int console_fl = fcntl(1, F_GETFL);
+    if (console_fl < 0 || (console_fl & POSIX_O_ACCMODE) != POSIX_O_RDWR ||
+        !(console_fl & POSIX_O_LARGEFILE))
+        fc_bad |= 1u << 0;
+    posix_winsize_t ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(1, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0 || ws.ws_col == 0)
+        fc_bad |= 1u << 1;
+    posix_termios_t tio;
+    memset(&tio, 0, sizeof(tio));
+    if (ioctl(1, TCGETS, &tio) != 0 || (tio.c_lflag & 0x2) == 0 ||
+        tio.c_cc[6] != 1)
+        fc_bad |= 1u << 2;
+    errno = 0;
+    if (ioctl(1, 0xdeadbeefUL, 0) != -1 || errno != ENOTTY)
+        fc_bad |= 1u << 3;
+
+    int fcntl_fd = open("fcntl-test.tmp", O_CREAT | O_TRUNC | O_RDWR);
+    if (fcntl_fd < 0) {
+        fc_bad |= 1u << 4;
+    } else {
+        errno = 0;
+        if (ioctl(fcntl_fd, TIOCGWINSZ, &ws) != -1 || errno != ENOTTY)
+            fc_bad |= 1u << 5;
+        errno = 0;
+        if (fcntl(100, F_GETFD) != -1 || errno != EBADF)
+            fc_bad |= 1u << 6;
+        if (fcntl(fcntl_fd, F_GETFD) != 0 ||
+            fcntl(fcntl_fd, F_SETFD, FD_CLOEXEC) != 0 ||
+            fcntl(fcntl_fd, F_GETFD) != FD_CLOEXEC ||
+            fcntl(fcntl_fd, F_SETFD, 0) != 0 ||
+            fcntl(fcntl_fd, F_GETFD) != 0)
+            fc_bad |= 1u << 7;
+        // O_APPEND sends every write to the current EOF regardless of offset.
+        int append_w = (int)write(fcntl_fd, "hi", 2);
+        int setfl = fcntl(fcntl_fd, F_SETFL, POSIX_O_APPEND);
+        int append_fl = fcntl(fcntl_fd, F_GETFL);
+        int bang_w = (int)write(fcntl_fd, "!", 1);
+        int nb_set = fcntl(fcntl_fd, F_SETFL,
+                           POSIX_O_NONBLOCK | POSIX_O_APPEND);
+        int nb_fl = fcntl(fcntl_fd, F_GETFL);
+        if (append_w != 2 || lseek(fcntl_fd, 0, SEEK_SET) != 0 ||
+            setfl != 0 || (append_fl & POSIX_O_APPEND) == 0 ||
+            bang_w != 1 || nb_set != 0 ||
+            (nb_fl & POSIX_O_NONBLOCK) == 0)
+            fc_bad |= 1u << 8;
+        char fcbuf[4];
+        memset(fcbuf, 0, sizeof(fcbuf));
+        int rb = lseek(fcntl_fd, 0, SEEK_SET) == 0
+                     ? (int)read(fcntl_fd, fcbuf, 3) : -1;
+        if (rb != 3 || memcmp(fcbuf, "hi!", 3) != 0)
+            fc_bad |= 1u << 9;
+        int dupfd = fcntl(fcntl_fd, F_DUPFD, 10);
+        if (dupfd < 10 || dupfd == fcntl_fd || fstat(dupfd, &st) != 0)
+            fc_bad |= 1u << 10;
+        if (dupfd >= 0) close(dupfd);
+        // FD_CLOEXEC closes the descriptor across exec: the control child (no
+        // FD_CLOEXEC) still reads hello.txt, the flagged one gets EBADF.
+        int probe_fd = open("hello.txt", O_RDONLY);
+        if (probe_fd < 0) {
+            fc_bad |= 1u << 11;
+        } else {
+            if (run_cloexec_probe(probe_fd) != 1) fc_bad |= 1u << 12;
+            if (fcntl(probe_fd, F_SETFD, FD_CLOEXEC) != 0)
+                fc_bad |= 1u << 13;
+            else if (run_cloexec_probe(probe_fd) != 0)
+                fc_bad |= 1u << 14;
+        }
+        if (probe_fd >= 0) close(probe_fd);
+        close(fcntl_fd);
+    }
+    if (fc_bad == 0) {
+        puts("[posix] fcntl/ioctl manage descriptor flags and tty metadata");
+    } else {
+        printf("[posix] fcntl/ioctl failed: bad=0x%x fd=%d fl=0x%x\n",
+               fc_bad, fcntl_fd, console_fl);
+        failures++;
+    }
+
     return failures;
 }
 
@@ -728,6 +829,13 @@ static int console_stdio_requires_capability(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--cloexec-probe") == 0) {
+        int fd = atoi(argv[2]);
+        char byte = 0;
+        // 1: the descriptor survived exec and still reads; 0: it was closed.
+        return read(fd, &byte, 1) == 1 && byte == 'H' ? 1 : 0;
+    }
+
     if (argc == 3 && strcmp(argv[1], "--vfs-read-fd") == 0) {
         int fd = atoi(argv[2]);
         char byte = 0;

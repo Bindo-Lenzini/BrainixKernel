@@ -42,6 +42,8 @@ static void fds_init(task_fd_t *fds) {
         fds[i].src        = TFD_UNUSED;
         fds[i].flags      = 0;
         fds[i].offset     = 0;
+        fds[i].fd_flags   = 0;
+        fds[i].status_flags = 0;
         fds[i].file       = 0;
         fds[i].bkfs_inode = -1;
         fds[i].pipe_idx   = -1;
@@ -110,6 +112,9 @@ static task_t *alloc_task(const char *name,
     t->dev_irq_count = 0;
     t->sleep_deadline_ns = 0;
     t->mmap_base = 0;
+    t->console_status = 0;
+    t->console_rows = 24;
+    t->console_cols = 80;
     signal_task_init(&t->sig);
     for (int fi = 0; fi < FP_STATE_WORDS; fi++) t->fp_state[fi] = 0;
     fds_init(t->fds);
@@ -273,6 +278,8 @@ void task_fd_release(task_fd_t *fd, cspace_t *cs) {
     fd->src        = TFD_UNUSED;
     fd->flags      = 0;
     fd->offset     = 0;
+    fd->fd_flags   = 0;
+    fd->status_flags = 0;
     fd->file       = 0;
     fd->bkfs_inode = -1;
     fd->pipe_idx   = -1;
@@ -631,6 +638,9 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->exit_signal = 0;
     child->heap_end   = parent->heap_end;
     child->mmap_base  = parent->mmap_base;
+    child->console_status = parent->console_status;
+    child->console_rows = parent->console_rows;
+    child->console_cols = parent->console_cols;
     signal_task_fork(&child->sig, &parent->sig);
     child->to_window  = parent->to_window;
     child->console_server = 0; // Сбрасываем роли, наследовать их опасно

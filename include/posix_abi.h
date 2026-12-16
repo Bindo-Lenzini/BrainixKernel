@@ -225,6 +225,73 @@ typedef struct {
 #define POSIX_GRND_ALL      (POSIX_GRND_NONBLOCK | POSIX_GRND_RANDOM | \
                              POSIX_GRND_INSECURE)
 
+// open(2) flags (asm-generic/AArch64 values; note that O_TRUNC/O_EXCL differ
+// from the kernel's internal legacy encoding used by the raw open syscall).
+#define POSIX_O_ACCMODE   00000003
+#define POSIX_O_RDONLY    00000000
+#define POSIX_O_WRONLY    00000001
+#define POSIX_O_RDWR      00000002
+#define POSIX_O_CREAT     00000100
+#define POSIX_O_EXCL      00000200
+#define POSIX_O_NOCTTY    00000400
+#define POSIX_O_TRUNC     00001000
+#define POSIX_O_APPEND    00002000
+#define POSIX_O_NONBLOCK  00004000
+#define POSIX_O_DSYNC     00010000
+#define POSIX_O_DIRECT    00040000
+#define POSIX_O_LARGEFILE 00100000
+#define POSIX_O_DIRECTORY 00200000
+#define POSIX_O_NOFOLLOW  00400000
+#define POSIX_O_NOATIME   01000000
+#define POSIX_O_CLOEXEC   02000000
+
+// fcntl(2) commands and FD_CLOEXEC.
+#define POSIX_F_DUPFD          0
+#define POSIX_F_GETFD          1
+#define POSIX_F_SETFD          2
+#define POSIX_F_GETFL          3
+#define POSIX_F_SETFL          4
+#define POSIX_F_GETLK          5
+#define POSIX_F_SETLK          6
+#define POSIX_F_SETLKW         7
+#define POSIX_F_SETOWN         8
+#define POSIX_F_GETOWN         9
+#define POSIX_F_DUPFD_CLOEXEC  1030
+#define POSIX_FD_CLOEXEC       1
+
+// ioctl(2) requests used by libc (isatty/tcgetattr/winsize) and the termios
+// structures they exchange.
+#define POSIX_TCGETS      0x5401
+#define POSIX_TCSETS      0x5402
+#define POSIX_TCSETSW     0x5403
+#define POSIX_TCSETSF     0x5404
+#define POSIX_TCFLSH      0x540B
+#define POSIX_TIOCGPGRP   0x540F
+#define POSIX_TIOCSPGRP   0x5410
+#define POSIX_TIOCGWINSZ  0x5413
+#define POSIX_TIOCSWINSZ  0x5414
+#define POSIX_FIONREAD    0x541B
+#define POSIX_FIONBIO     0x5421
+
+#define POSIX_NCCS 19
+
+// asm-generic termios (36 bytes on AArch64).
+typedef struct {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t  c_line;
+    uint8_t  c_cc[POSIX_NCCS];
+} posix_termios_t;
+
+typedef struct {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+} posix_winsize_t;
+
 // mmap/mprotect constants (Linux AArch64 values).
 #define POSIX_PROT_NONE  0x0
 #define POSIX_PROT_READ  0x1
@@ -427,6 +494,37 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 #endif
 #ifndef TIMER_ABSTIME
 #define TIMER_ABSTIME             POSIX_TIMER_ABSTIME
+#endif
+// Unprefixed O_* names are intentionally left to the libc layer: the Brainix
+// raw open syscall still uses its historical internal encoding, so the
+// POSIX_-prefixed values above are translated in user/posix.c.
+#ifndef F_DUPFD
+#define F_DUPFD          POSIX_F_DUPFD
+#define F_GETFD          POSIX_F_GETFD
+#define F_SETFD          POSIX_F_SETFD
+#define F_GETFL          POSIX_F_GETFL
+#define F_SETFL          POSIX_F_SETFL
+#define F_GETLK          POSIX_F_GETLK
+#define F_SETLK          POSIX_F_SETLK
+#define F_SETLKW         POSIX_F_SETLKW
+#define F_SETOWN         POSIX_F_SETOWN
+#define F_GETOWN         POSIX_F_GETOWN
+#define F_DUPFD_CLOEXEC  POSIX_F_DUPFD_CLOEXEC
+#define FD_CLOEXEC       POSIX_FD_CLOEXEC
+#endif
+#ifndef TCGETS
+#define TCGETS      POSIX_TCGETS
+#define TCSETS      POSIX_TCSETS
+#define TCSETSW     POSIX_TCSETSW
+#define TCSETSF     POSIX_TCSETSF
+#define TCFLSH      POSIX_TCFLSH
+#define TIOCGPGRP   POSIX_TIOCGPGRP
+#define TIOCSPGRP   POSIX_TIOCSPGRP
+#define TIOCGWINSZ  POSIX_TIOCGWINSZ
+#define TIOCSWINSZ  POSIX_TIOCSWINSZ
+#define FIONREAD    POSIX_FIONREAD
+#define FIONBIO     POSIX_FIONBIO
+#define NCCS        POSIX_NCCS
 #endif
 #ifndef SEEK_SET
 #define SEEK_SET  POSIX_SEEK_SET

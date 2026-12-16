@@ -3,6 +3,7 @@
 // New kernel syscalls return a negative POSIX errno on failure; these wrappers
 // translate that into the standard -1 return with `errno` set.
 
+#include <stdarg.h>
 #include "user.h"
 #include "libc.h"
 #include "vfs.h"
@@ -81,6 +82,24 @@ int clock_nanosleep(int clock_id, int flags, const posix_timespec_t *req,
                     posix_timespec_t *rem) {
     long ret = __bk_clock_nanosleep(clock_id, flags, req, rem);
     return ret < 0 ? (int)-ret : 0;
+}
+
+// fcntl/ioctl are variadic like their POSIX prototypes; a missing argument is
+// read as 0 (only F_GETFD/F_GETFL and no-argument ioctls omit it).
+int fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    return posix_result(__bk_fcntl(fd, cmd, arg));
+}
+
+int ioctl(int fd, unsigned long request, ...) {
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return posix_result(__bk_ioctl(fd, request, (unsigned long)arg));
 }
 
 posix_pid_t getpid(void) {

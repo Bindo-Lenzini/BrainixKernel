@@ -23,6 +23,8 @@ int     nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
 int     clock_nanosleep(int clock_id, int flags,
                         const posix_timespec_t *req,
                         posix_timespec_t *rem);
+int     fcntl(int fd, int cmd, ...);
+int     ioctl(int fd, unsigned long request, ...);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

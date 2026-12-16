@@ -87,6 +87,8 @@
 .global __bk_getrandom
 .global __bk_nanosleep
 .global __bk_clock_nanosleep
+.global __bk_fcntl
+.global __bk_ioctl
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -542,6 +544,16 @@ __bk_nanosleep:
 
 __bk_clock_nanosleep:
     mov x8, #106
+    svc #0
+    ret
+
+__bk_fcntl:
+    mov x8, #107
+    svc #0
+    ret
+
+__bk_ioctl:
+    mov x8, #108
     svc #0
     ret
 

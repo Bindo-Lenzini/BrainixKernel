@@ -34,11 +34,20 @@
 #define FD_RIGHT_DELEGATE IPC_FILE_RIGHT_DELEGATE
 #define FD_RIGHT_ALL      IPC_FILE_RIGHT_ALL
 
+// Per-descriptor flags (task_fd_t.fd_flags / status_flags).
+#define FD_FLAG_CLOEXEC    0x01
+#define FD_STATUS_APPEND   0x01
+#define FD_STATUS_NONBLOCK 0x02
+
 typedef struct {
     int      used;
     int      src;         // TFD_*
     int      flags;
     uint32_t offset;
+    // Per-descriptor status kept out of `flags` (which holds the raw open
+    // encoding): FD_FLAG_CLOEXEC and the fcntl F_SETFL status bits.
+    uint8_t  fd_flags;     // FD_FLAG_CLOEXEC
+    uint8_t  status_flags; // FD_STATUS_APPEND | FD_STATUS_NONBLOCK
 
     // TFD_INITRD:
     const void *file;
@@ -111,6 +120,11 @@ typedef struct task {
     // POSIX signal handlers, masks, and pending set (Roadmap 2.0 item 3).
     task_signal_t sig;
     task_fd_t     fds[TASK_MAX_FDS];
+    // Console (implicit fds 0-2) fcntl F_SETFL status bits and the geometry
+    // reported by TIOCGWINSZ (there is no line discipline).
+    uint8_t       console_status;
+    uint16_t      console_rows;
+    uint16_t      console_cols;
     struct cred  *cred;
     // Full SIMD/FP context (V0-V31 + FPCR + FPSR), FP_STATE_WORDS words. Only
     // the kernel uses FP (fb.c pixel ops, always in task context), so it is

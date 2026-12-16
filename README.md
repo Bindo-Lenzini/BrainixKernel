@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–106, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–108, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -102,10 +102,11 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
-- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–106
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–108
   (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
   `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`,
-  `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`, `clock_nanosleep`)
+  `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`, `clock_nanosleep`,
+  `fcntl`, `ioctl`)
   return negative POSIX errnos and have `errno`-translating wrappers in
   `user/posix.c` (`clock_nanosleep` returns the error number itself, as POSIX
   specifies). `include/posix_abi.h` defines Linux/musl AArch64-compatible
@@ -116,7 +117,10 @@ compliance, complete functionality, or comprehensive testing.
   woken by the timer IRQ (relative or `TIMER_ABSTIME`, with the unslept time
   reported through `rem` when a signal interrupts a relative sleep);
   VFS proxy descriptors support `lseek` and `fstat` through validated broker
-  RPCs. `mmap` implements private anonymous mappings from a per-task arena with
+  RPCs. `fcntl` implements `F_GETFD`/`F_SETFD` (`FD_CLOEXEC`, honoured by
+  `exec`), `F_GETFL`/`F_SETFL` (`O_APPEND` and `O_NONBLOCK` status bits) and
+  `F_DUPFD`/`F_DUPFD_CLOEXEC`; `ioctl` answers the console's `TCGETS`/`TCSETS`,
+  `TIOCGWINSZ`/`TIOCSWINSZ`, `FIONBIO`, `FIONREAD`, and `TCFLSH` requests. `mmap` implements private anonymous mappings from a per-task arena with
   demand-zero pages, `munmap` frees them, and `mprotect` supports
   `PROT_NONE`/read-only/writable transitions (writable+executable is rejected by
   the kernel W^X invariant; fork COW and read-only pages are unshared before a
@@ -261,6 +265,43 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — `fcntl`, `ioctl`, and `FD_CLOEXEC` (Roadmap 2.0 item 3)
+
+- **Syscall 107** (`SYS_FCNTL`): `F_GETFD`/`F_SETFD` implement `FD_CLOEXEC`,
+  `F_GETFL` reports the POSIX/asm-generic access mode plus `O_LARGEFILE` and
+  the stored status bits, `F_SETFL` stores `O_APPEND`/`O_NONBLOCK`, and
+  `F_DUPFD`/`F_DUPFD_CLOEXEC` allocate the lowest free descriptor at or above
+  the argument (clamped to fd 3) with an independently minted capability token.
+  File locking and `SIGIO`/owner tracking are not implemented
+  (`F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_GETOWN`/`F_SETOWN` return `ENOSYS`);
+  unknown commands are `EINVAL`, a bad descriptor is `EBADF`, and a negative
+  or out-of-range `F_DUPFD` argument is `EINVAL`.
+- **Syscall 108** (`SYS_IOCTL`): the implicit console descriptors 0–2 answer
+  `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` with an asm-generic 36-byte
+  `posix_termios_t` (Linux console defaults; there is no line discipline, so
+  settings are accepted but not enforced), `TIOCGWINSZ`/`TIOCSWINSZ` with a
+  per-task geometry (default 24×80, inherited across `fork`), `FIONBIO`
+  (`O_NONBLOCK` for the implicit console), `FIONREAD` (always 0) and `TCFLSH`
+  (no-op). Every other descriptor returns `ENOTTY`; a null argument is
+  `EFAULT`.
+- **Descriptor state**: `task_fd_t` gained `fd_flags` (`FD_FLAG_CLOEXEC`) and
+  `status_flags` (`FD_STATUS_APPEND`/`FD_STATUS_NONBLOCK`), kept separate from
+  the raw open encoding. `O_APPEND` repositions every BKFS write to the current
+  EOF, `O_NONBLOCK` stops the dispatcher from blocking console reads/writes,
+  and `exec` closes every `FD_CLOEXEC` descriptor.
+- **Libc wrappers**: `fcntl()`/`ioctl()` are variadic like their POSIX
+  prototypes and translate the negative kernel errno into `-1`/`errno`.
+  `include/posix_abi.h` now also carries the asm-generic `O_*` flags, `F_*`
+  commands, `FD_CLOEXEC`, the console ioctl numbers, and the `termios`/
+  `winsize` layouts.
+- **Validation**: `tests/posix_abi_test.c` grew 5 checks for the flag,
+  command, request, and structure layouts (1330 total, 0 fail). The guest suite
+  exercises `F_GETFL`/`F_SETFL`, `F_GETFD`/`F_SETFD`, `F_DUPFD`, `O_APPEND`
+  ordering, `ENOTTY`/`EBADF`, the console `TIOCGWINSZ`/`TCGETS` ioctls, and
+  `FD_CLOEXEC` across `exec` (a control child without the flag still reads the
+  file, the flagged one is closed). QEMU smoke passes (`SMOKE_OK`).
+- **Follow-ups**: `readv`/`writev` and the `getcwd`/`access`/`openat` layer.
 
 ### 2026-12-16 — `clock_nanosleep` and sleep remaining time (Roadmap 2.0 item 3)
 
@@ -1293,7 +1334,7 @@ certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
   groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
-  POSIX syscalls (89–106) report negative POSIX errnos, while legacy syscalls
+  POSIX syscalls (89–108) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
   source), `nanosleep`/`clock_nanosleep` fill `rem` only when a signal
@@ -1306,7 +1347,12 @@ certification.
   signal wakes a task blocked in a syscall and the syscall reports `EINTR`;
   `SA_RESTART` re-issues the interrupted syscall after the handler, but
   `nanosleep`/`clock_nanosleep` never restart (they report `EINTR` and the
-  unslept time).
+  unslept time). `fcntl` has no file locking or `SIGIO`/owner tracking
+  (`F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_GETOWN`/`F_SETOWN` return `ENOSYS`), and
+  the implicit standard descriptors 0–2 are not real fd slots, so they cannot
+  be `F_DUPFD`'d yet. `ioctl` is implemented only for the console: there is no
+  line discipline (termios values are stored/accepted but not enforced) and
+  every other descriptor returns `ENOTTY`.
   `SA_SIGINFO` handlers get a `siginfo_t` and a compact Brainix
   `ucontext_t` (not the full Linux 4 KB sigcontext), kernel faults do not yet
   raise catchable `SIGSEGV`/`SIGBUS`/`SIGILL` (a bad user access kills the task
@@ -1407,7 +1453,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–106, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, and `SA_SIGINFO`/`siginfo_t`); full musl integration, file-backed mappings, `fcntl`/`ioctl`/`readv`/`writev`/`openat`, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–108, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, and descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC` plus console `ioctl`); full musl integration, file-backed mappings, `readv`/`writev`/`openat`, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

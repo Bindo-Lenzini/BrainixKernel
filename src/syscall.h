@@ -122,6 +122,9 @@
 #define SYS_RT_SIGRETURN      105
 // clock_nanosleep (Roadmap 2.0 item 3); returns the error number itself.
 #define SYS_CLOCK_NANOSLEEP   106
+// fcntl/ioctl (Roadmap 2.0 item 3): descriptor flags, tty metadata.
+#define SYS_FCNTL             107
+#define SYS_IOCTL             108
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

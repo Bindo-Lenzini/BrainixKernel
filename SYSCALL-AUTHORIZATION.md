@@ -67,8 +67,10 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 104 | `SYS_KILL` | Target task exists and is not dead/reaped; sender is the target, the same effective uid, uid 0, or holds `CAP_KILL` | `sys_kill`; `pid <= 0` (no process groups/broadcast) `EINVAL`, invalid signal `EINVAL`, unknown target or permission failure `ESRCH`/`EPERM`. `kill(pid, 0)` is a permission-only probe. Posts to the target's pending set with `SI_USER` origin (sender pid/uid for `SA_SIGINFO`), marks a blocked/in-syscall target for `EINTR`/restart, and wakes a blocked target. `SIGCHLD` is posted by the kernel when a child exits with the child pid/uid and `CLD_EXITED`/`CLD_KILLED` |
 | 105 | `SYS_RT_SIGRETURN` | Current task; frame pointer in `x0` must be readable user memory | `signal_rt_sigreturn`; validates the saved frame (readable via `copy_from_user`, non-zero `ELR`/`SP` below `USER_VA_LIMIT`), restores x0–x30/ELR/SP, forces `SPSR_EL0t`, and restores the saved blocked mask. If that exact frame was interrupted by an `SA_RESTART` syscall, restores the saved `x0–x5` and rewinds `ELR` by one instruction to re-issue the SVC. A bad frame terminates the task with `SIGSEGV` instead of returning to a privileged state |
 | 106 | `SYS_CLOCK_NANOSLEEP` | Current task; validated `timespec` request pointer; supported clock id and flags | `sys_clock_nanosleep`; accepts `CLOCK_REALTIME`/`MONOTONIC`/`MONOTONIC_RAW`/`BOOTTIME` (`EINVAL` otherwise) and only the `TIMER_ABSTIME` flag (`EINVAL` for other bits), null request `EFAULT`, invalid `timespec` `EINVAL`/`EOVERFLOW`. Relative requests use the monotonic now; absolute requests are converted to a monotonic deadline (already expired returns 0 without blocking; realtime has one-second RTC resolution). Blocks through the same per-task deadline as `nanosleep`; a signal returns `EINTR` (never restarted) and fills `rem` for relative requests |
+| 107 | `SYS_FCNTL` | Current task; a live descriptor in the caller's fd table (or an implicit console fd 0–2 for the flag commands) | `sys_fcntl`; `F_DUPFD`/`F_DUPFD_CLOEXEC` take the lowest free slot at or above `arg` (clamped to fd 3, negative/out-of-range `arg` is `EINVAL`, no free slot `EMFILE`), retain the underlying resource, mint an independent capability token, and set/clear `FD_CLOEXEC`. `F_GETFD`/`F_SETFD` read/write `FD_CLOEXEC`; `F_GETFL` reports the POSIX `O_*` access mode plus `O_LARGEFILE`/`O_APPEND`/`O_NONBLOCK`; `F_SETFL` stores only `O_APPEND`/`O_NONBLOCK`. No file locking or `SIGIO` owner tracking: `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_GETOWN`/`F_SETOWN` return `ENOSYS`. Unknown commands `EINVAL`, bad descriptors `EBADF`. Only the caller's descriptor table changes |
+| 108 | `SYS_IOCTL` | Current task; descriptor must be the implicit console (fd 0–2 with no kernel fd slot) | `sys_ioctl`; every other descriptor returns `ENOTTY`. `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` exchange a 36-byte asm-generic `termios` (Linux console defaults are reported; there is no line discipline, so settings are accepted but not enforced), `TIOCGWINSZ`/`TIOCSWINSZ` read/write a per-task console geometry (default 24×80, inherited across `fork`), `FIONBIO` toggles `O_NONBLOCK` for the implicit console, `FIONREAD` reports 0 buffered bytes, `TCFLSH` is a no-op. Null arguments `EFAULT`; unknown requests `ENOTTY`. No kernel memory or other task's state is reachable |
 
-POSIX ABI syscalls 89–106 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–108 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are
@@ -88,6 +90,10 @@ frame with the uaccess helpers, so an unreadable user stack still terminates the
 task with `SIGSEGV` instead of leaking a kernel copy. `clock_nanosleep` is the
 one POSIX call whose libc wrapper returns the error number itself rather than
 `-1`/`errno`, so its kernel result is translated without touching `errno`.
+`fcntl`/`ioctl` add no new capability surface: they only read or update the
+caller's own descriptor flags and console metadata, and `F_DUPFD` re-mints a
+descriptor token for the retained resource instead of sharing the source
+token.
 
 ## Confirmed gap closed in this audit
 

@@ -320,6 +320,12 @@ static uint64_t sys_write(int fd, const void *user_buf, size_t len) {
         if (len > KIO_BUF) len = KIO_BUF;
         uint8_t kbuf[KIO_BUF];
         if (copy_from_user(kbuf, user_buf, len) < 0) return (uint64_t)-1;
+        // fcntl(F_SETFL, O_APPEND): every write goes to the current EOF.
+        if (f->status_flags & FD_STATUS_APPEND) {
+            int sz = bkfs_size(f->bkfs_inode);
+            if (sz < 0) return (uint64_t)-1;
+            f->offset = (uint32_t)sz;
+        }
         int w = bkfs_write_at_for(f->bkfs_inode, f->offset, kbuf,
                                   (uint32_t)len, cur->cred);
         if (w < 0) return (uint64_t)-1;
@@ -588,8 +594,221 @@ static uint64_t sys_fd_restrict(int fd, uint64_t rights) {
     return 0;
 }
 
-static uint64_t sys_vfs_fd(int fd, int mark) {
-    task_t *current = sched_current();
+// ------------------------------------------------------------------
+// fcntl / ioctl (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+
+// Implicit standard descriptors 0-2 are the kernel console: there is no console
+// fd type, so an unused slot in that range answers tty ioctls.
+static int fd_is_tty(int fd) {
+    if (fd < 0 || fd >= FD_BASE) return 0;
+    return fd_used(fd) == 0;
+}
+
+// O_NONBLOCK is per descriptor; the implicit console keeps it in task state.
+static int fd_nonblocking(int fd) {
+    task_t *cur = sched_current();
+    if (!cur) return 0;
+    task_fd_t *f = fd_used(fd);
+    if (f) return (f->status_flags & FD_STATUS_NONBLOCK) != 0;
+    if (fd >= 0 && fd < FD_BASE)
+        return (cur->console_status & FD_STATUS_NONBLOCK) != 0;
+    return 0;
+}
+
+// Report F_GETFL in the POSIX/asm-generic O_* encoding. The internal access
+// bits already match O_RDONLY/O_WRONLY/O_RDWR.
+static int fd_status_flags(const task_fd_t *f) {
+    int fl;
+    if (f->src == TFD_PIPE_WRITE) fl = POSIX_O_WRONLY;
+    else if (f->src == TFD_PIPE_READ) fl = POSIX_O_RDONLY;
+    else if (f->src == TFD_SOCKET || f->src == TFD_TCP ||
+             f->src == TFD_IPC) fl = POSIX_O_RDWR;
+    else {
+        switch (f->flags & (BKFS_O_WRONLY | BKFS_O_RDWR)) {
+        case BKFS_O_WRONLY: fl = POSIX_O_WRONLY; break;
+        case BKFS_O_RDWR:   fl = POSIX_O_RDWR;   break;
+        default:            fl = POSIX_O_RDONLY; break;
+        }
+    }
+    fl |= POSIX_O_LARGEFILE;
+    if (f->status_flags & FD_STATUS_APPEND) fl |= POSIX_O_APPEND;
+    if (f->status_flags & FD_STATUS_NONBLOCK) fl |= POSIX_O_NONBLOCK;
+    return fl;
+}
+
+static void termios_default(posix_termios_t *t) {
+    for (size_t i = 0; i < sizeof(*t); i++) ((uint8_t *)t)[i] = 0;
+    // Linux console defaults. Brainix has no line discipline, so these are
+    // reported for isatty()/tcgetattr() and accepted by tcsetattr() but do not
+    // change how bytes are delivered.
+    t->c_iflag = 0x500;          // ICRNL | IXON
+    t->c_oflag = 0x5;            // OPOST | ONLCR
+    t->c_cflag = 0x4bf;          // B38400 | CS8 | CREAD | HUPCL
+    t->c_lflag = 0x8a3b;         // ISIG|ICANON|ECHO*|IEXTEN
+    t->c_cc[0] = 3;              // VINTR  ^C
+    t->c_cc[1] = 0x1c;           // VQUIT  ^backslash
+    t->c_cc[2] = 0x7f;           // VERASE DEL
+    t->c_cc[3] = 0x15;           // VKILL  ^U
+    t->c_cc[4] = 4;              // VEOF   ^D
+    t->c_cc[5] = 0;              // VTIME
+    t->c_cc[6] = 1;              // VMIN
+    t->c_cc[8] = 0x11;           // VSTART ^Q
+    t->c_cc[9] = 0x13;           // VSTOP  ^S
+    t->c_cc[10] = 0x1a;          // VSUSP  ^Z
+}
+
+static uint64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    task_fd_t *f = fd_used(fd);
+
+    if (cmd == POSIX_F_DUPFD || cmd == POSIX_F_DUPFD_CLOEXEC) {
+        if (!f) return syscall_errno(POSIX_EBADF);
+        int low = (int)arg;
+        if (low < 0 || low >= TASK_MAX_FDS) return syscall_errno(POSIX_EINVAL);
+        if (low < FD_BASE) low = FD_BASE;
+        int nfd = -1;
+        for (int i = low; i < TASK_MAX_FDS; i++) {
+            if (!cur->fds[i].used) { nfd = i; break; }
+        }
+        if (nfd < 0) return syscall_errno(POSIX_EMFILE);
+        task_fd_t copy = *f;
+        if (!task_fd_retain(&copy)) return syscall_errno(POSIX_EMFILE);
+        task_fd_release(&cur->fds[nfd], cur->cspace);
+        cur->fds[nfd] = copy;
+        // Same reasoning as dup2: the copy aliases the source token, so drop it
+        // and mint an independent one for the new descriptor.
+        cur->fds[nfd].cap_idx = -1;
+        cur->fds[nfd].cap_gen = 0;
+        task_fd_mint_token(cur, nfd);
+        if (cmd == POSIX_F_DUPFD_CLOEXEC)
+            cur->fds[nfd].fd_flags |= FD_FLAG_CLOEXEC;
+        else
+            cur->fds[nfd].fd_flags &= (uint8_t)~FD_FLAG_CLOEXEC;
+        return (uint64_t)nfd;
+    }
+
+    if (!f) {
+        if (fd < 0 || fd >= FD_BASE) return syscall_errno(POSIX_EBADF);
+        switch (cmd) {
+        case POSIX_F_GETFD:
+            return 0;
+        case POSIX_F_SETFD:
+            return 0;
+        case POSIX_F_GETFL:
+            return POSIX_O_RDWR | POSIX_O_LARGEFILE |
+                   ((cur->console_status & FD_STATUS_NONBLOCK)
+                        ? POSIX_O_NONBLOCK : 0);
+        case POSIX_F_SETFL: {
+            uint8_t st = 0;
+            if (arg & POSIX_O_APPEND) st |= FD_STATUS_APPEND;
+            if (arg & POSIX_O_NONBLOCK) st |= FD_STATUS_NONBLOCK;
+            cur->console_status = st;
+            return 0;
+        }
+        default:
+            return syscall_errno(POSIX_EINVAL);
+        }
+    }
+
+    switch (cmd) {
+    case POSIX_F_GETFD:
+        return (f->fd_flags & FD_FLAG_CLOEXEC) ? POSIX_FD_CLOEXEC : 0;
+    case POSIX_F_SETFD:
+        if (arg & POSIX_FD_CLOEXEC) f->fd_flags |= FD_FLAG_CLOEXEC;
+        else f->fd_flags &= (uint8_t)~FD_FLAG_CLOEXEC;
+        return 0;
+    case POSIX_F_GETFL:
+        return (uint64_t)fd_status_flags(f);
+    case POSIX_F_SETFL: {
+        uint8_t st = 0;
+        if (arg & POSIX_O_APPEND) st |= FD_STATUS_APPEND;
+        if (arg & POSIX_O_NONBLOCK) st |= FD_STATUS_NONBLOCK;
+        f->status_flags = st;
+        return 0;
+    }
+    case POSIX_F_GETLK:
+    case POSIX_F_SETLK:
+    case POSIX_F_SETLKW:
+    case POSIX_F_GETOWN:
+    case POSIX_F_SETOWN:
+        // No file locking and no SIGIO/owner tracking yet.
+        return syscall_errno(POSIX_ENOSYS);
+    default:
+        return syscall_errno(POSIX_EINVAL);
+    }
+}
+
+static uint64_t sys_ioctl(int fd, uint64_t request, uint64_t arg) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (!fd_is_tty(fd)) return syscall_errno(POSIX_ENOTTY);
+
+    switch (request) {
+    case POSIX_TCGETS: {
+        if (!arg) return syscall_errno(POSIX_EFAULT);
+        posix_termios_t t;
+        termios_default(&t);
+        if (copy_to_user((void *)(uintptr_t)arg, &t, sizeof(t)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        return 0;
+    }
+    case POSIX_TCSETS:
+    case POSIX_TCSETSW:
+    case POSIX_TCSETSF: {
+        if (!arg) return syscall_errno(POSIX_EFAULT);
+        posix_termios_t t;
+        if (copy_from_user(&t, (const void *)(uintptr_t)arg, sizeof(t)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        return 0;
+    }
+    case POSIX_TIOCGWINSZ: {
+        if (!arg) return syscall_errno(POSIX_EFAULT);
+        posix_winsize_t ws;
+        ws.ws_row = cur->console_rows;
+        ws.ws_col = cur->console_cols;
+        ws.ws_xpixel = 0;
+        ws.ws_ypixel = 0;
+        if (copy_to_user((void *)(uintptr_t)arg, &ws, sizeof(ws)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        return 0;
+    }
+    case POSIX_TIOCSWINSZ: {
+        if (!arg) return syscall_errno(POSIX_EFAULT);
+        posix_winsize_t ws;
+        if (copy_from_user(&ws, (const void *)(uintptr_t)arg, sizeof(ws)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        if (ws.ws_row != 0 && ws.ws_col != 0) {
+            cur->console_rows = ws.ws_row;
+            cur->console_cols = ws.ws_col;
+        }
+        return 0;
+    }
+    case POSIX_FIONBIO: {
+        if (!arg) return syscall_errno(POSIX_EFAULT);
+        int on;
+        if (copy_from_user(&on, (const void *)(uintptr_t)arg, sizeof(on)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        if (on) cur->console_status |= FD_STATUS_NONBLOCK;
+        else cur->console_status &= (uint8_t)~FD_STATUS_NONBLOCK;
+        return 0;
+    }
+    case POSIX_FIONREAD: {
+        if (!arg) return syscall_errno(POSIX_EFAULT);
+        int avail = 0;
+        if (copy_to_user((void *)(uintptr_t)arg, &avail, sizeof(avail)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        return 0;
+    }
+    case POSIX_TCFLSH:
+        return 0;
+    default:
+        return syscall_errno(POSIX_ENOTTY);
+    }
+}
+
+static uint64_t sys_vfs_fd(int fd, int mark) {    task_t *current = sched_current();
     task_fd_t *descriptor = fd_used(fd);
     if (!descriptor || descriptor->src != TFD_IPC) return (uint64_t)-1;
 
@@ -1278,6 +1497,8 @@ static uint64_t sys_dup2(int oldfd, int newfd) {
     task_t *cur = sched_current();
     task_fd_release(fnew, cur ? cur->cspace : 0);
     *fnew = copy;
+    // POSIX: dup2() never propagates FD_CLOEXEC to the new descriptor.
+    fnew->fd_flags &= (uint8_t)~FD_FLAG_CLOEXEC;
     // Stage 5: the dup'd descriptor shares the resource but needs an independent
     // capability token, so closing one fd cannot revoke the token the other uses.
     // Clear the copied token index first (it aliases the source fd's token, and
@@ -1501,6 +1722,11 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     cur->asid     = new_asid;
     cur->heap_end = USER_HEAP_BASE;
     cur->mmap_base = 0;
+    // POSIX: descriptors marked FD_CLOEXEC (via open or fcntl) close on exec.
+    for (int i = FD_BASE; i < TASK_MAX_FDS; i++) {
+        if (cur->fds[i].used && (cur->fds[i].fd_flags & FD_FLAG_CLOEXEC))
+            task_fd_release(&cur->fds[i], cur->cspace);
+    }
     signal_task_exec(&cur->sig);
     task_clear_service_roles(cur);
 
@@ -3340,6 +3566,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
                                  (posix_sigset_t *)a2, a3);
     if (nr == SYS_KILL)
         ret = sys_kill((int64_t)a0, (int)a1);
+    if (nr == SYS_FCNTL)  ret = sys_fcntl((int)a0, (int)a1, a2);
+    if (nr == SYS_IOCTL)  ret = sys_ioctl((int)a0, a1, a2);
 
     // nanosleep/clock_nanosleep store a per-task monotonic deadline and must
     // block until the timer IRQ advances it past that deadline; on wake the
@@ -3363,13 +3591,15 @@ uint64_t syscall_dispatch(uint64_t sp) {
     int block_console_read = nr == SYS_READ && (int)a0 == 0 &&
                              (int64_t)ret == IPC_EAGAIN &&
                              g_console_ipc_idx >= 0 && cur &&
-                             !cur->console_server && !cur->to_window;
+                             !cur->console_server && !cur->to_window &&
+                             !fd_nonblocking((int)a0);
     int block_console_write = nr == SYS_WRITE &&
                               ((int)a0 == 1 || (int)a0 == 2) &&
                               (int64_t)ret == IPC_EAGAIN &&
                               g_console_ipc_idx >= 0 && cur &&
                               !cur->to_window &&
-                              !fd_used((int)a0);
+                              !fd_used((int)a0) &&
+                              !fd_nonblocking((int)a0);
     int block_console_uart_read = nr == SYS_READ && (int)a0 == 0 &&
                                   a2 != 0 && ret == 0 && cur &&
                                   cur->console_server;

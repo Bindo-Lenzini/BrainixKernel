@@ -407,6 +407,39 @@ static void test_stat_helpers(void) {
     check(1, "NULL stat helpers are safe no-ops");
 }
 
+static void test_file_control(void) {
+    check(POSIX_O_RDONLY == 0 && POSIX_O_WRONLY == 1 && POSIX_O_RDWR == 2 &&
+          POSIX_O_ACCMODE == 3 && POSIX_O_CREAT == 0100 &&
+          POSIX_O_EXCL == 0200 && POSIX_O_TRUNC == 01000 &&
+          POSIX_O_APPEND == 02000 && POSIX_O_NONBLOCK == 04000 &&
+          POSIX_O_DIRECTORY == 0200000 && POSIX_O_CLOEXEC == 02000000,
+          "asm-generic O_* values");
+
+    check(F_DUPFD == 0 && F_GETFD == 1 && F_SETFD == 2 && F_GETFL == 3 &&
+          F_SETFL == 4 && F_GETLK == 5 && F_SETLK == 6 && F_SETLKW == 7 &&
+          F_DUPFD_CLOEXEC == 1030 && FD_CLOEXEC == 1,
+          "fcntl commands and FD_CLOEXEC");
+
+    check(TCGETS == 0x5401 && TCSETS == 0x5402 && TIOCGWINSZ == 0x5413 &&
+          TIOCSWINSZ == 0x5414 && FIONREAD == 0x541B && FIONBIO == 0x5421,
+          "ioctl request numbers");
+
+    check(sizeof(posix_termios_t) == 36 && NCCS == 19 &&
+          offsetof(posix_termios_t, c_iflag) == 0 &&
+          offsetof(posix_termios_t, c_oflag) == 4 &&
+          offsetof(posix_termios_t, c_cflag) == 8 &&
+          offsetof(posix_termios_t, c_lflag) == 12 &&
+          offsetof(posix_termios_t, c_line) == 16 &&
+          offsetof(posix_termios_t, c_cc) == 17,
+          "termios layout matches asm-generic AArch64");
+    check(sizeof(posix_winsize_t) == 8 &&
+          offsetof(posix_winsize_t, ws_row) == 0 &&
+          offsetof(posix_winsize_t, ws_col) == 2 &&
+          offsetof(posix_winsize_t, ws_xpixel) == 4 &&
+          offsetof(posix_winsize_t, ws_ypixel) == 6,
+          "winsize layout");
+}
+
 int main(void) {
     test_errno_and_constants();
     test_constants();
@@ -417,6 +450,7 @@ int main(void) {
     test_mmap_helpers();
     test_signal_helpers();
     test_stat_helpers();
+    test_file_control();
     printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
     if (g_fail == 0) {
         printf("POSIX_ABI_TEST_OK\n");
