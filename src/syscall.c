@@ -57,6 +57,38 @@ static uint64_t syscall_errno(int err) {
     return (uint64_t)(int64_t)(-(int64_t)err);
 }
 
+// A signal that arrived while the task was blocked in (or entering) a syscall
+// turns into EINTR, unless the handler asked for SA_RESTART and the syscall is
+// restartable. For a restart we save the syscall arguments; sigreturn rewinds
+// ELR to re-issue the SVC after the handler returns.
+static int syscall_take_interrupt(task_t *cur, uint64_t *f, uint64_t nr) {
+    if (!cur || !__atomic_load_n(&cur->sig.interrupt, __ATOMIC_ACQUIRE))
+        return 0;
+    __atomic_store_n(&cur->sig.interrupt, 0, __ATOMIC_RELEASE);
+
+    int signo = signal_next_deliverable(&cur->sig);
+    if (signo == 0) {
+        cur->sig.restart_armed = 0;
+        return 0;
+    }
+
+    // nanosleep reports EINTR and never restarts, even with SA_RESTART.
+    if (nr == SYS_NANOSLEEP) cur->sleep_deadline_ns = 0;
+
+    int restart = cur->sig.handler[signo] > 1 &&
+                  (cur->sig.flags[signo] & POSIX_SA_RESTART) &&
+                  nr != SYS_NANOSLEEP;
+    if (restart) {
+        for (int i = 0; i < 6; i++) cur->sig.restart_args[i] = f[i];
+        cur->sig.restart_armed = 1;
+    } else {
+        cur->sig.restart_armed = 0;
+    }
+
+    f[0] = syscall_errno(POSIX_EINTR);
+    return 1;
+}
+
 static int g_console_ipc_idx = -1;
 static uint8_t g_uart_pending[KIO_BUF];
 static size_t g_uart_pending_len;
@@ -3066,6 +3098,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t a4  = f[4];
     uint64_t a5  = f[5];
     uint64_t wait_generation = sched_wait_generation();
+    task_t *cur = sched_current();
+    if (syscall_take_interrupt(cur, f, nr)) return sp;
     if (nr == SYS_EXIT)    return do_exit(a0, sp);
     if (nr == SYS_YIELD) {
         // Unlike blocking syscalls, yield resumes after the SVC instruction.
@@ -3233,6 +3267,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
         uint64_t saved_elr = f[0x100 / 8];
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
         if (next_sp == sp && f[0x100 / 8] == saved_elr) {
+            if (syscall_take_interrupt(cur, f, nr)) return sp;
             task_t *sleeper = sched_current();
             if (sleeper) sleeper->sleep_deadline_ns = 0;
             f[0] = syscall_errno(POSIX_EINTR);
@@ -3241,7 +3276,6 @@ uint64_t syscall_dispatch(uint64_t sp) {
         return next_sp;
     }
 
-    task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||
                      nr == SYS_IPC_RECV_WAIT) &&
                     (int64_t)ret == IPC_EAGAIN;
@@ -3267,6 +3301,12 @@ uint64_t syscall_dispatch(uint64_t sp) {
         block_console_uart_read || block_ring_wait) {
         uint64_t saved_elr = f[0x100 / 8];
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
+        // A signal may have arrived after the syscall returned EAGAIN but
+        // before the task actually blocked. sched_block_retry_gen declines to
+        // block in that case, so turn it into EINTR/restart now.
+        if (next_sp == sp && f[0x100 / 8] == saved_elr &&
+            syscall_take_interrupt(cur, f, nr))
+            return sp;
         // If the scheduler rewound ELR to re-run the syscall after a wake
         // race, leave x0 (the first argument) untouched. Writing the EAGAIN
         // result there would make the retry use the return value as fd.

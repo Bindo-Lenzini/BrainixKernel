@@ -439,6 +439,14 @@ uint64_t sched_block_retry_gen(uint64_t sp, uint64_t generation) {
         return sp;
     }
 
+    // A signal posted after the syscall returned EAGAIN but before the task
+    // reached this point must not be lost by blocking. Leave ELR untouched and
+    // let the dispatcher turn the pending signal into EINTR/restart.
+    if (__atomic_load_n(&current->sig.interrupt, __ATOMIC_ACQUIRE)) {
+        spinlock_unlock_irqrestore(&sched_lock, irq_state);
+        return sp;
+    }
+
     // An event may have been delivered after the syscall returned EAGAIN but
     // before this task blocked. Re-run the syscall instead of missing it.
     if (__atomic_load_n(&g_wake_generation, __ATOMIC_ACQUIRE) != generation) {

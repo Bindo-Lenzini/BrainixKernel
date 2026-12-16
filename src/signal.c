@@ -28,6 +28,9 @@ typedef struct {
 
 _Static_assert(sizeof(signal_frame_t) == 0x120, "signal frame must be 0x120");
 
+static int signal_default_ignored(int signo);
+static int signal_default_stops(int signo);
+
 void signal_task_init(task_signal_t *sig) {
     if (!sig) return;
     for (int i = 0; i < SIGNAL_MAX; i++) {
@@ -38,6 +41,10 @@ void signal_task_init(task_signal_t *sig) {
     }
     sig->pending = 0;
     sig->blocked = 0;
+    sig->interrupt = 0;
+    sig->restart_armed = 0;
+    sig->restart_frame = 0;
+    for (int i = 0; i < 6; i++) sig->restart_args[i] = 0;
 }
 
 void signal_task_fork(task_signal_t *dst, const task_signal_t *src) {
@@ -53,6 +60,10 @@ void signal_task_fork(task_signal_t *dst, const task_signal_t *src) {
     // pending signals of its own.
     dst->pending = 0;
     dst->blocked = src->blocked;
+    dst->interrupt = 0;
+    dst->restart_armed = 0;
+    dst->restart_frame = 0;
+    for (int i = 0; i < 6; i++) dst->restart_args[i] = 0;
 }
 
 void signal_task_exec(task_signal_t *sig) {
@@ -66,6 +77,10 @@ void signal_task_exec(task_signal_t *sig) {
     }
     sig->pending = 0;
     sig->blocked = 0;
+    sig->interrupt = 0;
+    sig->restart_armed = 0;
+    sig->restart_frame = 0;
+    for (int i = 0; i < 6; i++) sig->restart_args[i] = 0;
 }
 
 int signal_action_set(task_signal_t *sig, int signo,
@@ -96,7 +111,7 @@ int signal_action_set(task_signal_t *sig, int signo,
     }
 
     sig->handler[signo] = handler;
-    sig->flags[signo] = act->flags & ~((uint64_t)POSIX_SA_RESTART);
+    sig->flags[signo] = act->flags;
     sig->restorer[signo] = restorer;
     sig->mask[signo] = posix_sigset_sanitize(act->mask);
     return 0;
@@ -130,6 +145,17 @@ void signal_post(task_signal_t *sig, int signo) {
     __atomic_fetch_or(&sig->pending, 1ULL << signo, __ATOMIC_RELEASE);
 }
 
+// A deliverable signal arriving while the task is blocked in (or entering) a
+// syscall must abort or restart that syscall instead of leaving the task
+// asleep. Runs with the target task pinned by the scheduler lock.
+static void signal_note_interrupt(task_t *t) {
+    if (!t) return;
+    int signo = signal_next_deliverable(&t->sig);
+    if (signo == 0) return;
+    if (t->state == TASK_BLOCKED || t->in_syscall)
+        __atomic_store_n(&t->sig.interrupt, 1, __ATOMIC_RELEASE);
+}
+
 typedef struct {
     int blocked;
 } wake_ctx_t;
@@ -138,6 +164,7 @@ static int post_child_exit_cb(task_t *t, void *v) {
     wake_ctx_t *ctx = (wake_ctx_t *)v;
     if (t->state == TASK_DEAD || t->state == TASK_REAPED) return 1;
     signal_post(&t->sig, POSIX_SIGCHLD);
+    signal_note_interrupt(t);
     if (t->state == TASK_BLOCKED) ctx->blocked = 1;
     return 1;
 }
@@ -176,6 +203,7 @@ static int signal_send_cb(task_t *t, void *v) {
         }
     }
     signal_post(&t->sig, ctx->signo);
+    signal_note_interrupt(t);
     if (t->state == TASK_BLOCKED) ctx->blocked = 1;
     return 1;
 }
@@ -250,6 +278,25 @@ static int signal_default_stops(int signo) {
     }
 }
 
+int signal_next_deliverable(const task_signal_t *sig) {
+    if (!sig) return 0;
+    uint64_t deliverable = sig->pending & ~sig->blocked;
+    for (int signo = 1; signo < SIGNAL_MAX; signo++) {
+        if (!(deliverable & (1ULL << signo))) continue;
+        if (signo == POSIX_SIGKILL) return signo;
+        // Job-control stops are accepted but not acted on yet; they must not
+        // interrupt a blocking syscall.
+        if (signo == POSIX_SIGSTOP) continue;
+        if (sig->handler[signo] == 1) continue;              // SIG_IGN
+        if (sig->handler[signo] == 0) {
+            if (signal_default_ignored(signo)) continue;
+            if (signal_default_stops(signo)) continue;
+        }
+        return signo;
+    }
+    return 0;
+}
+
 static uint64_t signal_terminate(task_t *cur, int signo, uint64_t sp) {
     cur->exit_code = (uint64_t)(128 + signo);
     sched_mark_current_dead(cur->exit_code);
@@ -269,7 +316,10 @@ uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
 
     for (;;) {
         uint64_t deliverable = cur->sig.pending & ~cur->sig.blocked;
-        if (!deliverable) return sp;
+        if (!deliverable) {
+            cur->sig.restart_armed = 0;
+            return sp;
+        }
 
         int signo = 1;
         while (signo < SIGNAL_MAX &&
@@ -296,6 +346,13 @@ uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
         if (user_sp < sizeof(signal_frame_t))
             return signal_terminate(cur, POSIX_SIGSEGV, sp);
         uint64_t frame_va = (user_sp - sizeof(signal_frame_t)) & ~0xFULL;
+
+        // Tie a pending SA_RESTART to the frame we are about to enter, so only
+        // this handler's sigreturn restarts the interrupted syscall.
+        if (cur->sig.restart_armed) {
+            cur->sig.restart_frame = frame_va;
+            cur->sig.restart_armed = 0;
+        }
 
         signal_frame_t sf;
         for (int i = 0; i < 31; i++) sf.x[i] = f[i];
@@ -347,5 +404,15 @@ uint64_t signal_rt_sigreturn(uint64_t sp) {
     f[FRAME_SPSR] = SPSR_EL0T_UNMASKED;
     f[FRAME_SP] = sf.sp;
     cur->sig.blocked = posix_sigset_sanitize(sf.oldmask);
+
+    // A blocking syscall with SA_RESTART was interrupted: re-issue the SVC
+    // with its original arguments instead of returning EINTR to the caller.
+    // Only the exact frame that armed the restart does this, so a nested
+    // signal handler returning first cannot consume it.
+    if (cur->sig.restart_frame == frame_va && frame_va != 0) {
+        for (int i = 0; i < 6; i++) f[i] = cur->sig.restart_args[i];
+        if (sf.elr >= 4) f[FRAME_ELR] = sf.elr - 4;
+        cur->sig.restart_frame = 0;
+    }
     return sp;
 }

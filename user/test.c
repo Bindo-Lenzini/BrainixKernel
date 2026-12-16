@@ -108,6 +108,8 @@ static int run_posix_mmap_tests(void) {
 static volatile int g_sig_usr1;
 static volatile int g_sig_usr2;
 static volatile int g_sig_chld;
+static volatile int g_sig_eintr;
+static volatile int g_sig_restart;
 
 static void sig_usr1_handler(int signo) {
     if (signo == SIGUSR1) g_sig_usr1++;
@@ -115,6 +117,8 @@ static void sig_usr1_handler(int signo) {
 }
 static void sig_usr2_handler(int signo) { (void)signo; g_sig_usr2++; }
 static void sig_chld_handler(int signo) { (void)signo; g_sig_chld++; }
+static void sig_eintr_handler(int signo) { (void)signo; g_sig_eintr++; }
+static void sig_restart_handler(int signo) { (void)signo; g_sig_restart++; }
 
 static int wait_child(int child) {
     int status = IPC_EAGAIN;
@@ -189,6 +193,66 @@ static int run_posix_signal_tests(void) {
     }
     (void)signal(SIGCHLD, SIG_DFL);
 
+    // A caught signal interrupts a blocking nanosleep with EINTR, and the
+    // handler runs before the wrapper returns.
+    g_sig_eintr = 0;
+    sa.handler = sig_eintr_handler;
+    sa.flags = 0;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sigaction(SIGUSR1, &sa, 0) != 0) ok = 0;
+    child = ok ? fork() : -1;
+    if (child == 0) {
+        posix_timespec_t delay = {0, 50000000LL};
+        (void)nanosleep(&delay, 0);
+        (void)kill(getppid(), SIGUSR1);
+        exit(0);
+    }
+    if (child > 0) {
+        posix_timespec_t req = {0, 800000000LL};
+        errno = 0;
+        int sleep_ret = nanosleep(&req, 0);
+        int sleep_errno = errno;
+        if (sleep_ret != -1 || sleep_errno != EINTR || g_sig_eintr != 1)
+            ok = 0;
+        if (wait_child(child) != 0) ok = 0;
+    } else {
+        ok = 0;
+    }
+
+    // SA_RESTART restarts a blocking IPC receive after the handler returns.
+    g_sig_restart = 0;
+    sa.handler = sig_restart_handler;
+    sa.flags = SA_RESTART;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sigaction(SIGUSR1, &sa, 0) != 0) ok = 0;
+    int restart_fds[2] = {-1, -1};
+    if (ok && ipc_pair(restart_fds) != 0) ok = 0;
+    child = ok ? fork() : -1;
+    if (child == 0) {
+        close(restart_fds[1]);
+        posix_timespec_t delay = {0, 50000000LL};
+        (void)nanosleep(&delay, 0);
+        (void)kill(getppid(), SIGUSR1);
+        (void)ipc_send(restart_fds[0], "restart", 7);
+        exit(0);
+    }
+    if (child > 0) {
+        close(restart_fds[0]);
+        char msg[8] = {0};
+        long got = ipc_recv_wait(restart_fds[1], msg, sizeof(msg));
+        if (got != 7 || memcmp(msg, "restart", 7) != 0 ||
+            g_sig_restart != 1)
+            ok = 0;
+        if (wait_child(child) != 0) ok = 0;
+    } else {
+        ok = 0;
+    }
+    if (restart_fds[0] >= 0) close(restart_fds[0]);
+    if (restart_fds[1] >= 0) close(restart_fds[1]);
+    (void)signal(SIGUSR1, SIG_DFL);
+
     // A fatal default action terminates the target with status 128+signo.
     child = ok ? fork() : -1;
     if (child == 0) {
@@ -203,7 +267,7 @@ static int run_posix_signal_tests(void) {
     }
 
     if (ok) {
-        puts("[posix] signals: handler, mask, kill, SIGKILL and SIGCHLD");
+        puts("[posix] signals: handler, mask, kill, SIGKILL, SIGCHLD, EINTR and SA_RESTART");
     } else {
         puts("[posix] signals failed");
         failures++;

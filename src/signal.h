@@ -16,6 +16,18 @@ typedef struct {
     uint64_t mask[SIGNAL_MAX];      // extra signals blocked while running
     uint64_t pending;               // signals posted but not yet delivered
     uint64_t blocked;               // current blocked mask
+
+    // A deliverable signal arrived while the task was blocked in (or entering)
+    // a syscall. The dispatcher turns this into EINTR or a restart after the
+    // handler runs.
+    volatile uint8_t interrupt;
+    // Set while a handler for an interrupted, SA_RESTART syscall is about to
+    // run. Delivery records the user frame VA; sigreturn restores the saved
+    // syscall arguments and rewinds ELR only for that exact frame, so nested
+    // handlers cannot consume an outer restart.
+    uint8_t  restart_armed;
+    uint64_t restart_frame;         // user VA of the frame that restarts
+    uint64_t restart_args[6];       // saved x0..x5
 } task_signal_t;
 
 struct task;
@@ -34,6 +46,9 @@ int signal_mask_set(task_signal_t *sig, int how, uint64_t set,
 
 // Post a signal with no permission check (kernel-generated signals).
 void signal_post(task_signal_t *sig, int signo);
+// Lowest pending signal that would actually be delivered (not blocked and not
+// default-ignored), or 0 when none. Shared by delivery and EINTR handling.
+int signal_next_deliverable(const task_signal_t *sig);
 // kill(2): resolve the target, check credentials, post.
 int signal_send(uint64_t target_id, int signo);
 // Permission-only check for kill(pid, 0); returns 0 or -errno.

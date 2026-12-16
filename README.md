@@ -121,7 +121,9 @@ compliance, complete functionality, or comprehensive testing.
   frame to enter the user handler with the interrupted context saved on the user
   stack; the handler returns through a user-space `sigreturn` trampoline, and
   `kill` posts signals (with a same-uid/`CAP_KILL` check) including `SIGCHLD` on
-  child exit. Legacy syscalls keep their historical `-1`/`-2`
+  child exit. A signal that interrupts a blocking syscall returns `EINTR`, or
+  re-issues the syscall after the handler when `SA_RESTART` is set (`nanosleep`
+  is never restarted). Legacy syscalls keep their historical `-1`/`-2`
   sentinels (`EAGAIN` is now the POSIX value 11; the legacy channel sentinel is
   `IPC_EAGAIN`/`BK_EAGAIN`). Full musl integration remains in progress.
 - User tasks default to UID/GID `1000` and empty effective/permitted capability
@@ -257,6 +259,30 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-16 — Signal-interrupted blocking syscalls (EINTR/SA_RESTART)
+
+Blocking syscalls now honor POSIX signal interruption. A deliverable signal
+that arrives while a task is blocked in (or entering) `nanosleep`, `IPC_*_WAIT`,
+console read/write, or an IPC ring wait wakes the task; the dispatcher turns
+that into `-EINTR` before re-running the syscall. If the delivered handler has
+`SA_RESTART`, the dispatcher saves the original `x0–x5`, the handler runs, and
+`rt_sigreturn` restores those arguments and rewinds `ELR` to re-issue the SVC
+instead of returning `EINTR`. The restart is tied to the exact user signal-frame
+address, so a nested handler returning first cannot consume an outer restart.
+`nanosleep` always reports `EINTR` and clears its deadline; the remaining-time
+pointer is still not filled. `signal_action_set` now preserves `SA_RESTART`
+(it was previously stripped), and the scheduler declines to block when a signal
+arrived between the EAGAIN result and the block.
+
+- **Validation**: the guest signal test now interrupts an 800 ms `nanosleep`
+  with a child-sent `SIGUSR1` and checks `-1`/`EINTR` plus handler execution,
+  then blocks in `ipc_recv_wait` with `SA_RESTART` and checks that the handler
+  runs and the receive still returns the child's message. `make host-test`
+  remains 1314 PASS / 0 FAIL; QEMU smoke passes (`SMOKE_OK`).
+- **Follow-ups**: `SA_SIGINFO`/`siginfo_t`, `nanosleep` remaining time,
+  `clock_nanosleep`, `fcntl`/`ioctl`, `readv`/`writev`, and the
+  `getcwd`/`access`/`openat`-compatible layer.
+
 ### 2026-12-16 — POSIX signals (Roadmap 2.0 item 3)
 
 Added the signal subsystem a shell or musl program needs: handlers, blocking,
@@ -282,11 +308,14 @@ contexts other than rewriting the frame the CPU is about to restore.
   forces `SPSR_EL0t`, and restores the blocked mask. Delivery runs on syscall
   exit and on timer-IRQ return to EL0, so a compute-bound task still observes
   `SIGKILL`.
-- **Semantics**: `SA_NODEFER`, `SA_RESETHAND`, and per-action masks are honored;
-  `SA_RESTART` is not (there is no `EINTR`/restart yet). Default actions
-  terminate (`128 + signo` exit status) except `SIGCHLD`/`SIGCONT`/`SIGURG`/
-  `SIGWINCH`/`SIGIO` (ignored) and the job-control stop signals (accepted but
-  not acted on, since there is no stopped state or process groups).
+- **Semantics**: `SA_NODEFER`, `SA_RESETHAND`, and per-action masks are honored.
+  A deliverable signal that arrives while a task is blocked in a syscall wakes
+  it; the syscall returns `EINTR`, except that `SA_RESTART` re-issues the
+  original syscall after the handler returns (`nanosleep` always reports
+  `EINTR`). Default actions terminate (`128 + signo` exit status) except
+  `SIGCHLD`/`SIGCONT`/`SIGURG`/`SIGWINCH`/`SIGIO` (ignored) and the
+  job-control stop signals (accepted but not acted on, since there is no
+  stopped state or process groups).
   `kill` requires the same effective uid, `CAP_KILL`, or uid 0; a child's exit
   posts `SIGCHLD` to its parent.
 - **User runtime**: `sigaction`, `sigprocmask`, `kill`, `raise`, and `signal`
@@ -1203,11 +1232,13 @@ certification.
   supports only private anonymous mappings (no file-backed/shared/demand-paged
   mappings yet) and `munmap` frees pages without reusing the VA range; there is
   no `mmap`-based dynamic linker or guard-page model beyond the fixed arena
-  bounds. Signals are delivered only when a task returns to EL0: a signal sent
-  to a task blocked inside a syscall wakes it but does not abort that syscall
-  (`EINTR`/`SA_RESTART` are not implemented), `SA_SIGINFO` handlers do not
-  receive a `siginfo_t`, alternate signal stacks and process groups are absent,
-  and job-control stop signals are accepted but ignored. Initrd remains
+  bounds. Signals are delivered only when a task returns to EL0. A deliverable
+  signal wakes a task blocked in a syscall and the syscall reports `EINTR`;
+  `SA_RESTART` re-issues the interrupted syscall after the handler, but
+  `nanosleep` never restarts and its remaining-time pointer is not filled.
+  `SA_SIGINFO` handlers do not receive a `siginfo_t`, alternate signal stacks
+  and process groups are absent, and job-control stop signals are accepted but
+  ignored. Initrd remains
   read-only, has no per-file metadata beyond mode `0444`, and treats `.elf`
   entries as executable based on their name.
 - The kernel UI has a fixed unprivileged identity rather than login/session
@@ -1302,7 +1333,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–105, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn` and `SIGCHLD`); full musl integration, file-backed mappings, `EINTR`, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–105, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, and `EINTR`/`SA_RESTART` for blocking syscalls); full musl integration, `SA_SIGINFO`, file-backed mappings, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

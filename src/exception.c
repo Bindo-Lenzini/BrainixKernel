@@ -146,6 +146,9 @@ uint64_t exception_sync_handler(uint64_t sp) {
             uint64_t r = syscall_dispatch(sp);
             if (cur && sched_current() == cur) {
                 cur->in_syscall = 0;
+                // A signal that arrived during a non-blocking syscall is
+                // delivered now; the syscall itself already completed.
+                __atomic_store_n(&cur->sig.interrupt, 0, __ATOMIC_RELEASE);
                 // Deliver any pending signal by rewriting the frame to enter
                 // the user handler (or terminate on a fatal default action).
                 int switched = 0;
