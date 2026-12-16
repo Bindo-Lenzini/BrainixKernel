@@ -155,6 +155,29 @@ typedef struct {
     uint32_t          __unused5;
 } posix_stat_t;
 
+// statfs(2) (Linux/AArch64 layout, 120 bytes). Brainix filesystems report a
+// small type magic, the 512-byte BKFS block size and real block/inode counts;
+// the console, pipes and sockets report a pseudo filesystem with no space.
+#define POSIX_STATFS_MAGIC_BKFS   0x53464B42u  // "BKFS"
+#define POSIX_STATFS_MAGIC_INITRD 0x54445249u  // "IRDT"
+#define POSIX_STATFS_MAGIC_PSEUDO 0x5F534F50u  // "POS_"
+#define POSIX_STATFS_NAMELEN      58
+
+typedef struct {
+    int64_t  f_type;
+    int64_t  f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t  f_fsid[2];
+    int64_t  f_namelen;
+    int64_t  f_frsize;
+    int64_t  f_flags;
+    int64_t  f_spare[4];
+} posix_statfs_t;
+
 #define POSIX_UTS_LEN 65
 typedef struct {
     char sysname[POSIX_UTS_LEN];

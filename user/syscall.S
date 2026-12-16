@@ -131,6 +131,14 @@
 .global __bk_fchown
 .global __bk_fchownat
 .global __bk_utimensat
+.global __bk_statfs
+.global __bk_fstatfs
+.global __bk_mkdirat
+.global __bk_linkat
+.global __bk_symlinkat
+.global __bk_readlinkat
+.global __bk_chdir
+.global __bk_fchdir
 .global __bk_clone
 .global __bk_wait4
 .global __bk_waitid
@@ -814,6 +822,46 @@ __bk_fchownat:
 
 __bk_utimensat:
     mov x8, #164
+    svc #0
+    ret
+
+__bk_statfs:
+    mov x8, #165
+    svc #0
+    ret
+
+__bk_fstatfs:
+    mov x8, #166
+    svc #0
+    ret
+
+__bk_mkdirat:
+    mov x8, #167
+    svc #0
+    ret
+
+__bk_linkat:
+    mov x8, #168
+    svc #0
+    ret
+
+__bk_symlinkat:
+    mov x8, #169
+    svc #0
+    ret
+
+__bk_readlinkat:
+    mov x8, #170
+    svc #0
+    ret
+
+__bk_chdir:
+    mov x8, #171
+    svc #0
+    ret
+
+__bk_fchdir:
+    mov x8, #172
     svc #0
     ret
 

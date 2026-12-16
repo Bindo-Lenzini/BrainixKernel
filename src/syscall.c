@@ -3416,6 +3416,224 @@ static uint64_t sys_utimensat(int dirfd, const char *user_path,
 }
 
 // ------------------------------------------------------------------
+// Filesystem capacity (statfs/fstatfs) and the unsupported namespace calls
+// ------------------------------------------------------------------
+static void statfs_zero(posix_statfs_t *st) {
+    uint8_t *bytes = (uint8_t *)st;
+    for (uint32_t i = 0; i < sizeof(*st); i++) bytes[i] = 0;
+}
+
+static void statfs_fill_bkfs(posix_statfs_t *st) {
+    uint64_t total_blocks = 0, free_blocks = 0;
+    uint64_t total_inodes = 0, free_inodes = 0;
+    uint32_t block_size = 512;
+    (void)bkfs_statfs(&total_blocks, &free_blocks, &total_inodes,
+                      &free_inodes, &block_size);
+    statfs_zero(st);
+    st->f_type = (int64_t)POSIX_STATFS_MAGIC_BKFS;
+    st->f_bsize = (int64_t)block_size;
+    st->f_blocks = total_blocks;
+    st->f_bfree = free_blocks;
+    st->f_bavail = free_blocks;
+    st->f_files = total_inodes;
+    st->f_ffree = free_inodes;
+    st->f_fsid[0] = (int32_t)POSIX_DEV_BKFS;
+    st->f_namelen = POSIX_STATFS_NAMELEN;
+    st->f_frsize = (int64_t)block_size;
+}
+
+static void statfs_fill_initrd(posix_statfs_t *st) {
+    uint64_t bytes = 0;
+    int count = initrd_count();
+    for (int i = 0; i < count; i++) {
+        const initrd_file_t *file = initrd_get(i);
+        if (file) bytes += file->size;
+    }
+    statfs_zero(st);
+    st->f_type = (int64_t)POSIX_STATFS_MAGIC_INITRD;
+    st->f_bsize = 512;
+    st->f_blocks = (bytes + 511u) / 512u;
+    st->f_files = (uint64_t)count;
+    st->f_fsid[0] = (int32_t)POSIX_DEV_INITRD;
+    st->f_namelen = POSIX_STATFS_NAMELEN;
+    st->f_frsize = 512;
+}
+
+static void statfs_fill_pseudo(posix_statfs_t *st) {
+    statfs_zero(st);
+    st->f_type = (int64_t)POSIX_STATFS_MAGIC_PSEUDO;
+    st->f_bsize = 512;
+    st->f_frsize = 512;
+}
+
+static uint64_t statfs_copy_out(posix_statfs_t *user_st,
+                                const posix_statfs_t *st) {
+    if (copy_to_user(user_st, st, sizeof(*st)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static uint64_t sys_statfs(const char *user_path, posix_statfs_t *user_st) {
+    if (!user_st) return syscall_errno(POSIX_EFAULT);
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+
+    const char *name = path;
+    while (*name == '/') name++;
+    posix_statfs_t st;
+    if (*name == 0) statfs_fill_bkfs(&st);            // the root is BKFS
+    else if (initrd_find(name)) statfs_fill_initrd(&st);
+    else if (bkfs_open(name) >= 0) statfs_fill_bkfs(&st);
+    else return syscall_errno(POSIX_ENOENT);
+    return statfs_copy_out(user_st, &st);
+}
+
+static uint64_t sys_fstatfs(int fd, posix_statfs_t *user_st) {
+    if (!user_st) return syscall_errno(POSIX_EFAULT);
+    task_fd_t *f = fd_used(fd);
+    posix_statfs_t st;
+    if (!f) {
+        if (fd >= 0 && fd <= 2) statfs_fill_pseudo(&st);
+        else return syscall_errno(POSIX_EBADF);
+    } else if (f->src == TFD_BKFS || f->src == TFD_DIR) {
+        statfs_fill_bkfs(&st);
+    } else if (f->src == TFD_INITRD) {
+        statfs_fill_initrd(&st);
+    } else {
+        statfs_fill_pseudo(&st);                      // console/pipes/sockets
+    }
+    return statfs_copy_out(user_st, &st);
+}
+
+// The flat root has no directory inodes: mkdir reports EEXIST for a name that
+// is taken and EOPNOTSUPP otherwise, which is what a libc expects from a
+// filesystem that cannot hold directories.
+static uint64_t sys_mkdirat(int dirfd, const char *user_path, uint32_t mode) {
+    if ((mode & ~07777u) != 0) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(dirfd, path);
+    if (rc < 0) return syscall_errno(-rc);
+
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EEXIST);
+    if (initrd_find(name) || bkfs_open(name) >= 0)
+        return syscall_errno(POSIX_EEXIST);
+    return syscall_errno(POSIX_EOPNOTSUPP);
+}
+
+static int flat_name_of(char *path, const char **name_out) {
+    const char *name = path;
+    while (*name == '/') name++;
+    *name_out = name;
+    return 0;
+}
+
+// Hard links need a second name for one inode, which BKFS does not have.
+static uint64_t sys_linkat(int olddirfd, const char *user_old, int newdirfd,
+                           const char *user_new, int flags) {
+    if ((flags & ~POSIX_AT_EMPTY_PATH) != 0)
+        return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char old_path[128], new_path[128];
+    int rc = copy_user_path_errno(old_path, user_old, sizeof(old_path));
+    if (rc < 0) return syscall_errno(-rc);
+    rc = copy_user_path_errno(new_path, user_new, sizeof(new_path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (old_path[0] == 0 || new_path[0] == 0)
+        return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(olddirfd, old_path);
+    if (rc < 0) return syscall_errno(-rc);
+    rc = flat_dirfd_ok(newdirfd, new_path);
+    if (rc < 0) return syscall_errno(-rc);
+
+    const char *old_name = old_path, *new_name = new_path;
+    flat_name_of(old_path, &old_name);
+    flat_name_of(new_path, &new_name);
+    if (*old_name == 0 || *new_name == 0) return syscall_errno(POSIX_ENOENT);
+    if (initrd_find(old_name)) return syscall_errno(POSIX_EROFS);
+    if (bkfs_open(old_name) < 0) return syscall_errno(POSIX_ENOENT);
+    if (initrd_find(new_name) || bkfs_open(new_name) >= 0)
+        return syscall_errno(POSIX_EEXIST);
+    return syscall_errno(POSIX_EOPNOTSUPP);
+}
+
+// Symlinks are not representable either, so creating one fails cleanly while
+// reading a "link" reports EINVAL (not a symlink) like Linux does.
+static uint64_t sys_symlinkat(const char *user_target, int newdirfd,
+                              const char *user_link) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char target[128], link_path[128];
+    int rc = copy_user_path_errno(target, user_target, sizeof(target));
+    if (rc < 0) return syscall_errno(-rc);
+    if (target[0] == 0) return syscall_errno(POSIX_ENOENT);
+    rc = copy_user_path_errno(link_path, user_link, sizeof(link_path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (link_path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    rc = flat_dirfd_ok(newdirfd, link_path);
+    if (rc < 0) return syscall_errno(-rc);
+
+    const char *link_name = link_path;
+    flat_name_of(link_path, &link_name);
+    if (*link_name == 0) return syscall_errno(POSIX_EEXIST);
+    if (initrd_find(link_name) || bkfs_open(link_name) >= 0)
+        return syscall_errno(POSIX_EEXIST);
+    return syscall_errno(POSIX_EOPNOTSUPP);
+}
+
+static uint64_t sys_readlinkat(int dirfd, const char *user_path, char *user_buf,
+                               int buf_size) {
+    if (!user_buf || buf_size <= 0) return syscall_errno(POSIX_EINVAL);
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_EINVAL);
+    rc = flat_dirfd_ok(dirfd, path);
+    if (rc < 0) return syscall_errno(-rc);
+
+    const char *name = path;
+    flat_name_of(path, &name);
+    if (*name == 0 || initrd_find(name) || bkfs_open(name) >= 0)
+        return syscall_errno(POSIX_EINVAL);
+    return syscall_errno(POSIX_ENOENT);
+}
+
+// The process has no current directory: the flat root is the only place, so
+// chdir("/") succeeds and every file is ENOTDIR.
+static uint64_t sys_chdir(const char *user_path) {
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    const char *name = path;
+    flat_name_of(path, &name);
+    if (*name == 0) return 0;
+    if (initrd_find(name) || bkfs_open(name) >= 0)
+        return syscall_errno(POSIX_ENOTDIR);
+    return syscall_errno(POSIX_ENOENT);
+}
+
+static uint64_t sys_fchdir(int fd) {
+    task_fd_t *f = fd_used(fd);
+    if (!f) {
+        if (fd >= 0 && fd <= 2) return syscall_errno(POSIX_ENOTDIR);
+        return syscall_errno(POSIX_EBADF);
+    }
+    if (f->src == TFD_DIR) return 0;
+    return syscall_errno(POSIX_ENOTDIR);
+}
+
+// ------------------------------------------------------------------
 // POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 // The legacy read/write/close return the bare -1 sentinel. A stock libc
@@ -5030,6 +5248,21 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_UTIMENSAT)
         ret = sys_utimensat((int)a0, (const char *)a1,
                             (const posix_timespec_t *)a2, (int)a3);
+    if (nr == SYS_STATFS)
+        ret = sys_statfs((const char *)a0, (posix_statfs_t *)a1);
+    if (nr == SYS_FSTATFS)
+        ret = sys_fstatfs((int)a0, (posix_statfs_t *)a1);
+    if (nr == SYS_MKDIRAT)
+        ret = sys_mkdirat((int)a0, (const char *)a1, (uint32_t)a2);
+    if (nr == SYS_LINKAT)
+        ret = sys_linkat((int)a0, (const char *)a1, (int)a2,
+                         (const char *)a3, (int)a4);
+    if (nr == SYS_SYMLINKAT)
+        ret = sys_symlinkat((const char *)a0, (int)a1, (const char *)a2);
+    if (nr == SYS_READLINKAT)
+        ret = sys_readlinkat((int)a0, (const char *)a1, (char *)a2, (int)a3);
+    if (nr == SYS_CHDIR) ret = sys_chdir((const char *)a0);
+    if (nr == SYS_FCHDIR) ret = sys_fchdir((int)a0);
     if (nr == SYS_WAITID) ret = sys_waitid((int)a0, (int)a1,
                                            (posix_siginfo_t *)a2, (int)a3,
                                            (posix_rusage_t *)a4);

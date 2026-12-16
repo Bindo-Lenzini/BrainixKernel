@@ -286,6 +286,15 @@ long __bk_fchownat(int dirfd, const char *path, unsigned int uid,
                    unsigned int gid, int flags);
 long __bk_utimensat(int dirfd, const char *path,
                     const posix_timespec_t times[2], int flags);
+long __bk_statfs(const char *path, posix_statfs_t *st);
+long __bk_fstatfs(int fd, posix_statfs_t *st);
+long __bk_mkdirat(int dirfd, const char *path, unsigned int mode);
+long __bk_linkat(int olddirfd, const char *old_path, int newdirfd,
+                 const char *new_path, int flags);
+long __bk_symlinkat(const char *target, int newdirfd, const char *link_path);
+long __bk_readlinkat(int dirfd, const char *path, char *buf, int size);
+long __bk_chdir(const char *path);
+long __bk_fchdir(int fd);
 long __bk_wait4(int pid, int *status, int options, void *rusage);
 long __bk_waitid(int idtype, int id, posix_siginfo_t *info, int options);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,

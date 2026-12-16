@@ -1156,6 +1156,41 @@ int bkfs_rename_for(const char *old_name, const char *new_name,
     return result;
 }
 
+// Capacity report for statfs(2): usable data blocks, free data blocks and the
+// inode slots in use.
+int bkfs_statfs(uint64_t *total_blocks, uint64_t *free_blocks,
+                uint64_t *total_inodes, uint64_t *free_inodes,
+                uint32_t *block_size) {
+    spinlock_lock(&g_bkfs_lock);
+    if (!g_ready) {
+        spinlock_unlock(&g_bkfs_lock);
+        return BKFS_EIO;
+    }
+    uint64_t total = g_total_blocks > BKFS_DATA_START
+                         ? (uint64_t)g_total_blocks - BKFS_DATA_START
+                         : 0;
+    uint64_t free_b = 0;
+    for (uint32_t s = BKFS_DATA_START; s < g_total_blocks; s++) {
+        if (!bm_test(s)) free_b++;
+    }
+    uint64_t free_i = 0;
+    for (uint32_t i = 0; i < BKFS_INODE_COUNT; i++) {
+        if (!inode_load_sector(i)) {
+            spinlock_unlock(&g_bkfs_lock);
+            return BKFS_EIO;
+        }
+        if (inode_ptr(i)->type == 0) free_i++;
+    }
+    spinlock_unlock(&g_bkfs_lock);
+
+    if (total_blocks) *total_blocks = total;
+    if (free_blocks) *free_blocks = free_b;
+    if (total_inodes) *total_inodes = BKFS_INODE_COUNT;
+    if (free_inodes) *free_inodes = free_i;
+    if (block_size) *block_size = BKFS_BLOCK_SIZE;
+    return BKFS_OK;
+}
+
 int bkfs_size(int inode) {
     spinlock_lock(&g_bkfs_lock);
     int result = bkfs_size_impl(inode);

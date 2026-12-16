@@ -198,6 +198,16 @@
 #define SYS_FCHOWN            162
 #define SYS_FCHOWNAT          163
 #define SYS_UTIMENSAT         164
+// Filesystem/namespace completeness: capacity reporting, directory and link
+// creation (unsupported on the flat root), symlink reads and chdir.
+#define SYS_STATFS            165
+#define SYS_FSTATFS           166
+#define SYS_MKDIRAT           167
+#define SYS_LINKAT            168
+#define SYS_SYMLINKAT         169
+#define SYS_READLINKAT        170
+#define SYS_CHDIR             171
+#define SYS_FCHDIR            172
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

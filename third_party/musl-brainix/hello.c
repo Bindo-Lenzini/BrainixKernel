@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,6 +152,25 @@ int main(int argc, char **argv) {
         unlink("/musl-meta2.tmp");
     }
 
+    // statfs/fstatfs, chdir and the flat root's namespace limits: mkdir and
+    // symlink report EOPNOTSUPP, readlink reports EINVAL for a regular file,
+    // and realpath() still resolves an absolute path.
+    int fs_ok = 0;
+    struct statfs sfs;
+    char rbuf[8];
+    if (statfs("/", &sfs) == 0 && (unsigned long)sfs.f_type == 0x53464B42ul &&
+        sfs.f_bsize == 512 && sfs.f_blocks > 0 &&
+        sfs.f_ffree <= sfs.f_files &&
+        fstatfs(1, &sfs) == 0 && chdir("/") == 0 &&
+        mkdir("/musl-dir.tmp", 0700) == -1 && errno == EOPNOTSUPP &&
+        symlink("target", "/musl-link.tmp") == -1 && errno == EOPNOTSUPP &&
+        readlink("/hello.txt", rbuf, sizeof(rbuf)) == -1 && errno == EINVAL &&
+        fchdir(1) == -1 && errno == ENOTDIR) {
+        char *resolved = realpath("/hello.txt", 0);
+        fs_ok = resolved != NULL && strcmp(resolved, "/hello.txt") == 0;
+        free(resolved);
+    }
+
     // Identity, process groups, umask and resource limits through musl.
     int id_ok = 0;
     struct rlimit rl;
@@ -167,13 +187,13 @@ int main(int argc, char **argv) {
 
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
            "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
-           "meta=%d\n",
+           "meta=%d fs=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok, meta_ok);
+           trunc_ok, meta_ok, fs_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
-            wait_ok && id_ok && trunc_ok && meta_ok)
+            wait_ok && id_ok && trunc_ok && meta_ok && fs_ok)
         ? 0 : 2;
 }

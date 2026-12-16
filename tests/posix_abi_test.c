@@ -512,6 +512,23 @@ static void test_identity_and_limits(void) {
           "struct rlimit layout (two 64-bit fields)");
 }
 
+static void test_statfs_layout(void) {
+    check(sizeof(posix_statfs_t) == 120 &&
+          offsetof(posix_statfs_t, f_type) == 0 &&
+          offsetof(posix_statfs_t, f_bsize) == 8 &&
+          offsetof(posix_statfs_t, f_blocks) == 16 &&
+          offsetof(posix_statfs_t, f_fsid) == 56 &&
+          offsetof(posix_statfs_t, f_namelen) == 64 &&
+          offsetof(posix_statfs_t, f_flags) == 80 &&
+          offsetof(posix_statfs_t, f_spare) == 88,
+          "struct statfs layout matches Linux/AArch64 (120 bytes)");
+    check(POSIX_STATFS_MAGIC_BKFS == 0x53464B42u &&
+          POSIX_STATFS_MAGIC_INITRD == 0x54445249u &&
+          POSIX_STATFS_MAGIC_PSEUDO == 0x5F534F50u &&
+          POSIX_STATFS_NAMELEN == 58,
+          "statfs magic values and the BKFS name length");
+}
+
 static void test_iovec(void) {
     posix_iovec_t iov[3];
     char a[4] = {0};
@@ -597,6 +614,7 @@ int main(void) {
     test_poll_and_dirents();
     test_wait_and_rusage();
     test_identity_and_limits();
+    test_statfs_layout();
     test_iovec();
     test_path_layer();
     test_startup_stack();

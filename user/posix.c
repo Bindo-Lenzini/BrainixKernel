@@ -284,6 +284,57 @@ int utimensat(int dirfd, const char *path, const posix_timespec_t times[2],
     return posix_result(__bk_utimensat(dirfd, path, times, flags));
 }
 
+int statfs(const char *path, posix_statfs_t *st) {
+    return posix_result(__bk_statfs(path, st));
+}
+
+int fstatfs(int fd, posix_statfs_t *st) {
+    return posix_result(__bk_fstatfs(fd, st));
+}
+
+int mkdirat(int dirfd, const char *path, unsigned int mode) {
+    return posix_result(__bk_mkdirat(dirfd, path, mode));
+}
+
+int mkdir(const char *path, unsigned int mode) {
+    return mkdirat(AT_FDCWD, path, mode);
+}
+
+int linkat(int olddirfd, const char *old_path, int newdirfd,
+           const char *new_path, int flags) {
+    return posix_result(__bk_linkat(olddirfd, old_path, newdirfd, new_path,
+                                    flags));
+}
+
+int link(const char *old_path, const char *new_path) {
+    return linkat(AT_FDCWD, old_path, AT_FDCWD, new_path, 0);
+}
+
+int symlinkat(const char *target, int newdirfd, const char *link_path) {
+    return posix_result(__bk_symlinkat(target, newdirfd, link_path));
+}
+
+int symlink(const char *target, const char *link_path) {
+    return symlinkat(target, AT_FDCWD, link_path);
+}
+
+long readlinkat(int dirfd, const char *path, char *buf, unsigned long size) {
+    if (size > 0x7FFFFFFFul) size = 0x7FFFFFFFul;
+    return posix_result(__bk_readlinkat(dirfd, path, buf, (int)size));
+}
+
+long readlink(const char *path, char *buf, unsigned long size) {
+    return readlinkat(AT_FDCWD, path, buf, size);
+}
+
+int chdir(const char *path) {
+    return posix_result(__bk_chdir(path));
+}
+
+int fchdir(int fd) {
+    return posix_result(__bk_fchdir(fd));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

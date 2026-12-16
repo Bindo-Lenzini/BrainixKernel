@@ -122,8 +122,16 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 162 | `SYS_FCHOWN` | A live BKFS descriptor | `sys_fchown`; changes UID/GID through `bkfs_chown_inode_for` (unprivileged only selects member groups), clearing the setuid/setgid bits |
 | 163 | `SYS_FCHOWNAT` | A BKFS path | `sys_fchownat`; the same ownership rules by path, `AT_SYMLINK_NOFOLLOW` accepted |
 | 164 | `SYS_UTIMENSAT` | An existing BKFS path or a descriptor with `AT_EMPTY_PATH` | `sys_utimensat`; BKFS stores no timestamps, so the request is validated and accepted without a change. Missing file `ENOENT`, root `EISDIR`, unreadable `times` `EFAULT`, unknown flags `EINVAL` |
+| 165 | `SYS_STATFS` | Any path the caller can name | `sys_statfs`; fills the Linux `struct statfs`. The root and BKFS files report 512-byte blocks, usable/free data blocks and the 256 inode slots; initrd files report their packed size and entry count; missing path `ENOENT` |
+| 166 | `SYS_FSTATFS` | A live descriptor | `sys_fstatfs`; same report by descriptor. The console, pipes, sockets and IPC endpoints report a pseudo filesystem with no space; dead fd `EBADF` |
+| 167 | `SYS_MKDIRAT` | A free name in the flat root | `sys_mkdirat`; BKFS has no directory inodes, so a taken name is `EEXIST` and anything else `EOPNOTSUPP`. Mode > `07777` `EINVAL`, bad dirfd `ENOTDIR`/`EBADF` |
+| 168 | `SYS_LINKAT` | An existing BKFS source and a free target name | `sys_linkat`; one name per inode, so `EOPNOTSUPP`. Flags other than `AT_EMPTY_PATH` `EINVAL`, missing source `ENOENT`, initrd source `EROFS`, taken target `EEXIST` |
+| 169 | `SYS_SYMLINKAT` | A free target name | `sys_symlinkat`; symlinks are not representable, so `EOPNOTSUPP` (taken name `EEXIST`, bad target pointer `EFAULT`) |
+| 170 | `SYS_READLINKAT` | Any existing path | `sys_readlinkat`; no symlinks exist, so a regular file is `EINVAL` (what `realpath()` expects) and a missing path `ENOENT`. Null buffer or zero size `EINVAL` |
+| 171 | `SYS_CHDIR` | A path | `sys_chdir`; the flat root is the only directory, so `/` succeeds, a file is `ENOTDIR` and a missing path `ENOENT` |
+| 172 | `SYS_FCHDIR` | A root directory descriptor | `sys_fchdir`; a `TFD_DIR` descriptor succeeds, any other live descriptor is `ENOTDIR`, dead fd `EBADF` |
 
-POSIX ABI syscalls 89–164 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–172 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are

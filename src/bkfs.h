@@ -72,6 +72,10 @@ int  bkfs_open_or_create_retain(const char *name, int create,
 int  bkfs_get_metadata(int inode, uint32_t *uid, uint32_t *gid,
                        uint32_t *mode);
 int  bkfs_size(int inode);
+// Capacity report for statfs(2); every out pointer may be NULL.
+int  bkfs_statfs(uint64_t *total_blocks, uint64_t *free_blocks,
+                 uint64_t *total_inodes, uint64_t *free_inodes,
+                 uint32_t *block_size);
 int  bkfs_inode_retain(int inode);
 void bkfs_inode_release(int inode);
 int  bkfs_truncate(int inode);

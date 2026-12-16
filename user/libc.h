@@ -56,6 +56,19 @@ int     fchownat(int dirfd, const char *path, unsigned int uid,
                  unsigned int gid, int flags);
 int     utimensat(int dirfd, const char *path,
                   const posix_timespec_t times[2], int flags);
+int     statfs(const char *path, posix_statfs_t *st);
+int     fstatfs(int fd, posix_statfs_t *st);
+int     mkdir(const char *path, unsigned int mode);
+int     mkdirat(int dirfd, const char *path, unsigned int mode);
+int     link(const char *old_path, const char *new_path);
+int     linkat(int olddirfd, const char *old_path, int newdirfd,
+               const char *new_path, int flags);
+int     symlink(const char *target, const char *link_path);
+int     symlinkat(const char *target, int newdirfd, const char *link_path);
+long    readlink(const char *path, char *buf, unsigned long size);
+long    readlinkat(int dirfd, const char *path, char *buf, unsigned long size);
+int     chdir(const char *path);
+int     fchdir(int fd);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

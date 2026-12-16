@@ -403,6 +403,30 @@ int main(void) {
           bkfs_rename_for("ren-missing", "ren-e", &owner) == BKFS_ENOENT &&
           bkfs_delete_for("ren-c", &owner) == BKFS_OK,
           "rename validates the source, target ownership and self-rename");
+    // statfs reporting: the inode count is fixed and the free-block counter
+    // follows the data a file occupies.
+    uint64_t fs_total_blocks = 0, fs_free_blocks = 0;
+    uint64_t fs_total_inodes = 0, fs_free_inodes = 0, fs_free_after = 0;
+    uint32_t fs_block_size = 0;
+    uint8_t space_hog[1024];
+    memset(space_hog, 0x5a, sizeof(space_hog));
+    check(bkfs_create_for("space-hog", &owner, 0600) == BKFS_OK &&
+          bkfs_write_for("space-hog", space_hog, sizeof(space_hog), &owner) ==
+              (int)sizeof(space_hog) &&
+          bkfs_statfs(&fs_total_blocks, &fs_free_blocks, &fs_total_inodes,
+                      &fs_free_inodes, &fs_block_size) == BKFS_OK &&
+          fs_block_size == 512 && fs_total_blocks > 0 &&
+          fs_total_inodes == TEST_INODE_COUNT &&
+          fs_free_inodes > 0 && fs_free_inodes < fs_total_inodes &&
+          fs_free_blocks + 2 <= fs_total_blocks,
+          "statfs reports BKFS capacity and inode usage");
+    check(bkfs_statfs(0, &fs_free_after, 0, 0, 0) == BKFS_OK &&
+          fs_free_after == fs_free_blocks &&
+          bkfs_delete_for("space-hog", &owner) == BKFS_OK &&
+          bkfs_statfs(0, &fs_free_after, 0, 0, 0) == BKFS_OK &&
+          fs_free_after == fs_free_blocks + 2,
+          "statfs free blocks follow file allocation and release");
+
     int held_inode = -1;
     check(bkfs_create_for("delete-me", &owner, 0600) == BKFS_OK &&
           (held_inode = bkfs_open_or_create_retain(

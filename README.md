@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–164, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, the flat root as a directory descriptor with `getdents64`/`unlinkat`, `poll`/`ppoll`, `wait4`/`waitid` child-exit reporting, `clone(SIGCHLD)` as a POSIX-shaped `fork`, the identity/process-group/rlimit/`umask` calls a libc queries early, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (exact BKFS resize with zero-filled growth, and the same surface through the VFS broker) plus flat-root `renameat`/`renameat2` and `fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` metadata calls, per-task `TPIDR_EL0` context, and a stock musl 1.2.5 static binary that lists the root, unlinks a file, polls a pipe, forks and reaps children, checks its identity and limits, resizes and syncs a file, and renames a file it chmods in QEMU; host + QEMU tests); threads (`CLONE_VM`/`futex`), file-backed mappings and the broader libc surface next |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–172, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, the flat root as a directory descriptor with `getdents64`/`unlinkat`, `poll`/`ppoll`, `wait4`/`waitid` child-exit reporting, `clone(SIGCHLD)` as a POSIX-shaped `fork`, the identity/process-group/rlimit/`umask` calls a libc queries early, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (exact BKFS resize with zero-filled growth, and the same surface through the VFS broker) plus flat-root `renameat`/`renameat2`, `fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` metadata calls, `statfs`/`fstatfs` capacity reporting and the `mkdirat`/`linkat`/`symlinkat`/`readlinkat`/`chdir`/`fchdir` calls that make the flat root's limits explicit (a stock musl `realpath()` now resolves absolute paths), per-task `TPIDR_EL0` context, and a stock musl 1.2.5 static binary that lists the root, unlinks a file, polls a pipe, forks and reaps children, checks its identity and limits, resizes and syncs a file, and renames a file it chmods in QEMU; host + QEMU tests); threads (`CLONE_VM`/`futex`), file-backed mappings and the broader libc surface next |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -102,7 +102,7 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
-- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–164
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–172
   (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
   `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`,
   `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`, `clock_nanosleep`,
@@ -112,7 +112,8 @@ compliance, complete functionality, or comprehensive testing.
   `getpgid`/`setpgid`/`setsid`/`getsid`, `getrlimit`/`setrlimit`/
   `prlimit64`, `umask`, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync`,
   `renameat`/`renameat2`/`fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat`,
-  and the
+  `statfs`/`fstatfs`, `mkdirat`/`linkat`/`symlinkat`/`readlinkat`,
+  `chdir`/`fchdir`, and the
   errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/
   `set_tid_address`/`dup3`/`pipe2` group a stock libc needs)
   return negative POSIX errnos and have `errno`-translating wrappers in
@@ -283,6 +284,36 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-17 — statfs capacity and the flat root's namespace limits (Roadmap 2.0 item 3)
+
+- **Syscalls 165–172**: `statfs`, `fstatfs`, `mkdirat`, `linkat`,
+  `symlinkat`, `readlinkat`, `chdir` and `fchdir`.
+- **Capacity**: `statfs`/`fstatfs` fill the Linux/AArch64 120-byte
+  `struct statfs` (`include/posix_abi.h`). The root and BKFS files report the
+  new `bkfs_statfs()` counters (512-byte blocks, usable data blocks, free
+  blocks from the allocation bitmap, 256 inode slots with the free count),
+  initrd files report their packed size and entry count as read-only space,
+  and the console, pipes and sockets report a pseudo filesystem with no
+  space. A missing path is `ENOENT` and a dead descriptor `EBADF`.
+- **Namespace limits**: the flat root has no directory inodes and no second
+  name per inode, so `mkdirat` reports `EEXIST` for a taken name and
+  `EOPNOTSUPP` otherwise, `linkat`/`symlinkat` report `EOPNOTSUPP` (initrd
+  sources `EROFS`, taken targets `EEXIST`), and `readlinkat` reports `EINVAL`
+  for a regular file — which is exactly what musl's `realpath()` needs to
+  accept a path as final. `chdir("/")` and `fchdir()` on the root directory
+  descriptor succeed; a file is `ENOTDIR` and a missing path `ENOENT`.
+- **musl**: the overlay maps the eight names and `hello.c` checks `statfs`/
+  `fstatfs`, `chdir`, `mkdir`/`symlink` (`EOPNOTSUPP`), `readlink`
+  (`EINVAL`), `fchdir` (`ENOTDIR`) and `realpath("/hello.txt")`, reporting
+  `fs=<ok>`.
+- **Validation**: `make host-test` 1372 PASS / 0 FAIL (`struct statfs` layout
+  and magic values, BKFS capacity and free-block accounting); QEMU smoke with
+  `[posix] statfs reports capacity and the flat root rejects directories and
+  links`; the musl binary prints `BRAINIX_MUSL_OK ... trunc=1 meta=1 fs=1`
+  over repeated runs.
+- **Limits**: `utimensat` still only validates, and there are no directories,
+  hard links, symlinks or `statfs`-reported free inode enforcement.
 
 ### 2026-12-17 — rename and file metadata by path and descriptor (Roadmap 2.0 item 3)
 
@@ -1695,7 +1726,7 @@ certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
   groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
-  POSIX syscalls (89–164) report negative POSIX errnos, while legacy syscalls
+  POSIX syscalls (89–172) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
   source), `nanosleep`/`clock_nanosleep` fill `rem` only when a signal
@@ -1827,7 +1858,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–164, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, the flat-root `getcwd`/`access`/`openat` layer, a Linux-compatible initial stack with an ELF auxv, the errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2` group, `dup`/`faccessat`/`tkill`/`futex`/`sched_*`/`set_robust_list` for a stock libc, per-task `TPIDR_EL0` saved in the exception frame, the flat root as a directory descriptor (`openat("/", O_DIRECTORY)` + `getdents64`), `unlinkat`, `poll`/`ppoll` over console, pipes, files, sockets and IPC endpoints, `wait4`/`waitid` with `WNOHANG`/`WNOWAIT` and the full `SIGCHLD` `siginfo_t`, `clone(SIGCHLD)` (a POSIX-shaped `fork`, so musl's `fork`/`waitpid` work), the POSIX identity/process-group/rlimit/`umask` calls (a task is its own group and session; limits are reported but not enforced), `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (BKFS resizes to an exact length, zero-filling growth, directly and through the VFS broker) and `renameat`/`renameat2`/`fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` (a flat-root rename that replaces an existing target, metadata changes by descriptor and path, and a validated no-op timestamp call); a stock musl 1.2.5 static binary now boots, lists the root with `opendir`/`readdir`, unlinks a file, polls a pipe, forks and reaps children, checks its identity and limits, resizes, stats and syncs a file, and chmods and renames a file (`third_party/musl-brainix/`)); threads (`CLONE_VM`/`futex`) and file-backed mappings, then the broader libc surface |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–172, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, the flat-root `getcwd`/`access`/`openat` layer, a Linux-compatible initial stack with an ELF auxv, the errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2` group, `dup`/`faccessat`/`tkill`/`futex`/`sched_*`/`set_robust_list` for a stock libc, per-task `TPIDR_EL0` saved in the exception frame, the flat root as a directory descriptor (`openat("/", O_DIRECTORY)` + `getdents64`), `unlinkat`, `poll`/`ppoll` over console, pipes, files, sockets and IPC endpoints, `wait4`/`waitid` with `WNOHANG`/`WNOWAIT` and the full `SIGCHLD` `siginfo_t`, `clone(SIGCHLD)` (a POSIX-shaped `fork`, so musl's `fork`/`waitpid` work), the POSIX identity/process-group/rlimit/`umask` calls (a task is its own group and session; limits are reported but not enforced), `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (BKFS resizes to an exact length, zero-filling growth, directly and through the VFS broker) `renameat`/`renameat2`/`fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` (a flat-root rename that replaces an existing target, metadata changes by descriptor and path, and a validated no-op timestamp call), `statfs`/`fstatfs` (real BKFS block/inode counts, an initrd total and a pseudo filesystem for console/pipes/sockets), and `mkdirat`/`linkat`/`symlinkat`/`readlinkat`/`chdir`/`fchdir` (directories and links are `EOPNOTSUPP`/`EINVAL`, `chdir("/")` succeeds and files are `ENOTDIR`); a stock musl 1.2.5 static binary now boots, lists the root with `opendir`/`readdir`, unlinks a file, polls a pipe, forks and reaps children, checks its identity and limits, resizes, stats and syncs a file, chmods and renames a file, and reports filesystem capacity and resolves a path with `realpath()` (`third_party/musl-brainix/`)); threads (`CLONE_VM`/`futex`) and file-backed mappings, then the broader libc surface |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

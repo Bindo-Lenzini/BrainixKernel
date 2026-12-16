@@ -974,6 +974,100 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // statfs/fstatfs capacity reporting plus the namespace calls the flat root
+    // cannot satisfy: mkdir/link/symlink, readlinkat and chdir.
+    unsigned fs_bad = 0;
+    posix_statfs_t fst;
+    int fsfd = openat(AT_FDCWD, "posix-fs.tmp",
+                      POSIX_O_CREAT | POSIX_O_RDWR | POSIX_O_TRUNC, 0600);
+    if (fsfd < 0) {
+        fs_bad |= 1u << 0;
+    } else {
+        if (write(fsfd, "abc", 3) != 3) fs_bad |= 1u << 1;
+        if (statfs("/", &fst) != 0) {
+            fs_bad |= 1u << 2;
+        } else if (fst.f_type != (int64_t)POSIX_STATFS_MAGIC_BKFS ||
+                   fst.f_bsize != 512 || fst.f_blocks == 0 ||
+                   fst.f_files != 256 ||
+                   fst.f_namelen != POSIX_STATFS_NAMELEN) {
+            fs_bad |= 1u << 3;
+        }
+        if (fstatfs(fsfd, &fst) != 0 ||
+            fst.f_type != (int64_t)POSIX_STATFS_MAGIC_BKFS)
+            fs_bad |= 1u << 4;
+        if (fstatfs(1, &fst) != 0 ||
+            fst.f_type != (int64_t)POSIX_STATFS_MAGIC_PSEUDO)
+            fs_bad |= 1u << 5;
+        if (statfs("motd.txt", &fst) != 0 ||
+            fst.f_type != (int64_t)POSIX_STATFS_MAGIC_INITRD)
+            fs_bad |= 1u << 6;
+        if (statfs("posix-fs.tmp", &fst) != 0 ||
+            fst.f_type != (int64_t)POSIX_STATFS_MAGIC_BKFS)
+            fs_bad |= 1u << 7;
+        if (statfs("posix-nope.tmp", &fst) != -1 || errno != ENOENT)
+            fs_bad |= 1u << 8;
+        if (fstatfs(900, &fst) != -1 || errno != EBADF) fs_bad |= 1u << 9;
+
+        if (__bk_mkdirat(AT_FDCWD, "posix-fs.tmp", 0700) != -EEXIST)
+            fs_bad |= 1u << 10;
+        if (__bk_mkdirat(AT_FDCWD, "posix-dir.tmp", 0700) != -EOPNOTSUPP)
+            fs_bad |= 1u << 11;
+        if (__bk_mkdirat(AT_FDCWD, "/", 0700) != -EEXIST)
+            fs_bad |= 1u << 12;
+        if (__bk_mkdirat(AT_FDCWD, "posix-dir.tmp", 010000) != -EINVAL)
+            fs_bad |= 1u << 13;
+
+        if (__bk_linkat(AT_FDCWD, "posix-fs.tmp", AT_FDCWD, "posix-link.tmp",
+                        0) != -EOPNOTSUPP)
+            fs_bad |= 1u << 14;
+        if (__bk_linkat(AT_FDCWD, "posix-nope.tmp", AT_FDCWD,
+                        "posix-link.tmp", 0) != -ENOENT)
+            fs_bad |= 1u << 15;
+        if (__bk_linkat(AT_FDCWD, "motd.txt", AT_FDCWD, "posix-link.tmp", 0) !=
+            -EROFS)
+            fs_bad |= 1u << 16;
+        if (__bk_symlinkat("target", AT_FDCWD, "posix-link.tmp") !=
+            -EOPNOTSUPP)
+            fs_bad |= 1u << 17;
+        if (__bk_symlinkat("target", AT_FDCWD, "posix-fs.tmp") != -EEXIST)
+            fs_bad |= 1u << 18;
+
+        char lbuf[16];
+        if (__bk_readlinkat(AT_FDCWD, "posix-fs.tmp", lbuf, sizeof(lbuf)) !=
+            -EINVAL)
+            fs_bad |= 1u << 19;
+        if (__bk_readlinkat(AT_FDCWD, "motd.txt", lbuf, sizeof(lbuf)) !=
+            -EINVAL)
+            fs_bad |= 1u << 20;
+        if (__bk_readlinkat(AT_FDCWD, "posix-nope.tmp", lbuf, sizeof(lbuf)) !=
+            -ENOENT)
+            fs_bad |= 1u << 21;
+        if (__bk_readlinkat(AT_FDCWD, "posix-fs.tmp", lbuf, 0) != -EINVAL)
+            fs_bad |= 1u << 22;
+
+        if (__bk_chdir("/") != 0) fs_bad |= 1u << 23;
+        if (__bk_chdir("posix-fs.tmp") != -ENOTDIR) fs_bad |= 1u << 24;
+        if (__bk_chdir("posix-nope.tmp") != -ENOENT) fs_bad |= 1u << 25;
+        if (__bk_fchdir(fsfd) != -ENOTDIR) fs_bad |= 1u << 26;
+        if (__bk_fchdir(900) != -EBADF) fs_bad |= 1u << 27;
+        close(fsfd);
+    }
+    int fsdfd = openat(AT_FDCWD, "/", POSIX_O_RDONLY | POSIX_O_DIRECTORY, 0);
+    if (fsdfd < 0) {
+        fs_bad |= 1u << 28;
+    } else {
+        if (__bk_fchdir(fsdfd) != 0) fs_bad |= 1u << 29;
+        close(fsdfd);
+    }
+    (void)__bk_unlinkat(AT_FDCWD, "posix-fs.tmp", 0);
+    if (fs_bad == 0) {
+        puts("[posix] statfs reports capacity and the flat root rejects directories and links");
+    } else {
+        printf("[posix] filesystem/namespace syscalls failed: bad=0x%x\n",
+               fs_bad);
+        failures++;
+    }
+
     // fcntl/ioctl: descriptor status flags, F_DUPFD, FD_CLOEXEC across exec,
     // and the tty metadata ioctls answered by the kernel console.
     unsigned fc_bad = 0;
