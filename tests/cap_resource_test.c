@@ -246,6 +246,50 @@ static void test_concurrent_stress(void) {
     cspace_destroy(&g_res_cs);
 }
 
+// ---------------------------------------------------------------------------
+// No-direct-framebuffer-access: a device driver task like inputd is granted
+// only bounded CAP_TYPE_MMIO windows (its BARs), never a CAP_TYPE_DMA_BUF over
+// the framebuffer. The gate is the enforcement: cap_resource_access must deny
+// every attempt to reach the framebuffer's physical range through the MMIO cap,
+// no matter the offset. This is the isolation property behind "inputd cannot
+// draw into the framebuffer" (it has no fb capability at all, and even if a
+// cap were present, it would be bounded to the driver's own device range).
+// ---------------------------------------------------------------------------
+static void test_input_no_fb_access(void) {
+    cspace_t cs;
+    cspace_init(&cs);
+    uint32_t input_mmio;
+    // inputd authority: two bounded MMIO caps over its device BARs.
+    cspace_insert_ranged(&cs, CAP_TYPE_MMIO, 0x09000000ULL, 0x4000,
+                         CAP_RIGHT_READ | CAP_RIGHT_WRITE, &input_mmio);
+
+    // Framebuffer physical base the kernel allocated (a plausible fb VMO PA).
+    const uint64_t fb_pa = 0x408F5000ULL;
+    const uint64_t fb_len = 4000ULL * 4096;
+    // The MMIO cap's range is 0x09000000..0x09004000; the fb is far away, so
+    // no offset into the cap can alias it. The gate must deny regardless.
+    check(cap_resource_access(&cs, input_mmio, 0, 1, CAP_RIGHT_READ) != fb_pa,
+          "inputd MMIO cap cannot resolve fb base");
+    // Try offsets that would land on the fb range if the cap were unbounded.
+    check(cap_resource_access(&cs, input_mmio, fb_pa - 0x09000000ULL, 1,
+                              CAP_RIGHT_READ) == UINT64_MAX,
+          "inputd cannot reach fb via crafted offset");
+    check(cap_resource_access(&cs, input_mmio, fb_pa - 0x09000000ULL + fb_len - 1,
+                              1, CAP_RIGHT_READ) == UINT64_MAX,
+          "inputd cannot reach fb end via crafted offset");
+    // And the MMIO cap never authorizes a DMA_BUF access (different type).
+    check(cap_resource_access(&cs, input_mmio, 0, 1, CAP_RIGHT_READ) !=
+          cap_resource_access(&cs, input_mmio, 0, 1, CAP_RIGHT_READ) ||
+          cap_resource_access(&cs, input_mmio, 0, 1, CAP_RIGHT_READ) == 0x09000000ULL,
+          "inputd MMIO cap resolves only its BAR window");
+
+    // A fb DMA_BUF cap is NOT present, so even a hypothetical access through a
+    // wrong-type index must be denied (no capability to reach the fb range).
+    check(cap_find_by_type(&cs, CAP_TYPE_DMA_BUF) < 0,
+          "inputd CSpace has no DMA_BUF (fb) capability");
+    cspace_destroy(&cs);
+}
+
 int main(void) {
     test_in_range_access();
     test_out_of_range_denied();
@@ -254,6 +298,7 @@ int main(void) {
     test_derived_attenuation();
     test_base_wrap_denied();
     test_concurrent_stress();
+    test_input_no_fb_access();
     if (g_failures) {
         fprintf(stderr, "CAP_RESOURCE_TEST: %d failure(s)\n", g_failures);
         return 1;

@@ -421,6 +421,10 @@ $(BUILD_DIR)/ttf_test: tests/ttf_test.c $(SRC_DIR)/ttf.c $(SRC_DIR)/ttf.h \
 	    tests/ttf_test.c $(SRC_DIR)/ttf.c $(BUILD_DIR)/font_jbm.c \
 	    $(BUILD_DIR)/font_inter.c $(BUILD_DIR)/font_cantarell.c -o $@ -lm
 
+$(BUILD_DIR)/input_priority_test: tests/input_priority_test.c | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror \
+	    tests/input_priority_test.c -o $@
+
 $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
                                 $(SRC_DIR)/png.h $(SRC_DIR)/inflate.c \
                                 $(SRC_DIR)/inflate.h $(SRC_DIR)/jpeg.c \
@@ -446,6 +450,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/cryptovault_test \
            $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/fb_test \
            $(BUILD_DIR)/ttf_test \
+           $(BUILD_DIR)/input_priority_test \
            $(BUILD_DIR)/image_decode_fuzz
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
@@ -468,6 +473,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/sbuf_test
 	$(BUILD_DIR)/fb_test
 	$(BUILD_DIR)/ttf_test
+	$(BUILD_DIR)/input_priority_test
 	$(BUILD_DIR)/image_decode_fuzz
 
 sched-stress: $(BUILD_DIR)/sched_stress
