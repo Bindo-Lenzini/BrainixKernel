@@ -164,6 +164,9 @@
 // waitid() the full SIGCHLD siginfo_t.
 #define SYS_WAIT4             137
 #define SYS_WAITID            138
+// POSIX clone(): a plain process fork (SIGCHLD, no shared VM) for a stock
+// libc's fork(); threads need the futex layer.
+#define SYS_CLONE             139
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

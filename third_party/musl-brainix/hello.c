@@ -72,17 +72,36 @@ int main(int argc, char **argv) {
         close(p[1]);
     }
 
-    // wait4()/waitid() through musl: with no children the call must fail with
-    // ECHILD (fork() itself still needs clone()).
+    // fork()/waitpid()/waitid() through musl: clone(SIGCHLD) is a plain
+    // process fork, so the child's exit status and SIGCHLD siginfo_t travel
+    // back through the wait4/waitid syscalls.
     int wait_ok = 0;
     int status = 0;
     errno = 0;
     if (wait4(-1, &status, WNOHANG, 0) == -1 && errno == ECHILD) {
-        siginfo_t si;
-        memset(&si, 0, sizeof(si));
-        errno = 0;
-        wait_ok = waitid(P_ALL, 0, &si, WEXITED | WNOHANG) == -1 &&
-                  errno == ECHILD;
+        pid_t child = fork();
+        if (child == 0) _exit(11);
+        if (child > 0) {
+            pid_t reaped = waitpid(child, &status, 0);
+            int reaped_ok = reaped == child && WIFEXITED(status) &&
+                            WEXITSTATUS(status) == 11;
+            errno = 0;
+            int echld = waitpid(child, &status, WNOHANG) == -1 &&
+                        errno == ECHILD;
+
+            pid_t child2 = fork();
+            if (child2 == 0) _exit(5);
+            siginfo_t si;
+            int si_ok = 0;
+            if (child2 > 0) {
+                memset(&si, 0, sizeof(si));
+                if (waitid(P_PID, child2, &si, WEXITED) == 0)
+                    si_ok = si.si_signo == SIGCHLD &&
+                            si.si_code == CLD_EXITED && si.si_status == 5 &&
+                            si.si_pid == child2;
+            }
+            wait_ok = reaped_ok && echld && si_ok;
+        }
     }
 
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "

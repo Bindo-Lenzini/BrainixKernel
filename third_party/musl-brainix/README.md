@@ -15,8 +15,7 @@ process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
   to the reserved `ENOSYS` slot, which the kernel reports as `-ENOSYS`.
 - `hello.c` — the bring-up smoke program (`BRAINIX_MUSL_OK`). It reads
   `/hello.txt`, lists the root with `opendir`/`readdir`, creates and unlinks a
-  file, polls a pipe, and checks that `wait4`/`waitid` report `ECHILD` with no
-  children.
+  file, polls a pipe, and forks children to exercise `waitpid`/`waitid`.
 
 ## Build
 
@@ -36,12 +35,13 @@ shell (`hello`). The kernel loads it like any other ELF.
 
 ## Current limits
 
-- No threads or `fork`: `futex` and `clone` are `ENOSYS`. Single-threaded
-  programs work because uncontended musl locks never reach the kernel.
+- No threads: `futex` is `ENOSYS` and `clone` only implements a plain
+  process fork (`CLONE_VM`/`CLONE_THREAD` are `ENOSYS`). `fork()`,
+  `waitpid()` and `waitid()` work; `posix_spawn` (`CLONE_VFORK`) does not.
+  Single-threaded programs work because uncontended musl locks never reach
+  the kernel.
 - No file-backed mappings (`mmap` is anonymous-only).
 - No `getdents` (only `getdents64`) and no socket syscalls yet.
-  `wait4`/`waitid` work, but musl programs cannot create the children they
-  would wait for; there are no process groups and stopped children are never
-  reported.
+  `wait4`/`waitid` have no process groups and never report stopped children.
 - The namespace is flat: only `/` and the initrd/BKFS files exist. There are
   no `mkdirat`/`renameat`/`rmdir` calls; `unlinkat` removes BKFS files.

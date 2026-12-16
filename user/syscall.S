@@ -106,6 +106,7 @@
 .global __bk_unlinkat
 .global __bk_poll
 .global __bk_ppoll
+.global __bk_clone
 .global __bk_wait4
 .global __bk_waitid
 .global __bk_mmap
@@ -663,6 +664,11 @@ __bk_ppoll:
 
 __bk_wait4:
     mov x8, #137
+    svc #0
+    ret
+
+__bk_clone:
+    mov x8, #139
     svc #0
     ret
 

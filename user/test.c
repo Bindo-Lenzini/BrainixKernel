@@ -1368,6 +1368,19 @@ static int run_posix_tests(void) {
             wt_bad |= 1u << 13;
     }
 
+    // clone(SIGCHLD) is the POSIX-shaped fork a stock libc uses.
+    long cc = __bk_clone(SIGCHLD, 0, 0, 0, 0);
+    if (cc == 0) {
+        exit(6);
+    } else if (cc < 0) {
+        wt_bad |= 1u << 14;
+    } else {
+        int wst = 0;
+        if (wait4((int)cc, &wst, 0, 0) != (int)cc ||
+            ((wst >> 8) & 0xff) != 6)
+            wt_bad |= 1u << 15;
+    }
+
     if (wt_bad == 0) {
         puts("[posix] wait4/waitid report exit codes, signals and SIGCHLD info");
     } else {

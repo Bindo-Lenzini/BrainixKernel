@@ -254,6 +254,8 @@ long __bk_unlinkat(int dirfd, const char *path, int flags);
 long __bk_poll(void *fds, unsigned long nfds, int timeout);
 long __bk_ppoll(void *fds, unsigned long nfds, const void *ts,
                 const void *mask);
+long __bk_clone(int flags, void *stack, int *ptid, void *tls,
+                int *ctid);
 long __bk_wait4(int pid, int *status, int options, void *rusage);
 long __bk_waitid(int idtype, int id, posix_siginfo_t *info, int options);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,

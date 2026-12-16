@@ -1848,34 +1848,73 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
 // ------------------------------------------------------------------
 // fork
 // ------------------------------------------------------------------
-static uint64_t sys_fork(uint64_t sp) {
+// Copy the caller into a new process (COW address space, cloned descriptors
+// and credentials). The child's frame returns 0; the parent gets the new id.
+// Returns a negative -errno on failure.
+static int64_t fork_process(uint64_t sp) {
     task_t *parent = sched_current();
-    if (!parent || !parent->ttbr0_pa) return (uint64_t)-1;
+    if (!parent || !parent->ttbr0_pa) return -POSIX_ESRCH;
 
     uint64_t child_l0 = mmu_create_user_as();
-    if (!child_l0) return (uint64_t)-1;
+    if (!child_l0) return -POSIX_ENOMEM;
 
     uint16_t child_asid = mmu_alloc_asid();
     if (child_asid == 0) {
         mmu_destroy_user_as(child_l0, 0);
-        return (uint64_t)-1;
+        return -POSIX_EAGAIN;
     }
 
-    if (!mmu_clone_user_as_cow(parent->ttbr0_pa, parent->asid, child_l0, child_asid)) {
+    if (!mmu_clone_user_as_cow(parent->ttbr0_pa, parent->asid, child_l0,
+                               child_asid)) {
         mmu_release_asid(child_asid);
-        return (uint64_t)-1;
+        return -POSIX_ENOMEM;
     }
 
     task_t *child = task_fork_clone(parent, child_l0, child_asid, sp);
     if (!child) {
         mmu_destroy_user_as(child_l0, child_asid);
         mmu_release_asid(child_asid);
-        return (uint64_t)-1;
+        return -POSIX_ENOMEM;
     }
 
     sched_add(child);
+    return (int64_t)child->id;
+}
 
-    ((uint64_t *)sp)[0x000 / 8] = child->id;
+static uint64_t sys_fork(uint64_t sp) {
+    int64_t child = fork_process(sp);
+    ((uint64_t *)sp)[0x000 / 8] = child < 0 ? (uint64_t)-1 : (uint64_t)child;
+    return sp;
+}
+
+// POSIX clone(): the low byte of `flags` is the signal sent to the parent when
+// the child exits. Only a plain process fork is supported so far: a shared
+// address space (CLONE_VM), threads, a caller-provided stack, a new TLS block
+// and clear-tid still need the futex-based thread layer.
+static uint64_t sys_clone(int flags, void *stack, int *ptid, void *tls,
+                          int *ctid, uint64_t sp) {
+    uint64_t result;
+    int exit_signal = flags & 0xff;
+    int clone_flags = flags & ~0xff;
+    if (clone_flags != 0) {
+        result = syscall_errno(POSIX_ENOSYS);
+    } else if (exit_signal != 0 && exit_signal != POSIX_SIGCHLD) {
+        result = syscall_errno(POSIX_EINVAL);
+    } else if (stack) {
+        // A caller-provided stack means a thread, not a new process.
+        result = syscall_errno(POSIX_ENOSYS);
+    } else {
+        // ptid/tls/ctid only carry meaning together with CLONE_*SETTID/
+        // CLONE_SETTLS, all of which are rejected above, so a plain fork may
+        // leave them uninitialised (musl's __syscall(SYS_clone, SIGCHLD, 0)
+        // passes just two arguments).
+        (void)ptid; (void)tls; (void)ctid;
+        int64_t child = fork_process(sp);
+        result = child < 0 ? syscall_errno((int)-child) : (uint64_t)child;
+    }
+    // The child's copied frame already returns 0; only the parent sees the
+    // new id (or the error).
+    ((uint64_t *)sp)[0x000 / 8] = result;
     return sp;
 }
 
@@ -4398,6 +4437,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
         return sched_yield_from_frame(sp);
     }
     if (nr == SYS_FORK)    return sys_fork(sp);
+    if (nr == SYS_CLONE)   return sys_clone((int)a0, (void *)a1, (int *)a2,
+                                            (void *)a3, (int *)a4, sp);
     if (nr == SYS_EXEC) {
         uint64_t exec_result = sys_exec(sp, (const char *)a0,
                                         (const char *const *)a1);
