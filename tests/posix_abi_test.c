@@ -485,6 +485,19 @@ static void test_iovec(void) {
           "user range rejects buffers crossing the VA limit");
 }
 
+static void test_path_layer(void) {
+    check(AT_FDCWD == -100 && AT_SYMLINK_NOFOLLOW == 0x100 &&
+          AT_REMOVEDIR == 0x200 && AT_EMPTY_PATH == 0x1000,
+          "openat flags match the Linux generic values");
+    check(F_OK == 0 && X_OK == 1 && W_OK == 2 && R_OK == 4 &&
+          (R_OK | W_OK | X_OK) == 7,
+          "access mode bits");
+    check((POSIX_O_CREAT & POSIX_O_ACCMODE) == 0 &&
+          (POSIX_O_TRUNC & POSIX_O_ACCMODE) == 0 &&
+          (POSIX_O_CLOEXEC & POSIX_O_ACCMODE) == 0,
+          "open flags do not overlap O_ACCMODE");
+}
+
 int main(void) {
     test_errno_and_constants();
     test_constants();
@@ -497,6 +510,7 @@ int main(void) {
     test_stat_helpers();
     test_file_control();
     test_iovec();
+    test_path_layer();
     printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
     if (g_fail == 0) {
         printf("POSIX_ABI_TEST_OK\n");

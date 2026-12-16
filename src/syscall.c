@@ -2279,6 +2279,167 @@ static int stat_resolve_path(task_t *cur, const char *path,
     return -POSIX_ENOENT;
 }
 
+// ------------------------------------------------------------------
+// getcwd / access / openat (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+
+// Apply the POSIX open(2) status bits to a freshly installed descriptor.
+static void fd_apply_open_flags(task_t *cur, int fd, int flags) {
+    task_fd_t *f = fd_slot(fd);
+    if (!cur || !f) return;
+    if (flags & POSIX_O_CLOEXEC) f->fd_flags |= FD_FLAG_CLOEXEC;
+    if (flags & POSIX_O_APPEND) f->status_flags |= FD_STATUS_APPEND;
+    if (flags & POSIX_O_NONBLOCK) f->status_flags |= FD_STATUS_NONBLOCK;
+}
+
+// The namespace is flat: the only directory is the root, so getcwd() always
+// reports "/" and access()/openat() resolve bare names plus leading slashes.
+static uint64_t sys_getcwd(char *user_buf, size_t size) {
+    if (!user_buf) return syscall_errno(POSIX_EFAULT);
+    if (size == 0) return syscall_errno(POSIX_EINVAL);
+    if (size < 2) return syscall_errno(POSIX_ERANGE);
+    if (copy_to_user(user_buf, "/", 2) < 0) return syscall_errno(POSIX_EFAULT);
+    return 2;
+}
+
+static uint64_t sys_access(const char *user_path, int mode) {
+    if ((mode & ~(POSIX_R_OK | POSIX_W_OK | POSIX_X_OK)) != 0)
+        return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return 0;      // "/" always exists
+
+    posix_stat_t st;
+    rc = stat_resolve_path(cur, name, &st);
+    if (rc < 0) return syscall_errno(-rc);
+
+    int want = 0;
+    if (mode & POSIX_R_OK) want |= CRED_R;
+    if (mode & POSIX_W_OK) want |= CRED_W;
+    if (mode & POSIX_X_OK) want |= CRED_X;
+    if (want != 0 &&
+        !cred_may_access(cur->cred, (mode_t)(st.st_mode & 07777u),
+                         st.st_uid, st.st_gid, want))
+        return syscall_errno(POSIX_EACCES);
+    return 0;
+}
+
+static int bkfs_posix_errno(int code) {
+    switch (code) {
+    case BKFS_ENOSPC: return POSIX_ENOSPC;
+    case BKFS_EEXIST: return POSIX_EEXIST;
+    case BKFS_EINVAL: return POSIX_EINVAL;
+    case BKFS_EBUSY:  return POSIX_EBUSY;
+    default:          return POSIX_EIO;
+    }
+}
+
+// openat() with POSIX O_* flags. Only the flat root exists, so dirfd is either
+// AT_FDCWD (relative names) or ignored for an absolute path; a real descriptor
+// is not a directory and is rejected with ENOTDIR.
+static uint64_t sys_openat(int dirfd, const char *user_path, int flags,
+                           uint64_t mode) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    int access_mode = flags & POSIX_O_ACCMODE;
+    int legacy;
+    if (access_mode == POSIX_O_RDONLY) legacy = BKFS_O_RDONLY;
+    else if (access_mode == POSIX_O_WRONLY) legacy = BKFS_O_WRONLY;
+    else if (access_mode == POSIX_O_RDWR) legacy = BKFS_O_RDWR;
+    else return syscall_errno(POSIX_EINVAL);
+
+    const int accepted = POSIX_O_ACCMODE | POSIX_O_CREAT | POSIX_O_EXCL |
+                         POSIX_O_TRUNC | POSIX_O_APPEND | POSIX_O_NONBLOCK |
+                         POSIX_O_CLOEXEC | POSIX_O_LARGEFILE;
+    if ((flags & ~accepted) != 0) return syscall_errno(POSIX_EINVAL);
+    int create = (flags & POSIX_O_CREAT) != 0;
+    int trunc = (flags & POSIX_O_TRUNC) != 0;
+    int excl = (flags & POSIX_O_EXCL) != 0;
+    int writable = access_mode != POSIX_O_RDONLY;
+    if (excl && !create) return syscall_errno(POSIX_EINVAL);
+    if (trunc && !writable) return syscall_errno(POSIX_EINVAL);
+    if (mode & ~(uint64_t)0777) return syscall_errno(POSIX_EINVAL);
+    if (create) legacy |= BKFS_O_CREAT;
+    if (trunc) legacy |= BKFS_O_TRUNC;
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    if (path[0] != '/' && dirfd != POSIX_AT_FDCWD) {
+        if (fd_io_valid(dirfd)) return syscall_errno(POSIX_ENOTDIR);
+        return syscall_errno(POSIX_EBADF);
+    }
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EISDIR);
+
+    int fd = fd_alloc_slot();
+    if (fd < 0) return syscall_errno(POSIX_EMFILE);
+
+    if (bkfs_is_ready()) {
+        if (excl && bkfs_open(name) >= 0) return syscall_errno(POSIX_EEXIST);
+        int inode = bkfs_open_or_create_retain(name, create, cur->cred,
+                                               (uint32_t)(mode & 0777));
+        if (inode >= 0) {
+            int want = 0;
+            if (access_mode != POSIX_O_WRONLY) want |= CRED_R;
+            if (writable) want |= CRED_W;
+            if (!bkfs_access_allowed(cur, inode, want)) {
+                bkfs_inode_release(inode);
+                return syscall_errno(POSIX_EACCES);
+            }
+            if (trunc && bkfs_truncate_for(inode, cur->cred) != BKFS_OK) {
+                bkfs_inode_release(inode);
+                return syscall_errno(POSIX_EACCES);
+            }
+            task_fd_t *f = fd_slot(fd);
+            f->used       = 1;
+            f->src        = TFD_BKFS;
+            f->flags      = legacy;
+            f->offset     = 0;
+            f->file       = 0;
+            f->bkfs_inode = inode;
+            f->pipe_idx   = -1;
+            f->file_rights =
+                (access_mode != POSIX_O_WRONLY ? FD_RIGHT_READ : 0) |
+                (writable ? FD_RIGHT_WRITE : 0) | FD_RIGHT_DELEGATE;
+            fd_apply_open_flags(cur, fd, flags);
+            task_fd_mint_token(cur, fd);
+            return (uint64_t)fd;
+        }
+        if (inode != BKFS_ENOENT)
+            return syscall_errno(bkfs_posix_errno(inode));
+    }
+
+    const initrd_file_t *file = initrd_find(name);
+    if (file && !writable && !create && !trunc) {
+        task_fd_t *f = fd_slot(fd);
+        f->used       = 1;
+        f->src        = TFD_INITRD;
+        f->flags      = legacy;
+        f->offset     = 0;
+        f->file       = file;
+        f->bkfs_inode = -1;
+        f->pipe_idx   = -1;
+        f->file_rights = FD_RIGHT_READ | FD_RIGHT_DELEGATE;
+        fd_apply_open_flags(cur, fd, flags);
+        task_fd_mint_token(cur, fd);
+        return (uint64_t)fd;
+    }
+    if (file || (bkfs_is_ready() && bkfs_open(name) >= 0))
+        return syscall_errno(POSIX_EACCES);
+    return syscall_errno(POSIX_ENOENT);
+}
+
 static uint64_t sys_stat(const char *user_path, posix_stat_t *user_st) {
     if (!user_st) return syscall_errno(POSIX_EFAULT);
     task_t *cur = sched_current();
@@ -3659,6 +3820,10 @@ uint64_t syscall_dispatch(uint64_t sp) {
         ret = sys_kill((int64_t)a0, (int)a1);
     if (nr == SYS_FCNTL)  ret = sys_fcntl((int)a0, (int)a1, a2);
     if (nr == SYS_IOCTL)  ret = sys_ioctl((int)a0, a1, a2);
+    if (nr == SYS_GETCWD) ret = sys_getcwd((char *)a0, (size_t)a1);
+    if (nr == SYS_ACCESS) ret = sys_access((const char *)a0, (int)a1);
+    if (nr == SYS_OPENAT) ret = sys_openat((int)a0, (const char *)a1,
+                                           (int)a2, a3);
     if (nr == SYS_READV)  ret = sys_readv((int)a0,
                                           (const posix_iovec_t *)a1, (int)a2);
     if (nr == SYS_WRITEV) ret = sys_writev((int)a0,

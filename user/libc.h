@@ -27,6 +27,9 @@ int     fcntl(int fd, int cmd, ...);
 int     ioctl(int fd, unsigned long request, ...);
 long    readv(int fd, const posix_iovec_t *iov, int iovcnt);
 long    writev(int fd, const posix_iovec_t *iov, int iovcnt);
+char   *getcwd(char *buf, size_t size);
+int     access(const char *path, int mode);
+int     openat(int dirfd, const char *path, int flags, ...);
 posix_pid_t getpid(void);
 posix_pid_t getppid(void);
 void   *mmap(void *addr, unsigned long len, int prot, int flags, int fd,

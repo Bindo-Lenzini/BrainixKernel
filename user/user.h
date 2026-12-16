@@ -83,6 +83,9 @@
 #define SYS_IOCTL          108
 #define SYS_READV          109
 #define SYS_WRITEV         110
+#define SYS_GETCWD         111
+#define SYS_ACCESS         112
+#define SYS_OPENAT         113
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -222,6 +225,9 @@ long __bk_fcntl(int fd, int cmd, unsigned long arg);
 long __bk_ioctl(int fd, unsigned long request, unsigned long arg);
 long __bk_readv(int fd, const posix_iovec_t *iov, int iovcnt);
 long __bk_writev(int fd, const posix_iovec_t *iov, int iovcnt);
+long __bk_getcwd(char *buf, unsigned long size);
+long __bk_access(const char *path, int mode);
+long __bk_openat(int dirfd, const char *path, int flags, unsigned long mode);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
                long offset);
 long __bk_munmap(void *addr, unsigned long len);

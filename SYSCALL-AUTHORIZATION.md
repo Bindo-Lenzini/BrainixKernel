@@ -71,8 +71,11 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 108 | `SYS_IOCTL` | Current task; descriptor must be the implicit console (fd 0–2 with no kernel fd slot) | `sys_ioctl`; every other descriptor returns `ENOTTY`. `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` exchange a 36-byte asm-generic `termios` (Linux console defaults are reported; there is no line discipline, so settings are accepted but not enforced), `TIOCGWINSZ`/`TIOCSWINSZ` read/write a per-task console geometry (default 24×80, inherited across `fork`), `FIONBIO` toggles `O_NONBLOCK` for the implicit console, `FIONREAD` reports 0 buffered bytes, `TCFLSH` is a no-op. Null arguments `EFAULT`; unknown requests `ENOTTY`. No kernel memory or other task's state is reachable |
 | 109 | `SYS_READV` | Current task; live descriptor (or implicit console fd 0) and an `iovec` array inside the user VA range | `sys_readv`; `posix_iovec_validate()` rejects `iovcnt < 0`/`> IOV_MAX` (`EINVAL`), a null vector with segments (`EFAULT`), and a summed length above `SSIZE_MAX` (`EOVERFLOW`); unusable descriptors `EBADF`. Each segment is fetched with `copy_from_user` and read through the same per-descriptor path as `read` (initrd, BKFS, pipes, IPC, console), so no new access path exists. A short segment ends the transfer, bytes already moved are returned on a later fault/signal, and `-EAGAIN` is returned only when nothing was transferred |
 | 110 | `SYS_WRITEV` | Same as `SYS_READV`, with write rights on each descriptor | `sys_writev`; identical validation and per-segment dispatch as `readv`. A short segment ends the transfer; partial progress is returned instead of an error. `-EAGAIN` is reported only with zero progress, so the dispatcher may block and retry the console write without duplicating data. VFS proxy descriptors are handled in userland by the libc wrapper (one broker RPC per segment) |
+| 111 | `SYS_GETCWD` | Current task; writable user buffer of `size` bytes | `sys_getcwd`; the namespace is flat (only the root exists), so it writes `/` and returns the length including the terminator. Null buffer `EFAULT`, `size == 0` `EINVAL`, `size < 2` `ERANGE` |
+| 112 | `SYS_ACCESS` | Current task credentials; path bounded to 128 bytes | `sys_access`; accepts only `F_OK`/`R_OK`/`W_OK`/`X_OK` (`EINVAL` otherwise), null/faulting pointers `EFAULT`, over-long paths `ENAMETOOLONG`. Resolves with the same lookup as `stat` (BKFS metadata, initrd files as `0444`) and checks the caller's real uid/gid bits with `cred_may_access()` (`EACCES` on denial, `ENOENT` when missing). There are no symlinks, directories, or `faccessat` semantics yet |
+| 113 | `SYS_OPENAT` | Current task credentials; `dirfd` is `AT_FDCWD` or ignored for an absolute path; path bounded to 128 bytes; validated `mode` | `sys_openat`; takes the POSIX `O_*` encoding, rejects a bad access mode or unsupported bits with `EINVAL`, `O_EXCL` without `O_CREAT`/`O_TRUNC` with a read-only mode `EINVAL`, mode above `0777` `EINVAL`, null path `EFAULT`, empty path `ENOENT`. A relative path with a live descriptor is `ENOTDIR` and with an invalid one `EBADF`; `/` is `EISDIR`; the leading slashes are stripped because the namespace is flat. Honours the creation mode and `O_EXCL` (`EEXIST`), applies `O_CLOEXEC`/`O_APPEND`/`O_NONBLOCK` to the new descriptor, enforces the same BKFS/initrd rights as `open`, mints a descriptor capability token, and returns a kernel descriptor (`EMFILE` when the table is full) |
 
-POSIX ABI syscalls 89–110 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–113 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are
@@ -98,7 +101,10 @@ descriptor token for the retained resource instead of sharing the source
 token. `readv`/`writev` are pure scatter-gather wrappers over the existing
 read/write descriptor paths: every segment is bounded by the user VA check and
 copied with the uaccess helpers, and a vector can never transfer more than
-`SSIZE_MAX` bytes.
+`SSIZE_MAX` bytes. The `getcwd`/`access`/`openat` layer adds no new namespace:
+`getcwd` always reports the flat root, `access` reuses the `stat` lookup with
+real-uid permission bits, and `openat` reuses the same BKFS/initrd open rights
+as `open` while accepting POSIX flag values and a creation mode.
 
 ## Confirmed gap closed in this audit
 

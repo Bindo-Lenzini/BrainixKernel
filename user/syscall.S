@@ -91,6 +91,9 @@
 .global __bk_ioctl
 .global __bk_readv
 .global __bk_writev
+.global __bk_getcwd
+.global __bk_access
+.global __bk_openat
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -566,6 +569,21 @@ __bk_readv:
 
 __bk_writev:
     mov x8, #110
+    svc #0
+    ret
+
+__bk_getcwd:
+    mov x8, #111
+    svc #0
+    ret
+
+__bk_access:
+    mov x8, #112
+    svc #0
+    ret
+
+__bk_openat:
+    mov x8, #113
     svc #0
     ret
 

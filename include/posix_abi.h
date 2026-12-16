@@ -225,6 +225,18 @@ typedef struct {
 #define POSIX_GRND_ALL      (POSIX_GRND_NONBLOCK | POSIX_GRND_RANDOM | \
                              POSIX_GRND_INSECURE)
 
+// openat(2)/access(2) constants (Linux generic values).
+#define POSIX_AT_FDCWD            (-100)
+#define POSIX_AT_SYMLINK_NOFOLLOW 0x100
+#define POSIX_AT_REMOVEDIR        0x200
+#define POSIX_AT_EACCESS          0x200
+#define POSIX_AT_EMPTY_PATH       0x1000
+
+#define POSIX_F_OK 0
+#define POSIX_X_OK 1
+#define POSIX_W_OK 2
+#define POSIX_R_OK 4
+
 // open(2) flags (asm-generic/AArch64 values; note that O_TRUNC/O_EXCL differ
 // from the kernel's internal legacy encoding used by the raw open syscall).
 #define POSIX_O_ACCMODE   00000003
@@ -498,6 +510,17 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 // Unprefixed O_* names are intentionally left to the libc layer: the Brainix
 // raw open syscall still uses its historical internal encoding, so the
 // POSIX_-prefixed values above are translated in user/posix.c.
+#ifndef AT_FDCWD
+#define AT_FDCWD         POSIX_AT_FDCWD
+#define AT_SYMLINK_NOFOLLOW POSIX_AT_SYMLINK_NOFOLLOW
+#define AT_REMOVEDIR     POSIX_AT_REMOVEDIR
+#define AT_EACCESS       POSIX_AT_EACCESS
+#define AT_EMPTY_PATH    POSIX_AT_EMPTY_PATH
+#define F_OK             POSIX_F_OK
+#define X_OK             POSIX_X_OK
+#define W_OK             POSIX_W_OK
+#define R_OK             POSIX_R_OK
+#endif
 #ifndef F_DUPFD
 #define F_DUPFD          POSIX_F_DUPFD
 #define F_GETFD          POSIX_F_GETFD

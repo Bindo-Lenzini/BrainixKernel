@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–110, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–113, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, anonymous `mmap`/`munmap`/`mprotect`, frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -102,11 +102,11 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
-- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–110
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–113
   (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
   `clock_getres`, `getrandom`, `nanosleep`, `mmap`, `munmap`, `mprotect`,
   `rt_sigaction`, `rt_sigprocmask`, `kill`, `rt_sigreturn`, `clock_nanosleep`,
-  `fcntl`, `ioctl`, `readv`, `writev`)
+  `fcntl`, `ioctl`, `readv`, `writev`, `getcwd`, `access`, `openat`)
   return negative POSIX errnos and have `errno`-translating wrappers in
   `user/posix.c` (`clock_nanosleep` returns the error number itself, as POSIX
   specifies). `include/posix_abi.h` defines Linux/musl AArch64-compatible
@@ -124,7 +124,13 @@ compliance, complete functionality, or comprehensive testing.
   `readv`/`writev` walk up to `IOV_MAX` (1024) segments through the same
   per-descriptor paths as `read`/`write` (a short segment ends the transfer, and
   a signal after partial progress returns the bytes already moved); VFS proxy
-  descriptors walk the vector in userland so each segment stays a broker RPC. `mmap` implements private anonymous mappings from a per-task arena with
+  descriptors walk the vector in userland so each segment stays a broker RPC.
+  The namespace is flat (only the root directory exists), so `getcwd` reports
+  `/`, `access` checks the real-uid permission bits of the resolved file, and
+  `openat` accepts the POSIX `O_*` encoding, honours the creation mode and
+  `O_EXCL`/`O_CLOEXEC`/`O_APPEND`/`O_NONBLOCK`, ignores `dirfd` for absolute
+  paths, and returns a kernel descriptor (`AT_FDCWD` is the only relative
+  base). `mmap` implements private anonymous mappings from a per-task arena with
   demand-zero pages, `munmap` frees them, and `mprotect` supports
   `PROT_NONE`/read-only/writable transitions (writable+executable is rejected by
   the kernel W^X invariant; fork COW and read-only pages are unshared before a
@@ -269,6 +275,40 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — `getcwd`, `access`, and `openat` (Roadmap 2.0 item 3)
+
+- **Syscall 111** (`SYS_GETCWD`): the namespace is flat, so the kernel reports
+  `/` (two bytes including the terminator) and returns the length. A null
+  buffer is `EFAULT`, a zero size `EINVAL`, and a size below 2 `ERANGE`.
+- **Syscall 112** (`SYS_ACCESS`): accepts only `F_OK`/`R_OK`/`W_OK`/`X_OK`
+  (`EINVAL` otherwise) and resolves the path with the same lookup as `stat`
+  (BKFS metadata, initrd files as `0444`). The caller's real uid/gid bits are
+  checked with `cred_may_access()`, so a `0600` file denies `X_OK` and a
+  read-only file denies `W_OK` with `EACCES`; a missing name is `ENOENT`.
+- **Syscall 113** (`SYS_OPENAT`): takes the POSIX `O_*` encoding (the raw
+  legacy `open` keeps its historical encoding), validates the access mode and
+  rejects unsupported bits with `EINVAL`, honours the creation `mode`
+  (≤ `0777`, used only with `O_CREAT`) and `O_EXCL` (`EEXIST`), and applies
+  `O_CLOEXEC`/`O_APPEND`/`O_NONBLOCK` to the new descriptor. With no directory
+  descriptors, a relative path must use `AT_FDCWD` (a real descriptor is
+  `ENOTDIR`, an invalid one `EBADF`); an absolute path ignores `dirfd` and the
+  leading slashes are stripped, while `/` itself is `EISDIR`. The result is a
+  kernel descriptor (BKFS or initrd) with an independently minted capability
+  token, `EMFILE` when the table is full.
+- **Libc**: `getcwd()` allocates with `malloc` when `buf` is null (a zero size
+  means 2), and `access()`/`openat()` (variadic `mode`) translate the negative
+  errno. `include/posix_abi.h` now carries `AT_*`, `F_OK`/`R_OK`/`W_OK`/`X_OK`
+  and the path-layer constants.
+- **Validation**: `tests/posix_abi_test.c` grew 3 checks for the `AT_*`/
+  access-mode/open-flag constants (1345 total, 0 fail). The guest suite checks
+  `getcwd` (including the `malloc` path and `ERANGE`), `access` (`F_OK`/
+  `R_OK`, `ENOENT`, `EINVAL`, `X_OK` denial), and `openat` (create with `0600`,
+  write/read round-trip, `fstat` mode and size, `FD_CLOEXEC`, an absolute path
+  with a bogus `dirfd`, and `EEXIST`/`EINVAL`/`ENOTDIR`/`EBADF`/`EFAULT`/
+  `EISDIR`). QEMU smoke passes (`SMOKE_OK`).
+- **Follow-ups**: directories/`chdir`/`umask`, `preadv`/`pwritev`, and the full
+  musl port.
 
 ### 2026-12-16 — `readv`/`writev` scatter-gather I/O (Roadmap 2.0 item 3)
 
@@ -1366,7 +1406,7 @@ certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
   groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
-  POSIX syscalls (89–110) report negative POSIX errnos, while legacy syscalls
+  POSIX syscalls (89–113) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
   source), `nanosleep`/`clock_nanosleep` fill `rem` only when a signal
@@ -1387,7 +1427,12 @@ certification.
   every other descriptor returns `ENOTTY`. `readv`/`writev` transfer at most
   `SSIZE_MAX` bytes (`EOVERFLOW`), stop at the first short segment, and reject
   pointers outside the user VA range with `EFAULT`; there is no `preadv`/
-  `pwritev` yet.
+  `pwritev` yet. The path layer has no directories: `getcwd` always reports
+  `/`, `chdir`/`mkdir`/`unlinkat` do not exist, `openat` accepts only
+  `AT_FDCWD` as a relative base (a real descriptor is `ENOTDIR`), `O_NOFOLLOW`/
+  `O_DIRECTORY`/`O_PATH` are `EINVAL`, there is no `umask`, and `openat` with
+  `O_CREAT` still returns a kernel descriptor while the legacy `open()` keeps
+  returning a VFS proxy.
   `SA_SIGINFO` handlers get a `siginfo_t` and a compact Brainix
   `ucontext_t` (not the full Linux 4 KB sigcontext), kernel faults do not yet
   raise catchable `SIGSEGV`/`SIGBUS`/`SIGILL` (a bad user access kills the task
@@ -1488,7 +1533,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–110, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, and `readv`/`writev`); full musl integration, file-backed mappings, `openat`, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–113, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake with `rem`, `clock_nanosleep` relative/absolute, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, `SA_SIGINFO`/`siginfo_t`, descriptor `fcntl`/`O_APPEND`/`O_NONBLOCK`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, and the flat-root `getcwd`/`access`/`openat` layer); full musl integration, file-backed mappings, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

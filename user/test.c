@@ -902,6 +902,87 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // getcwd/access/openat: the flat-root path layer. openat() takes POSIX O_*
+    // flags and returns a kernel descriptor (not a VFS proxy).
+    unsigned pl_bad = 0;
+    char cwd[8];
+    memset(cwd, 0, sizeof(cwd));
+    char *cwd_ret = getcwd(cwd, sizeof(cwd));
+    if (cwd_ret != cwd || cwd[0] != '/' || cwd[1] != 0) pl_bad |= 1u << 0;
+    errno = 0;
+    if (getcwd(cwd, 1) != 0 || errno != ERANGE) pl_bad |= 1u << 1;
+    char *alloc_cwd = getcwd(0, 0);
+    if (!alloc_cwd || alloc_cwd[0] != '/' || alloc_cwd[1] != 0)
+        pl_bad |= 1u << 2;
+    if (access("hello.txt", F_OK) != 0 || access("hello.txt", R_OK) != 0)
+        pl_bad |= 1u << 3;
+    errno = 0;
+    if (access("no-such-file.tmp", F_OK) != -1 || errno != ENOENT)
+        pl_bad |= 1u << 4;
+    errno = 0;
+    if (access("hello.txt", 8) != -1 || errno != EINVAL) pl_bad |= 1u << 5;
+
+    int oat_fd = openat(AT_FDCWD, "openat-test.tmp",
+                        POSIX_O_CREAT | POSIX_O_RDWR | POSIX_O_CLOEXEC, 0600);
+    if (oat_fd < 3) {
+        pl_bad |= 1u << 6;
+    } else {
+        char oat_buf[8];
+        memset(oat_buf, 0, sizeof(oat_buf));
+        if (write(oat_fd, "openat!", 7) != 7 ||
+            lseek(oat_fd, 0, SEEK_SET) != 0 ||
+            read(oat_fd, oat_buf, 7) != 7 ||
+            memcmp(oat_buf, "openat!", 7) != 0)
+            pl_bad |= 1u << 7;
+        if (fstat(oat_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (st.st_mode & 0777) != 0600 || st.st_size != 7)
+            pl_bad |= 1u << 8;
+        if (fcntl(oat_fd, F_GETFD) != FD_CLOEXEC) pl_bad |= 1u << 9;
+        close(oat_fd);
+        // The created file is owner-rw only: execute permission is denied.
+        errno = 0;
+        if (access("openat-test.tmp", X_OK) != -1 || errno != EACCES)
+            pl_bad |= 1u << 10;
+        if (access("openat-test.tmp", R_OK | W_OK) != 0) pl_bad |= 1u << 11;
+        // An absolute path ignores dirfd, and the flat namespace strips "/".
+        int abs_fd = openat(1, "/openat-test.tmp", POSIX_O_RDONLY, 0);
+        if (abs_fd < 3) pl_bad |= 1u << 12;
+        if (abs_fd >= 0) close(abs_fd);
+        errno = 0;
+        if (openat(AT_FDCWD, "openat-test.tmp",
+                   POSIX_O_CREAT | POSIX_O_EXCL | POSIX_O_RDWR, 0600) != -1 ||
+            errno != EEXIST)
+            pl_bad |= 1u << 13;
+        errno = 0;
+        if (openat(AT_FDCWD, "openat-test.tmp",
+                   POSIX_O_RDONLY | POSIX_O_TRUNC, 0) != -1 || errno != EINVAL)
+            pl_bad |= 1u << 14;
+        errno = 0;
+        if (openat(1, "relative-name.tmp", POSIX_O_RDONLY, 0) != -1 ||
+            errno != ENOTDIR)
+            pl_bad |= 1u << 15;
+        errno = 0;
+        if (openat(100, "relative-name.tmp", POSIX_O_RDONLY, 0) != -1 ||
+            errno != EBADF)
+            pl_bad |= 1u << 16;
+        errno = 0;
+        if (openat(AT_FDCWD, 0, POSIX_O_RDONLY, 0) != -1 || errno != EFAULT)
+            pl_bad |= 1u << 17;
+        errno = 0;
+        if (openat(AT_FDCWD, "/", POSIX_O_RDONLY, 0) != -1 || errno != EISDIR)
+            pl_bad |= 1u << 18;
+        errno = 0;
+        if (openat(AT_FDCWD, "openat-test.tmp", 0x40000000, 0) != -1 ||
+            errno != EINVAL)
+            pl_bad |= 1u << 19;
+    }
+    if (pl_bad == 0) {
+        puts("[posix] getcwd/access/openat resolve the flat root");
+    } else {
+        printf("[posix] getcwd/access/openat failed: bad=0x%x\n", pl_bad);
+        failures++;
+    }
+
     return failures;
 }
 

@@ -148,6 +148,37 @@ long writev(int fd, const posix_iovec_t *iov, int iovcnt) {
     return iovec_io(fd, iov, iovcnt, 1);
 }
 
+char *getcwd(char *buf, size_t size) {
+    if (!buf) {
+        if (size == 0) size = 2;
+        buf = (char *)malloc(size);
+        if (!buf) {
+            errno = ENOMEM;
+            return 0;
+        }
+    }
+    long ret = __bk_getcwd(buf, size);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return 0;
+    }
+    return buf;
+}
+
+int access(const char *path, int mode) {
+    return posix_result(__bk_access(path, mode));
+}
+
+// openat() takes POSIX O_* flags (the raw legacy open keeps its historical
+// encoding); a missing mode argument is read as 0.
+int openat(int dirfd, const char *path, int flags, ...) {
+    va_list ap;
+    va_start(ap, flags);
+    unsigned long mode = va_arg(ap, unsigned long);
+    va_end(ap);
+    return posix_result(__bk_openat(dirfd, path, flags, mode));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

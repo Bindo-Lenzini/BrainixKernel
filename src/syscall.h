@@ -128,6 +128,10 @@
 // readv/writev (Roadmap 2.0 item 3): scatter-gather I/O.
 #define SYS_READV             109
 #define SYS_WRITEV            110
+// getcwd/access/openat (Roadmap 2.0 item 3): path layer over the flat root.
+#define SYS_GETCWD            111
+#define SYS_ACCESS            112
+#define SYS_OPENAT            113
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79
