@@ -83,6 +83,11 @@
 // Present a compositor-owned buffer through gpud's atomic KMS backend
 // (GPUD_REQ_KMS). args: (gpu_present_req_t *req, uint32_t len).
 #define SYS_GPU_PRESENT      80
+// Map the kernel-owned framebuffer (g_fb, the GUI's desktop root surface)
+// read-only into the caller's address space, so the compositor can composite
+// the desktop into its WSI image. args: (void *va, uint64_t len). len must
+// equal the fb size; gated on CAP_TYPE_MMIO.
+#define SYS_GPU_FB_MAP        81
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

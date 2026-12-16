@@ -2270,6 +2270,31 @@ static uint64_t sys_gpu_present(uint64_t user_buf, uint64_t len) {
     return 0;
 }
 
+// Map the kernel-owned framebuffer read-only into the caller. The compositor
+// uses this to composite the GUI's desktop (the root surface) into its WSI
+// image. The mapping is Normal-WB cacheable (DESC_PAGE_USER_RO, MAIR idx 0),
+// the same attributes as the fb VMO, so reads are coherent with the GUI's
+// writes. Gated on CAP_TYPE_MMIO (the compositor's bounded BAR authority).
+static uint64_t sys_gpu_fb_map(uint64_t va, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace || !cur->ttbr0_pa) return (uint64_t)-1;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
+    uint64_t fb_size = (uint64_t)g_gpud_ctrl.fb_pages * 4096;
+    if (!g_gpud_ctrl.fb_pa || !g_gpud_ctrl.fb_pages || !fb_size)
+        return (uint64_t)-1;
+    if (!va || (va & 0xFFF) || len != fb_size || (len & 0xFFF))
+        return (uint64_t)-1;
+    uint32_t pages = g_gpud_ctrl.fb_pages;
+    uint64_t fb_pa = g_gpud_ctrl.fb_pa;
+    for (uint32_t i = 0; i < pages; i++) {
+        if (!mmu_map_user_page_prot(cur->ttbr0_pa, va + (uint64_t)i * 4096,
+                                    fb_pa + (uint64_t)i * 4096,
+                                    VM_READ, cur->asid))
+            return (uint64_t)-1;
+    }
+    return 0;
+}
+
 static uint64_t sys_gpu_ctrl_get(uint64_t user_buf, uint64_t len) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace) return (uint64_t)-1;
@@ -2510,6 +2535,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_GPU_CTRL_GET) ret = sys_gpu_ctrl_get(a0, a1);
     if (nr == SYS_GPU_RING_REGISTER) ret = sys_gpu_ring_register(a0);
     if (nr == SYS_GPU_PRESENT) ret = sys_gpu_present(a0, a1);
+    if (nr == SYS_GPU_FB_MAP) ret = sys_gpu_fb_map(a0, a1);
     if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);

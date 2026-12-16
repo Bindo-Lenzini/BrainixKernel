@@ -9,14 +9,17 @@
 // drives the present, and it will composite client surfaces once the client
 // transport is wired.
 //
-// The daemon follows the EL0 device-driver template (gpu_ctrl_get for the KMS
-// geometry, a CAP_TYPE_SBUF for the scanout image). The image is a
-// zero-copy buffer: gpud's KMS present attaches it as the virtio-gpu scanout
-// resource backing, so the device DMA-reads the compositor's frame directly.
+// The compositor's root surface is the in-kernel GUI's framebuffer (g_fb): the
+// daemon maps it read-only (SYS_GPU_FB_MAP) and composites (copies) it into
+// its WSI image each frame, then presents. So the BKOS desktop is displayed
+// through the compositor's atomic KMS present channel. When client surfaces
+// arrive (over the WL client transport), they will be composited over this
+// root surface.
 //
-// The compositor owns the display: it presents its own image (replacing the
-// legacy in-kernel GUI scanout). The desktop will become a compositor client
-// so it is composited like any other surface.
+// The daemon follows the EL0 device-driver template (gpu_ctrl_get for the KMS
+// geometry, a CAP_TYPE_SBUF for the scanout image). The image is a zero-copy
+// buffer: gpud's KMS present attaches it as the virtio-gpu scanout resource
+// backing, so the device DMA-reads the compositor's frame directly.
 
 #include "libc.h"
 #include "user.h"
@@ -26,7 +29,8 @@
 #define CAP_RIGHT_READ     0x01
 #define CAP_RIGHT_WRITE    0x02
 
-#define IMG_VA      ((void *)0x0000000064000000ULL)
+#define IMG_VA      ((void *)0x0000000064000000ULL)  // WSI scanout image
+#define FB_VA       ((void *)0x0000000065000000ULL)  // kernel desktop (read-only)
 #define PAGE_ROUND(x) (((x) + 0xFFF) & ~0xFFFull)
 #define PAGE_SIZE    4096
 
@@ -45,26 +49,17 @@ static void dlog(const char *s) {
 
 static int g_frame = 0;
 
-// Composite a test scene into the WSI image (the daemon's frame content until
-// client surfaces are wired). A static header bar, a moving block, and a
-// gradient background — enough to visually confirm the present path on QEMU.
-static void render_scene(uint32_t *px, uint32_t w, uint32_t h, uint32_t stride) {
+// Composite the GUI's desktop (the kernel root surface at FB_VA) into the WSI
+// image. The compositor's frame is a copy of the desktop until client surfaces
+// are wired (then they are composited over it). The copy is full-frame; the
+// desktop is the only surface today.
+static void composite_desktop(uint32_t *px, uint32_t w, uint32_t h,
+                              uint32_t stride, uint32_t *desktop) {
+    (void)w;
     uint32_t row = stride / 4;
-    for (uint32_t y = 0; y < h; y++) {
-        for (uint32_t x = 0; x < w; x++) {
-            uint32_t v = 0x080810 + (y * 0x1010) / (h > 0 ? h : 1);
-            px[y * row + x] = v;
-        }
-    }
-    // A static header bar.
-    for (uint32_t x = 0; x < w; x++) px[4 * row + x] = 0x204080;
-    // A moving block (the animation confirms live presents on QEMU).
-    int bw = (int)(w / 5), bh = (int)(h / 5);
-    int bx = (g_frame * 6) % ((int)w - bw);
-    int by = (int)(h / 3);
-    for (int y = 0; y < bh; y++)
-        for (int x = 0; x < bw; x++)
-            px[(uint32_t)(by + y) * row + (uint32_t)(bx + x)] = 0x00C040;
+    uint32_t n = row * h;
+    for (uint32_t i = 0; i < n; i++) px[i] = desktop[i];
+    (void)g_frame;
 }
 
 int main(int argc, char **argv) {
@@ -107,6 +102,15 @@ int main(int argc, char **argv) {
     }
     uint32_t *px = (uint32_t *)IMG_VA;
 
+    // Map the kernel-owned desktop framebuffer read-only (the compositor's root
+    // surface). The mapping is Normal-WB cacheable (same attributes as the fb
+    // VMO), so reads are coherent with the in-kernel GUI's writes.
+    if (gpu_fb_map(FB_VA, size_round) != 0) {
+        dlog("[compositord] gpu_fb_map failed\n");
+        return 1;
+    }
+    uint32_t *desktop = (uint32_t *)FB_VA;
+
     // The atomic KMS present request (full-frame damage).
     gpu_present_req_t req;
     req.fb_pa = img_pa;
@@ -118,7 +122,7 @@ int main(int argc, char **argv) {
     dlog("[compositord] running (atomic KMS present)\n");
     int presented = 0;
     for (;;) {
-        render_scene(px, w, h, stride);
+        composite_desktop(px, w, h, stride, desktop);
         cache_clean(px, size);
         if (gpu_present(&req, sizeof(req)) == 0 && !presented) {
             presented = 1;

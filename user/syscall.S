@@ -413,6 +413,12 @@ gpu_present:
     svc #0
     ret
 
+.global gpu_fb_map
+gpu_fb_map:
+    mov x8, #81
+    svc #0
+    ret
+
 drv_crash_arm:
     mov x8, #77
     svc #0

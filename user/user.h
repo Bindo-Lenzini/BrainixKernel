@@ -144,6 +144,10 @@ long gpu_ctrl_get(void *buf, unsigned long len);
 // caches the virtio-gpu resource) and flushes the damage rect. Returns 0 on
 // success, -1 on error.
 long gpu_present(void *req, unsigned long len);
+// Map the kernel-owned framebuffer (the GUI's desktop root surface) read-only
+// into the caller at `va` (len = fb size). The compositor uses this to
+// composite the desktop into its WSI image. Returns 0 on success, -1 on error.
+long gpu_fb_map(void *va, unsigned long len);
 long drv_crash_arm(void);
 long drv_crash_poll(void);
 int  ipc_map(int fd, void *address);
