@@ -103,6 +103,97 @@ static int run_posix_mmap_tests(void) {
     return failures;
 }
 
+// File-backed MAP_PRIVATE mmap: the mapping is a private snapshot of a BKFS or
+// initrd file, so writes never reach the file and MAP_SHARED is rejected.
+static int run_posix_mmap_file_tests(void) {
+    int bad = 0;
+    int fd = openat(AT_FDCWD, "posix-map.tmp",
+                    POSIX_O_CREAT | POSIX_O_RDWR | POSIX_O_TRUNC, 0600);
+    if (fd < 0) {
+        bad |= 1u << 0;
+    } else {
+        if (write(fd, "ABCDEFGH", 8) != 8) bad |= 1u << 1;
+        unsigned char *m = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) {
+            bad |= 1u << 2;
+        } else {
+            if (memcmp(m, "ABCDEFGH", 8) != 0) bad |= 1u << 3;
+            if (m[8] != 0 || m[4095] != 0) bad |= 1u << 4;
+            unsigned char *w = mmap(0, 4096, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE, fd, 0);
+            if (w == MAP_FAILED) {
+                bad |= 1u << 5;
+            } else {
+                w[0] = 'X';
+                if (w[0] != 'X') bad |= 1u << 6;
+                int f2 = openat(AT_FDCWD, "posix-map.tmp", POSIX_O_RDONLY, 0);
+                char b[8];
+                if (f2 < 0 || read(f2, b, 8) != 8 ||
+                    memcmp(b, "ABCDEFGH", 8) != 0)
+                    bad |= 1u << 7;
+                if (f2 >= 0) close(f2);
+                if (munmap(w, 4096) != 0) bad |= 1u << 8;
+            }
+            if (munmap(m, 4096) != 0) bad |= 1u << 9;
+        }
+
+        int idf = openat(AT_FDCWD, "motd.txt", POSIX_O_RDONLY, 0);
+        if (idf < 0) {
+            bad |= 1u << 10;
+        } else {
+            unsigned char *im = mmap(0, 4096, PROT_READ, MAP_PRIVATE, idf, 0);
+            if (im == MAP_FAILED) {
+                bad |= 1u << 11;
+            } else {
+                char hb[5];
+                if (read(idf, hb, sizeof(hb)) != (long)sizeof(hb) ||
+                    memcmp(im, hb, sizeof(hb)) != 0)
+                    bad |= 1u << 12;
+                if (munmap(im, 4096) != 0) bad |= 1u << 13;
+            }
+            close(idf);
+        }
+
+        errno = 0;
+        void *shared = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        if (shared != MAP_FAILED || errno != EINVAL) bad |= 1u << 14;
+        errno = 0;
+        void *unaligned = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 1);
+        if (unaligned != MAP_FAILED || errno != EINVAL) bad |= 1u << 15;
+        errno = 0;
+        void *nofd = mmap(0, 4096, PROT_READ, MAP_PRIVATE, 900, 0);
+        if (nofd != MAP_FAILED || errno != EBADF) bad |= 1u << 16;
+
+        int wfd = openat(AT_FDCWD, "posix-map.tmp", POSIX_O_WRONLY, 0);
+        if (wfd < 0) {
+            bad |= 1u << 17;
+        } else {
+            errno = 0;
+            void *wo = mmap(0, 4096, PROT_READ, MAP_PRIVATE, wfd, 0);
+            if (wo != MAP_FAILED || errno != EACCES) bad |= 1u << 18;
+            close(wfd);
+        }
+        int dfd = openat(AT_FDCWD, "/", POSIX_O_RDONLY | POSIX_O_DIRECTORY, 0);
+        if (dfd < 0) {
+            bad |= 1u << 19;
+        } else {
+            errno = 0;
+            void *dm = mmap(0, 4096, PROT_READ, MAP_PRIVATE, dfd, 0);
+            if (dm != MAP_FAILED || errno != ENODEV) bad |= 1u << 20;
+            close(dfd);
+        }
+        close(fd);
+    }
+    (void)__bk_unlinkat(AT_FDCWD, "posix-map.tmp", 0);
+
+    if (bad == 0) {
+        puts("[posix] file-backed mmap snapshots files privately and rejects shared mappings");
+        return 0;
+    }
+    printf("[posix] file-backed mmap failed: bad=0x%x\n", bad);
+    return 1;
+}
+
 // POSIX signals: handler install/invoke, masking, kill, SIGKILL termination and
 // SIGCHLD on child exit. Handlers only touch volatile counters.
 static volatile int g_sig_usr1;
@@ -1765,6 +1856,7 @@ int main(int argc, char **argv) {
 
     failures += run_posix_tests();
     failures += run_posix_mmap_tests();
+    failures += run_posix_mmap_file_tests();
     failures += run_posix_signal_tests();
 
     if (console_stdio_requires_capability()) {

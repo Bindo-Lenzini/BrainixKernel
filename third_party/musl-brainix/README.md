@@ -17,8 +17,8 @@ process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
   `/hello.txt`, lists the root with `opendir`/`readdir`, creates and unlinks a
   file, polls a pipe, forks children to exercise `waitpid`/`waitid`, checks
   its identity, process group and resource limits, resizes, stats and syncs a
-  file, chmods and renames a file, and reports filesystem capacity and
-  resolves a path with `realpath()`.
+  file, chmods and renames a file, reports filesystem capacity, resolves a
+  path with `realpath()` and maps a file privately.
 
 ## Build
 
@@ -57,6 +57,8 @@ shell (`hello`). The kernel loads it like any other ELF.
   `statfs`/`fstatfs` report real BKFS capacity, and the flat root answers the
   namespace calls honestly: `mkdir`/`symlink`/`link` are `EOPNOTSUPP`,
   `readlink` on a regular file is `EINVAL` (so `realpath()` works), and
-  `chdir("/")` succeeds while files are `ENOTDIR`.
+  `chdir("/")` succeeds while files are `ENOTDIR`. `mmap` of a file with
+  `MAP_PRIVATE` is a private snapshot (zero past EOF); `MAP_SHARED` is
+  `EINVAL` because there is no page cache.
 - The namespace is flat: only `/` and the initrd/BKFS files exist. There are
   no `mkdirat`/`renameat`/`rmdir` calls; `unlinkat` removes BKFS files.

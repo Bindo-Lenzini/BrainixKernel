@@ -4149,25 +4149,66 @@ static uint64_t sys_kill(int64_t pid, int signo) {
     return 0;
 }
 
-// Anonymous private mmap arena. Mappings live between USER_MMAP_BASE and
-// USER_MMAP_MAX and are bump-allocated; munmap frees the pages but does not
-// reuse the VA range yet. File-backed/shared/fixed mappings are rejected.
+// Private mmap arena. Mappings live between USER_MMAP_BASE and USER_MMAP_MAX
+// and are bump-allocated; munmap frees the pages but does not reuse the VA
+// range yet. Anonymous mappings are zero pages; a file-backed MAP_PRIVATE
+// mapping snapshots the file into private pages, so writes stay local and
+// MAP_SHARED/fixed mappings are rejected.
 static int mmap_region_ok(uint64_t va, uint64_t len) {
     if (va < USER_MMAP_BASE || va >= USER_MMAP_MAX || len == 0)
         return 0;
     return len <= USER_MMAP_MAX - va;
 }
 
+// Fill one page of a file-backed mapping. The page is already zeroed, so the
+// region past EOF (and the tail of the last partial page) reads as zeros.
+static int mmap_file_page(const task_fd_t *f, uint64_t file_offset,
+                          uint8_t *pg) {
+    if (f->src == TFD_BKFS) {
+        int n = bkfs_read_at(f->bkfs_inode, (uint32_t)file_offset, pg,
+                             (uint32_t)PAGE_SIZE);
+        return n < 0 ? -POSIX_EIO : 0;
+    }
+    if (f->src == TFD_INITRD) {
+        const initrd_file_t *file = (const initrd_file_t *)f->file;
+        if (!file) return -POSIX_EIO;
+        if (file_offset < file->size) {
+            uint32_t avail = (uint32_t)(file->size - file_offset);
+            if (avail > (uint32_t)PAGE_SIZE) avail = (uint32_t)PAGE_SIZE;
+            for (uint32_t i = 0; i < avail; i++) pg[i] = file->data[i + file_offset];
+        }
+        return 0;
+    }
+    return -POSIX_ENODEV;
+}
+
 static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
                          int fd, int64_t offset) {
     task_t *cur = sched_current();
     if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
-    if (!posix_mmap_flags_supported(flags) ||
-        !posix_mmap_prot_valid(prot))
-        return syscall_errno(POSIX_EINVAL);
-    if (fd != -1 || offset != 0) return syscall_errno(POSIX_ENODEV);
+    if (!posix_mmap_prot_valid(prot)) return syscall_errno(POSIX_EINVAL);
     if (addr && ((uintptr_t)addr & (PAGE_SIZE - 1)) != 0)
         return syscall_errno(POSIX_EINVAL);
+
+    task_fd_t *file_fd = 0;
+    if (flags & POSIX_MAP_ANONYMOUS) {
+        if (!posix_mmap_flags_supported(flags))
+            return syscall_errno(POSIX_EINVAL);
+        if (fd != -1 || offset != 0) return syscall_errno(POSIX_ENODEV);
+    } else {
+        if (!posix_mmap_file_flags_supported(flags))
+            return syscall_errno(POSIX_EINVAL);
+        if (offset < 0 || ((uint64_t)offset & (PAGE_SIZE - 1)) != 0)
+            return syscall_errno(POSIX_EINVAL);
+        file_fd = fd_used(fd);
+        if (!file_fd) return syscall_errno(POSIX_EBADF);
+        if (file_fd->src != TFD_BKFS && file_fd->src != TFD_INITRD)
+            return syscall_errno(POSIX_ENODEV);
+        if (!task_fd_rights_cap_ok(cur, fd, file_fd))
+            return syscall_errno(POSIX_EBADF);
+        int accmode = fd_status_flags(file_fd) & POSIX_O_ACCMODE;
+        if (accmode == POSIX_O_WRONLY) return syscall_errno(POSIX_EACCES);
+    }
 
     uint64_t rounded = 0;
     int rc = posix_page_round_up(len, PAGE_SIZE, &rounded);
@@ -4184,6 +4225,16 @@ static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
         uint8_t *pg = (uint8_t *)phys_alloc_page();
         if (!pg) goto rollback;
         for (uint64_t j = 0; j < PAGE_SIZE; j++) pg[j] = 0;
+        if (file_fd) {
+            int fill = mmap_file_page(file_fd, (uint64_t)offset + (mapped - va),
+                                      pg);
+            if (fill < 0) {
+                phys_free_page(pg);
+                for (uint64_t undo = va; undo < mapped; undo += PAGE_SIZE)
+                    (void)mmu_unmap_user_page(cur->ttbr0_pa, undo, cur->asid);
+                return syscall_errno(-fill);
+            }
+        }
         if (!mmu_map_user_page_prot(cur->ttbr0_pa, mapped, KVA_TO_PA(pg),
                                     (uint32_t)prot, cur->asid)) {
             phys_free_page(pg);

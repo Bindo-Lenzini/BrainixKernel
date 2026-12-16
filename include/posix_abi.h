@@ -1114,6 +1114,16 @@ static inline int posix_mmap_flags_supported(int flags) {
     return (flags & POSIX_MAP_PRIVATE) && (flags & POSIX_MAP_ANONYMOUS);
 }
 
+// File-backed mappings are MAP_PRIVATE only: the kernel snapshots the file
+// into private pages, so writes never reach the file and MAP_SHARED (which
+// would need a page cache) is rejected.
+static inline int posix_mmap_file_flags_supported(int flags) {
+    if ((flags & ~(POSIX_MAP_PRIVATE | POSIX_MAP_ANONYMOUS |
+                   POSIX_MAP_NORESERVE)) != 0)
+        return 0;
+    return (flags & POSIX_MAP_PRIVATE) != 0;
+}
+
 static inline int posix_mmap_prot_valid(int prot) {
     if (prot & ~(POSIX_PROT_READ | POSIX_PROT_WRITE | POSIX_PROT_EXEC))
         return 0;

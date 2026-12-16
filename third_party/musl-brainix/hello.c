@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,6 +172,26 @@ int main(int argc, char **argv) {
         free(resolved);
     }
 
+    // File-backed MAP_PRIVATE mmap: the mapping is a private snapshot of the
+    // file (zero past EOF) and MAP_SHARED is rejected.
+    int map_ok = 0;
+    int mfd = open("/hello.txt", O_RDONLY);
+    if (mfd >= 0) {
+        char expect[64];
+        ssize_t en = read(mfd, expect, sizeof(expect));
+        char *m = mmap(0, 4096, PROT_READ, MAP_PRIVATE, mfd, 0);
+        if (en > 0 && m != MAP_FAILED) {
+            map_ok = memcmp(m, expect, (size_t)en) == 0 && m[en] == 0 &&
+                     m[4095] == 0 && munmap(m, 4096) == 0;
+            if (map_ok) {
+                errno = 0;
+                void *shared = mmap(0, 4096, PROT_READ, MAP_SHARED, mfd, 0);
+                map_ok = shared == MAP_FAILED && errno == EINVAL;
+            }
+        }
+        close(mfd);
+    }
+
     // Identity, process groups, umask and resource limits through musl.
     int id_ok = 0;
     struct rlimit rl;
@@ -187,13 +208,13 @@ int main(int argc, char **argv) {
 
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
            "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
-           "meta=%d fs=%d\n",
+           "meta=%d fs=%d map=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok, meta_ok, fs_ok);
+           trunc_ok, meta_ok, fs_ok, map_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
-            wait_ok && id_ok && trunc_ok && meta_ok && fs_ok)
+            wait_ok && id_ok && trunc_ok && meta_ok && fs_ok && map_ok)
         ? 0 : 2;
 }

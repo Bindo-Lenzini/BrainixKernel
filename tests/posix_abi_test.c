@@ -254,6 +254,15 @@ static void test_mmap_helpers(void) {
                                       POSIX_MAP_ANONYMOUS | 0x8000),
           "unknown mmap flag rejected");
 
+    check(posix_mmap_file_flags_supported(POSIX_MAP_PRIVATE) &&
+          posix_mmap_file_flags_supported(POSIX_MAP_PRIVATE |
+                                          POSIX_MAP_NORESERVE) &&
+          !posix_mmap_file_flags_supported(POSIX_MAP_SHARED) &&
+          !posix_mmap_file_flags_supported(POSIX_MAP_PRIVATE |
+                                           POSIX_MAP_FIXED) &&
+          !posix_mmap_file_flags_supported(0),
+          "file-backed mmap accepts MAP_PRIVATE only");
+
     check(posix_mmap_prot_valid(POSIX_PROT_NONE) &&
           posix_mmap_prot_valid(POSIX_PROT_READ) &&
           posix_mmap_prot_valid(POSIX_PROT_READ | POSIX_PROT_WRITE) &&
