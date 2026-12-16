@@ -26,6 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–98, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, host + QEMU tests); musl integration and items 2/4/5/6 remain planned |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -101,6 +102,17 @@ compliance, complete functionality, or comprehensive testing.
   `SYS_IPC_RING_NOTIFY` rings the doorbell and wakes a blocked peer, consumer
   data pages are mapped read-only, and closing/revoking an endpoint publishes
   EOF and unmaps its window, freeing the pages only when both ends are gone.
+- POSIX/musl ABI foundation (Roadmap 2.0 item 3): syscalls 89–98
+  (`getpid`, `getppid`, `lseek`, `stat`, `fstat`, `uname`, `clock_gettime`,
+  `clock_getres`, `getrandom`, `nanosleep`) return negative POSIX errnos and
+  have `errno`-translating wrappers in `user/posix.c`. `include/posix_abi.h`
+  defines Linux/musl AArch64-compatible errno values, a 128-byte `struct stat`
+  layout, `utsname`, `timespec`, clocks, file modes, and pure conversion
+  helpers. `nanosleep` blocks on a per-task monotonic deadline woken by the
+  timer IRQ; VFS proxy descriptors support `lseek` and `fstat` through
+  validated broker RPCs. Legacy syscalls keep their historical `-1`/`-2`
+  sentinels (`EAGAIN` is now the POSIX value 11; the legacy channel sentinel is
+  `IPC_EAGAIN`/`BK_EAGAIN`). Full musl integration remains in progress.
 - User tasks default to UID/GID `1000` and empty effective/permitted capability
   masks; forked tasks inherit credentials.
 - Kernel-backed initrd and BKFS file capabilities carry explicit read/write
@@ -222,7 +234,8 @@ for the actual I/O. Its kernel-backed
 when that task successfully executes another image. This exercises user-space
 path brokerage and request routing for initrd and BKFS files. The filesystem
 and block-device backends remain kernel-backed. VFS proxies support ordinary
-`read`, `write`, `close`, `dup2`, `fork`, and `exec`, but cannot be transferred
+`read`, `write`, `lseek`, `fstat`, `close`, `dup2`, `fork`, and `exec`, but
+cannot be transferred
 using `ipc_send_file`; that operation is only defined for kernel-backed file
 capabilities. `fd_restrict` can remove proxy read/write rights, and the kernel
 checks those rights on VFS RPC requests, including requests sent directly
@@ -232,6 +245,50 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-16 — POSIX/musl ABI foundation (Roadmap 2.0 item 3)
+
+Started the POSIX/musl compatibility layer with the kernel/user ABI foundation
+that a musl port will sit on. All new syscalls use the negative-errno convention
+(`-errno` from the kernel; wrappers return `-1` and set `errno`); legacy
+syscalls keep their historical `(uint64_t)-1` / `-2` sentinels.
+
+- **Shared ABI header** (`include/posix_abi.h`): Linux/musl AArch64-compatible
+  errno values, 128-byte `posix_stat_t` with musl field offsets, 6×65
+  `posix_utsname_t`, `posix_timespec_t`, mode type bits and `S_IS*` predicates,
+  clock/seek/`GRND_*` constants, and pure helpers for clock support, timespec
+  validation/conversion, `lseek` arithmetic, `stat` construction, and getrandom
+  flag validation.
+- **Syscalls 89–98**: `SYS_GETPID`, `SYS_GETPPID`, `SYS_LSEEK`, `SYS_STAT`,
+  `SYS_FSTAT`, `SYS_UNAME`, `SYS_CLOCK_GETTIME`, `SYS_CLOCK_GETRES`,
+  `SYS_GETRANDOM`, `SYS_NANOSLEEP` (`src/syscall.c`, `src/syscall.h`,
+  `user/syscall.S`). `stat`/`fstat` report BKFS metadata, initrd files, console,
+  pipes, sockets, and IPC channels; `lseek` operates on initrd/BKFS descriptors
+  and rejects unseekable objects with `ESPIPE`. `CLOCK_REALTIME` comes from the
+  PL031 RTC and monotonic/raw/boottime clocks from `CNTPCT_EL0`; `getrandom`
+  serializes the kernel PRNG under an IRQ-safe lock and validates flags/pointers.
+  `nanosleep` stores a per-task absolute monotonic deadline and blocks through
+  `sched_block_retry_gen`; the timer IRQ calls the new `sched_wake_sleepers()`
+  each tick and wakes only expired sleepers without bumping the global wake
+  generation, so spurious wakeups resume against the same deadline.
+- **VFS proxy protocol** (`include/vfs_protocol.h`, `src/syscall.c`,
+  `user/vfsd.c`, `user/io.c`): added `VFS_OP_SEEK` and `VFS_OP_FSTAT`. The
+  kernel request gate validates lengths, file read/write rights, and live
+  descriptor capability tokens for both; `vfsd` forwards the operations to its
+  backend descriptor and returns the offset/stat reply.
+- **User runtime**: `user/posix.c` provides `lseek`, `stat`, `fstat`, `uname`,
+  `clock_gettime`, `clock_getres`, `getrandom`, `nanosleep`, `getpid`, and
+  `getppid` wrappers plus the process `errno`; proxy-aware `lseek`/`fstat`
+  route through the VFS broker while direct descriptors use the raw syscalls.
+  The legacy `-2` channel sentinel is now `IPC_EAGAIN`/`BK_EAGAIN` so standard
+  `EAGAIN` can be 11.
+- **Validation**: new `tests/posix_abi_test.c` (57 checks) locks down ABI
+  layout, constants, and conversion/seek edge cases in `make host-test`; the
+  guest security test exercises the new calls over direct and VFS proxy paths,
+  including errno mapping and bad-pointer/flag rejection. `make host-test`
+  passes 1284 checks (0 fail), the kernel builds cleanly, and QEMU smoke passes
+  (`SMOKE_OK`). Signals, `nanosleep` interruption/`rem`, and full musl libc
+  integration are follow-up work in the same roadmap item.
 
 ### 2026-12-16 — Zero-copy IPC ring channels (Roadmap 2.0 item 1)
 
@@ -1007,6 +1064,9 @@ snapshot; guest disk writes are not persisted to `disk.img`.
   - IPC and networking: capability transfer, transactional TCP/pipe/UDP
     receives, VirtIO queue validation, and an ASan/UBSan malformed-packet
     corpus.
+  - POSIX/musl ABI: errno/constant values, `stat`/`utsname`/`timespec` layout
+    and offsets, clock/seek/getrandom helpers, and `lseek` overflow/edge cases
+    (`tests/posix_abi_test.c`, ASan/UBSan).
 - **`make smoke`** boots QEMU and checks console IPC, kernel self-tests,
   credentials and filesystem permissions, capability transfer and endpoint
   delegation, shared mappings and COW, repeated `exec`/fork/wait cycles, and
@@ -1044,8 +1104,13 @@ the target kernel. This is a bounded development scope, not a security
 certification.
 
 - BKFS stores UID/GID values up to 65535 and supports up to 8 supplementary
-  groups. Directories, `umask`, ACLs, and POSIX errno reporting are not
-  implemented. Initrd remains read-only, has no per-file metadata, and treats
+  groups. Directories, `umask`, and ACLs are not implemented. The Roadmap 2.0
+  POSIX syscalls (89–98) report negative POSIX errnos, while legacy syscalls and
+  the stdio read/write paths keep their historical `-1`/`-2` sentinels.
+  `getrandom` uses the kernel PRNG (flags are validated but do not alter the
+  source), `nanosleep` has no signal interruption/remaining-time report yet, and
+  `stat`/`fstat` report synthetic metadata for non-BKFS descriptors. Initrd
+  remains read-only, has no per-file metadata beyond mode `0444`, and treats
   `.elf` entries as executable based on their name.
 - The kernel UI has a fixed unprivileged identity rather than login/session
   credentials. Low-level BKFS sector/inode APIs remain trusted kernel
@@ -1130,9 +1195,22 @@ precedence over the calendar.
 | 5 | Crypto Vault: add an isolated, capability-controlled cryptographic key service | February 2027 | **Completed** — isolated kernel key store (ChaCha20 + HMAC-SHA256) gated on per-task `CAP_TYPE_CRYPTO_KEY` capabilities, cascade-purged on revoke/service death; implemented, audited, host-fuzzed (crypto-vault-stress 98 checks, libFuzzer 5M+ runs, 531 host-test PASS) |
 | 6 | Zero-copy: design and validate safe shared-buffer data paths | February 2027 | **Completed (core)** — capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) implemented, audited and host-fuzzed (ipc-ring-stress 200 checks, libFuzzer 250k runs; `make host-test` 1227 checks); pinned pages, zero kernel payload copy, read-only consumer data pages, doorbell/wait wakeups, peer-close EOF and revoke/teardown unmapping validated. Deferred next: cross-service capability transfer/delegation of endpoints and page-cache/`mmap`-backed large buffers |
 
-Stage 1 is the active priority; later stages will not be started ahead of their
-prerequisites. Scope and target windows will be revised if implementation or
-validation takes longer than estimated.
+The original six stages above are complete (stage 6 as core zero-copy, with
+ring endpoint delegation still deferred). Work now proceeds incrementally on
+**Roadmap 2.0 — performance, hardware, and compatibility**, keeping host tests
+and QEMU smoke green at each step:
+
+| # | Roadmap 2.0 item | Status |
+| ---: | --- | --- |
+| 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
+| 2 | Real ARM64 hardware | Planned |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–98, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake); full musl integration and broader libc surface next |
+| 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
+| 5 | User environment / BKOS | Planned |
+| 6 | ABI stabilization and process | Planned |
+
+Scope and target windows will be revised if implementation or validation takes
+longer than estimated.
 
 Additional kernel-hardening priorities include expanding malformed-input and
 failure-injection testing for filesystem and device interfaces, and reviewing

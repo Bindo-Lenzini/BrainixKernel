@@ -173,4 +173,19 @@ uint64_t now_ms(void) {
     if (freq == 0) freq = 24000000ull;
     return (cnt * 1000ull) / freq;
 }
+
+uint64_t cpu_counter_freq_hz(void) {
+    uint64_t freq;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq == 0 ? 24000000ull : freq;
+}
+
+uint64_t now_ns(void) {
+    uint64_t freq = cpu_counter_freq_hz();
+    uint64_t cnt;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    uint64_t sec = cnt / freq;
+    uint64_t rem = cnt % freq;
+    return sec * 1000000000ull + (rem * 1000000000ull) / freq;
+}
 #endif

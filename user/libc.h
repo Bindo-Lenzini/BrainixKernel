@@ -6,6 +6,21 @@
 #define USER_LIBC_H
 
 #include <stdint.h>
+#include <posix_abi.h>
+
+// ---------- errno / POSIX ----------
+extern int errno;
+
+int64_t lseek(int fd, int64_t offset, int whence);
+int     stat(const char *path, posix_stat_t *st);
+int     fstat(int fd, posix_stat_t *st);
+int     uname(posix_utsname_t *buf);
+int     clock_gettime(int clock_id, posix_timespec_t *ts);
+int     clock_getres(int clock_id, posix_timespec_t *res);
+long    getrandom(void *buf, unsigned long len, unsigned int flags);
+int     nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
+posix_pid_t getpid(void);
+posix_pid_t getppid(void);
 
 // ---------- string.h ----------
 unsigned long strlen(const char *s);

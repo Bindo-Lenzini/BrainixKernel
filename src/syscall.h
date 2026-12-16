@@ -99,6 +99,18 @@
 #define SYS_IPC_RING_NOTIFY   86
 #define SYS_IPC_RING_WAIT     87
 #define SYS_IPC_RING_DESTROY  88
+// POSIX/musl ABI foundation (Roadmap 2.0 item 3). New syscalls return a
+// negative POSIX errno (-errno) on failure; getpid/getppid return the id.
+#define SYS_GETPID            89
+#define SYS_GETPPID           90
+#define SYS_LSEEK             91
+#define SYS_STAT              92
+#define SYS_FSTAT             93
+#define SYS_UNAME             94
+#define SYS_CLOCK_GETTIME     95
+#define SYS_CLOCK_GETRES      96
+#define SYS_GETRANDOM         97
+#define SYS_NANOSLEEP         98
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

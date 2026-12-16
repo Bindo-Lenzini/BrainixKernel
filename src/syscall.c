@@ -31,7 +31,11 @@
 #include "blk.h"
 #include "input.h"
 #include "gpu.h"
+#include "rtc.h"
+#include "random.h"
+#include "spinlock.h"
 #include <vfs_protocol.h>
+#include <posix_abi.h>
 
 extern void uart_putc(char c);
 extern void uart_puts(const char *s);
@@ -43,6 +47,15 @@ extern int  uart_rx_pop(uint8_t *out);
 #define FD_BASE 3     // 0,1,2 — стандартные
 #define CONSOLE_IPC_ENDPOINT 1
 #define VFS_PROXY_RIGHTS IPC_FILE_RIGHT_ALL
+// Internal syscall_dispatch marker: nanosleep has stored a deadline and must
+// block; the dispatcher rewinds ELR so the syscall is re-run on wake.
+#define SYSCALL_NANOSLEEP_PENDING ((uint64_t)(int64_t)(-0x4E534C50LL))
+
+static spinlock_t g_getrandom_lock = SPINLOCK_INIT;
+
+static uint64_t syscall_errno(int err) {
+    return (uint64_t)(int64_t)(-(int64_t)err);
+}
 
 static int g_console_ipc_idx = -1;
 static uint8_t g_uart_pending[KIO_BUF];
@@ -99,6 +112,18 @@ static int task_fd_cap_ok(task_t *task, int fd, uint32_t cap_right) {
                                      d->cap_gen, type, resource_id, cap_right);
 }
 
+// True if the descriptor still has a live capability token for at least one
+// of its read/write rights (used by lseek/fstat). Fds without a token pass.
+static int task_fd_rights_cap_ok(task_t *task, int fd,
+                                 const task_fd_t *descriptor) {
+    if (!descriptor) return 0;
+    if ((descriptor->file_rights & FD_RIGHT_READ) &&
+        task_fd_cap_ok(task, fd, CAP_RIGHT_READ)) return 1;
+    if ((descriptor->file_rights & FD_RIGHT_WRITE) &&
+        task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE)) return 1;
+    return 0;
+}
+
 static void fd_clear_slot(task_fd_t *f) {
     f->used       = 0;
     f->src        = TFD_UNUSED;
@@ -131,6 +156,22 @@ static int copy_user_string(char *dst, const char *user_string,
         if (dst[i] == 0) return 1;
     }
     return 0;
+}
+
+// Like copy_user_string(), but distinguishes a fault (-EFAULT) from an
+// unterminated path (-ENAMETOOLONG): returns 0 on success, negative errno.
+static int copy_user_path_errno(char *dst, const char *user_path,
+                                size_t capacity) {
+    if (!dst || !user_path || capacity == 0) return -POSIX_EFAULT;
+    uintptr_t source = (uintptr_t)user_path;
+    for (size_t i = 0; i < capacity; i++) {
+        if (source > UINTPTR_MAX - i ||
+            copy_from_user(&dst[i], (const void *)(source + i), 1) < 0) {
+            return -POSIX_EFAULT;
+        }
+        if (dst[i] == 0) return 0;
+    }
+    return -POSIX_ENAMETOOLONG;
 }
 
 static int bkfs_access_allowed(task_t *task, int inode, int want) {
@@ -558,6 +599,24 @@ static int vfs_proxy_request_allowed(task_t *task, int fd,
         return (descriptor->file_rights & FD_RIGHT_WRITE) != 0 &&
                len == VFS_IO_HEADER_SIZE + length &&
                task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE);
+    }
+    if (operation == VFS_OP_SEEK) {
+        int has_right =
+            ((descriptor->file_rights & FD_RIGHT_READ) &&
+             task_fd_cap_ok(task, fd, CAP_RIGHT_READ)) ||
+            ((descriptor->file_rights & FD_RIGHT_WRITE) &&
+             task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE));
+        return has_right &&
+               length == sizeof(vfs_seek_request_data_t) &&
+               len == VFS_IO_HEADER_SIZE + sizeof(vfs_seek_request_data_t);
+    }
+    if (operation == VFS_OP_FSTAT) {
+        int has_right =
+            ((descriptor->file_rights & FD_RIGHT_READ) &&
+             task_fd_cap_ok(task, fd, CAP_RIGHT_READ)) ||
+            ((descriptor->file_rights & FD_RIGHT_WRITE) &&
+             task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE));
+        return has_right && length == 0 && len == VFS_IO_HEADER_SIZE;
     }
     return 0;
 }
@@ -1749,6 +1808,315 @@ static uint64_t sys_getegid(void) {
     return (uint64_t)cur->cred->egid;
 }
 
+// ------------------------------------------------------------------
+// POSIX/musl ABI foundation (Roadmap 2.0 item 3)
+// New syscalls return a negative POSIX errno on failure.
+// ------------------------------------------------------------------
+static uint64_t sys_getpid(void) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    return cur->id;
+}
+
+static uint64_t sys_getppid(void) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    return cur->parent_id;
+}
+
+static int task_fd_metadata_seekable(const task_fd_t *descriptor) {
+    if (!descriptor) return 0;
+    return descriptor->src == TFD_INITRD || descriptor->src == TFD_BKFS;
+}
+
+static uint64_t sys_lseek(int fd, int64_t offset, int whence) {
+    task_t *cur = sched_current();
+    task_fd_t *f = fd_used(fd);
+    if (!f) {
+        if (fd >= 0 && fd <= 2) return syscall_errno(POSIX_ESPIPE);
+        return syscall_errno(POSIX_EBADF);
+    }
+    if (!task_fd_metadata_seekable(f)) return syscall_errno(POSIX_ESPIPE);
+    if (!task_fd_rights_cap_ok(cur, fd, f))
+        return syscall_errno(POSIX_EBADF);
+
+    int64_t size = 0;
+    if (f->src == TFD_INITRD) {
+        const initrd_file_t *file = (const initrd_file_t *)f->file;
+        if (!file) return syscall_errno(POSIX_EIO);
+        size = (int64_t)file->size;
+    } else {
+        int result = bkfs_size(f->bkfs_inode);
+        if (result < 0) return syscall_errno(POSIX_EIO);
+        size = (int64_t)result;
+    }
+
+    int64_t new_offset = 0;
+    int result = posix_seek_apply((uint64_t)f->offset, size, offset, whence,
+                                  &new_offset);
+    if (result < 0) return syscall_errno(-result);
+    if (new_offset > (int64_t)UINT32_MAX)
+        return syscall_errno(POSIX_EOVERFLOW);
+    f->offset = (uint32_t)new_offset;
+    return (uint64_t)new_offset;
+}
+
+// Return a small, stable inode number for an initrd entry without exposing its
+// kernel address (the table is kernel-resident, so the pointer itself must not
+// leak through struct stat).
+static uint64_t initrd_file_ino(const initrd_file_t *file) {
+    for (int i = 0; i < initrd_count(); i++) {
+        if (initrd_get(i) == file) return (uint64_t)(uint32_t)i + 1;
+    }
+    return 0;
+}
+
+static int stat_resolve_path(task_t *cur, const char *path,
+                             posix_stat_t *st) {
+    posix_time_t now = (posix_time_t)rtc_epoch_seconds();
+    if (bkfs_is_ready()) {
+        int inode = bkfs_open(path);
+        if (inode >= 0) {
+            uint32_t uid, gid, mode;
+            if (bkfs_get_metadata(inode, &uid, &gid, &mode) != BKFS_OK)
+                return -POSIX_EIO;
+            int size = bkfs_size(inode);
+            if (size < 0) return -POSIX_EIO;
+            posix_stat_set(st, POSIX_DEV_BKFS,
+                           (uint64_t)(uint32_t)inode + 1,
+                           POSIX_S_IFREG | (mode & 07777u), 1,
+                           uid, gid, (int64_t)size);
+            posix_stat_set_time(st, now, 0);
+            return 0;
+        }
+    }
+    const initrd_file_t *file = initrd_find(path);
+    if (file) {
+        posix_stat_set(st, POSIX_DEV_INITRD, initrd_file_ino(file),
+                       POSIX_S_IFREG | 0444u, 1, 0, 0,
+                       (int64_t)file->size);
+        posix_stat_set_time(st, now, 0);
+        return 0;
+    }
+    (void)cur;
+    return -POSIX_ENOENT;
+}
+
+static uint64_t sys_stat(const char *user_path, posix_stat_t *user_st) {
+    if (!user_st) return syscall_errno(POSIX_EFAULT);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+
+    posix_stat_t st;
+    rc = stat_resolve_path(cur, path, &st);
+    if (rc < 0) return syscall_errno(-rc);
+    if (copy_to_user(user_st, &st, sizeof(st)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static uint64_t sys_fstat(int fd, posix_stat_t *user_st) {
+    if (!user_st) return syscall_errno(POSIX_EFAULT);
+    task_t *cur = sched_current();
+    task_fd_t *f = fd_used(fd);
+    posix_stat_t st;
+    posix_time_t now = (posix_time_t)rtc_epoch_seconds();
+    uint32_t uid = (cur && cur->cred) ? cur->cred->uid : 0;
+    uint32_t gid = (cur && cur->cred) ? cur->cred->gid : 0;
+
+    if (!f) {
+        if (fd >= 0 && fd <= 2) {
+            posix_stat_set(&st, POSIX_DEV_CONSOLE,
+                           (uint64_t)(uint32_t)fd + 1,
+                           POSIX_S_IFCHR | 0620u, 1, uid, gid, 0);
+            posix_stat_set_time(&st, now, 0);
+        } else {
+            return syscall_errno(POSIX_EBADF);
+        }
+    } else if (f->src == TFD_INITRD) {
+        if (!task_fd_rights_cap_ok(cur, fd, f))
+            return syscall_errno(POSIX_EBADF);
+        const initrd_file_t *file = (const initrd_file_t *)f->file;
+        if (!file) return syscall_errno(POSIX_EIO);
+        posix_stat_set(&st, POSIX_DEV_INITRD, initrd_file_ino(file),
+                       POSIX_S_IFREG | 0444u, 1, 0, 0,
+                       (int64_t)file->size);
+        posix_stat_set_time(&st, now, 0);
+    } else if (f->src == TFD_BKFS) {
+        if (!task_fd_rights_cap_ok(cur, fd, f))
+            return syscall_errno(POSIX_EBADF);
+        uint32_t file_uid, file_gid, mode;
+        if (bkfs_get_metadata(f->bkfs_inode, &file_uid, &file_gid,
+                              &mode) != BKFS_OK)
+            return syscall_errno(POSIX_EIO);
+        int size = bkfs_size(f->bkfs_inode);
+        if (size < 0) return syscall_errno(POSIX_EIO);
+        posix_stat_set(&st, POSIX_DEV_BKFS,
+                       (uint64_t)(uint32_t)f->bkfs_inode + 1,
+                       POSIX_S_IFREG | (mode & 07777u), 1,
+                       file_uid, file_gid, (int64_t)size);
+        posix_stat_set_time(&st, now, 0);
+    } else if (f->src == TFD_PIPE_READ || f->src == TFD_PIPE_WRITE) {
+        posix_stat_set(&st, POSIX_DEV_PIPE,
+                       (uint64_t)(uint32_t)f->pipe_idx + 1,
+                       POSIX_S_IFIFO | 0600u, 1, uid, gid, 0);
+        posix_stat_set_time(&st, now, 0);
+    } else if (f->src == TFD_SOCKET || f->src == TFD_TCP) {
+        uint64_t ino = f->src == TFD_SOCKET
+            ? (uint64_t)(uint32_t)f->sock_idx + 1
+            : (uint64_t)(uint32_t)f->tcp_idx + 1;
+        posix_stat_set(&st, POSIX_DEV_SOCKET, ino,
+                       POSIX_S_IFSOCK | 0600u, 1, uid, gid, 0);
+        posix_stat_set_time(&st, now, 0);
+    } else if (f->src == TFD_IPC) {
+        if (f->vfs_proxy) return syscall_errno(POSIX_EBADF);
+        posix_stat_set(&st, POSIX_DEV_IPC,
+                       (uint64_t)(uint32_t)f->ipc_idx + 1,
+                       POSIX_S_IFIFO | 0600u, 1, uid, gid, 0);
+        posix_stat_set_time(&st, now, 0);
+    } else {
+        return syscall_errno(POSIX_EBADF);
+    }
+
+    if (copy_to_user(user_st, &st, sizeof(st)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static void uts_copy_field(char dst[POSIX_UTS_LEN], const char *src) {
+    size_t i = 0;
+    while (src && src[i] && i + 1 < POSIX_UTS_LEN) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static uint64_t sys_uname(posix_utsname_t *user_buf) {
+    if (!user_buf) return syscall_errno(POSIX_EFAULT);
+    posix_utsname_t uts;
+    uint8_t *raw = (uint8_t *)&uts;
+    for (size_t i = 0; i < sizeof(uts); i++) raw[i] = 0;
+    uts_copy_field(uts.sysname, "Brainix");
+    uts_copy_field(uts.nodename, "brainix");
+    uts_copy_field(uts.release, "0.4");
+    uts_copy_field(uts.version, "BrainixKernel");
+    uts_copy_field(uts.machine, "aarch64");
+    uts_copy_field(uts.domainname, "(none)");
+    if (copy_to_user(user_buf, &uts, sizeof(uts)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static int clock_read(int clock_id, posix_timespec_t *out) {
+    if (!posix_clock_supported(clock_id)) return -POSIX_EINVAL;
+    if (clock_id == POSIX_CLOCK_REALTIME) {
+        out->tv_sec = (posix_time_t)rtc_epoch_seconds();
+        out->tv_nsec = 0;
+        return 0;
+    }
+    posix_timespec_from_ns(now_ns(), out);
+    return 0;
+}
+
+static uint64_t sys_clock_gettime(int clock_id, posix_timespec_t *user_ts) {
+    if (!user_ts) return syscall_errno(POSIX_EFAULT);
+    posix_timespec_t ts;
+    int rc = clock_read(clock_id, &ts);
+    if (rc < 0) return syscall_errno(-rc);
+    if (copy_to_user(user_ts, &ts, sizeof(ts)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static uint64_t sys_clock_getres(int clock_id, posix_timespec_t *user_res) {
+    if (!posix_clock_supported(clock_id))
+        return syscall_errno(POSIX_EINVAL);
+    if (!user_res) return 0;
+    posix_timespec_t res;
+    if (clock_id == POSIX_CLOCK_REALTIME) {
+        res.tv_sec = 1;
+        res.tv_nsec = 0;
+    } else {
+        uint64_t freq = cpu_counter_freq_hz();
+        uint64_t ns = freq == 0 ? 1 : 1000000000ULL / freq;
+        if (ns == 0) ns = 1;
+        res.tv_sec = 0;
+        res.tv_nsec = (int64_t)ns;
+    }
+    if (copy_to_user(user_res, &res, sizeof(res)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
+}
+
+static void fill_random_bytes(uint8_t *dst, size_t len) {
+    spinlock_irq_state_t irq_state =
+        spinlock_lock_irqsave(&g_getrandom_lock);
+    for (size_t i = 0; i < len;) {
+        uint64_t value = random_u64();
+        for (int j = 0; j < 8 && i < len; j++) {
+            dst[i++] = (uint8_t)(value >> (8 * j));
+        }
+    }
+    spinlock_unlock_irqrestore(&g_getrandom_lock, irq_state);
+}
+
+static uint64_t sys_getrandom(void *user_buf, uint64_t len,
+                              unsigned int flags) {
+    if (!posix_getrandom_flags_valid(flags))
+        return syscall_errno(POSIX_EINVAL);
+    if (len == 0) return 0;
+    if (!user_buf) return syscall_errno(POSIX_EFAULT);
+    // Bound a single request like a read(): callers loop for more.
+    if (len > 512) len = 512;
+    uint8_t kbuf[512];
+    fill_random_bytes(kbuf, (size_t)len);
+    if (copy_to_user(user_buf, kbuf, (size_t)len) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return len;
+}
+
+static uint64_t sys_nanosleep(const posix_timespec_t *user_req,
+                              posix_timespec_t *user_rem) {
+    (void)user_rem;
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+
+    // Retry after a wakeup: the deadline is kept in the task so spurious
+    // wakeups (UART, other blocked waiters) never restart the full sleep.
+    if (cur->sleep_deadline_ns != 0) {
+        if (now_ns() >= cur->sleep_deadline_ns) {
+            cur->sleep_deadline_ns = 0;
+            return 0;
+        }
+        return SYSCALL_NANOSLEEP_PENDING;
+    }
+
+    if (!user_req) return syscall_errno(POSIX_EFAULT);
+    posix_timespec_t req;
+    if (copy_from_user(&req, user_req, sizeof(req)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    if (!posix_timespec_valid(&req))
+        return syscall_errno(POSIX_EINVAL);
+    uint64_t duration_ns = 0;
+    int rc = posix_timespec_to_ns(&req, &duration_ns);
+    if (rc < 0) return syscall_errno(-rc);
+    if (duration_ns == 0) return 0;
+
+    uint64_t now = now_ns();
+    if (now > UINT64_MAX - duration_ns)
+        return syscall_errno(POSIX_EOVERFLOW);
+    uint64_t deadline = now + duration_ns;
+    if (deadline == 0) return syscall_errno(POSIX_EOVERFLOW);
+    cur->sleep_deadline_ns = deadline;
+    return SYSCALL_NANOSLEEP_PENDING;
+}
+
 static int copy_user_path(char *dst, const char *user_path, size_t capacity) {
     return copy_user_string(dst, user_path, capacity) && dst[0] != 0;
 }
@@ -2651,6 +3019,36 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_IPC_RING_NOTIFY) ret = sys_ipc_ring_notify(a0);
     if (nr == SYS_IPC_RING_WAIT) ret = sys_ipc_ring_wait(a0);
     if (nr == SYS_IPC_RING_DESTROY) ret = sys_ipc_ring_destroy(a0);
+    if (nr == SYS_GETPID) ret = sys_getpid();
+    if (nr == SYS_GETPPID) ret = sys_getppid();
+    if (nr == SYS_LSEEK) ret = sys_lseek((int)a0, (int64_t)a1, (int)a2);
+    if (nr == SYS_STAT) ret = sys_stat((const char *)a0, (posix_stat_t *)a1);
+    if (nr == SYS_FSTAT) ret = sys_fstat((int)a0, (posix_stat_t *)a1);
+    if (nr == SYS_UNAME) ret = sys_uname((posix_utsname_t *)a0);
+    if (nr == SYS_CLOCK_GETTIME)
+        ret = sys_clock_gettime((int)a0, (posix_timespec_t *)a1);
+    if (nr == SYS_CLOCK_GETRES)
+        ret = sys_clock_getres((int)a0, (posix_timespec_t *)a1);
+    if (nr == SYS_GETRANDOM)
+        ret = sys_getrandom((void *)a0, a1, (unsigned int)a2);
+    if (nr == SYS_NANOSLEEP)
+        ret = sys_nanosleep((const posix_timespec_t *)a0,
+                            (posix_timespec_t *)a1);
+
+    // nanosleep stores a per-task monotonic deadline and must block until the
+    // timer IRQ advances it past that deadline; on wake the SVC is retried
+    // (ELR rewound by sched_block_retry_gen), so no wakeup is lost.
+    if (ret == SYSCALL_NANOSLEEP_PENDING) {
+        uint64_t saved_elr = f[0x100 / 8];
+        uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
+        if (next_sp == sp && f[0x100 / 8] == saved_elr) {
+            task_t *sleeper = sched_current();
+            if (sleeper) sleeper->sleep_deadline_ns = 0;
+            f[0] = syscall_errno(POSIX_EINTR);
+            return sp;
+        }
+        return next_sp;
+    }
 
     task_t *cur = sched_current();
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||

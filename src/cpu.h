@@ -52,6 +52,10 @@ void cpu_enable_fp(void);
 // UI animations so they are independent of the GUI timer rate.
 #ifndef CPU_HOST_TEST
 uint64_t now_ms(void);
+// Monotonic nanoseconds from CNTPCT_EL0/CNTFRQ_EL0 (same counter as now_ms).
+uint64_t now_ns(void);
+// Architectural counter frequency (CNTFRQ_EL0); falls back to 24 MHz.
+uint64_t cpu_counter_freq_hz(void);
 #endif
 
 #ifdef CPU_HOST_TEST

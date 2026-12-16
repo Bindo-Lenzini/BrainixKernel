@@ -50,6 +50,21 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 41 | `SYS_VFS_FD` | Backend role to register proxy rights; otherwise a registered channel and a subset of its rights | `sys_vfs_fd`; VFS smoke tests reject unregistered escalation |
 | 42 | `SYS_IPC_SEND_VFS` | Transport `SEND|DELEGATE`; registered VFS proxy `DELEGATE`; transfer rights subset | `sys_ipc_send_vfs`; VFS proxy transfer/attenuation smoke tests |
 | 43 | `SYS_IPC_RECV_VFS` | Transport `RECEIVE`; valid registered proxy transfer and free descriptor slot | `sys_ipc_recv_vfs`; VFS proxy transfer/attenuation smoke tests |
+| 89 | `SYS_GETPID` | Current task identity | `sys_getpid` returns `sched_current()->id`; `-ESRCH` without a task |
+| 90 | `SYS_GETPPID` | Current task parent identity | `sys_getppid` returns `sched_current()->parent_id`; `-ESRCH` without a task |
+| 91 | `SYS_LSEEK` | Open descriptor with a live capability token and read/write right; seekable kernel file (initrd/BKFS) | `sys_lseek`; rejects missing descriptors with `EBADF`, pipes/sockets/IPC/console with `ESPIPE`, invalid whence/negative offsets with `EINVAL`, and offsets beyond the descriptor's 32-bit range with `EOVERFLOW`. VFS proxies are brokered through `vfsd`: the kernel `VFS_OP_SEEK` gate validates message shape, file read/write rights, and the live VFS-node capability token |
+| 92 | `SYS_STAT` | Current task credentials; BKFS (when mounted) or initrd path lookup | `sys_stat`; path bounded to 128 bytes (`ENAMETOOLONG`), null/faulting pointers rejected (`EFAULT`), missing names `ENOENT`. BKFS metadata is returned by name lookup; there is no directory search-permission model yet |
+| 93 | `SYS_FSTAT` | Open descriptor (or unallocated standard fd 0–2); live read/write capability token for kernel-backed files | `sys_fstat`; invalid/attenuated descriptors and unknown descriptor types return `EBADF`; reports files, console, pipes, sockets, and IPC channels. VFS proxies use the brokered `VFS_OP_FSTAT` gate with the same message-shape, file-rights, and capability-token checks |
+| 94 | `SYS_UNAME` | Current user address space for the 390-byte output | `sys_uname`; validates via `copy_to_user` (`EFAULT`) |
+| 95, 96 | `SYS_CLOCK_GETTIME`, `SYS_CLOCK_GETRES` | Read-only time sources; validated clock id and output pointer | `sys_clock_gettime`/`sys_clock_getres`; support `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_RAW`, `CLOCK_BOOTTIME`; unsupported ids `EINVAL`, bad output pointers `EFAULT` |
+| 97 | `SYS_GETRANDOM` | Caller output buffer with bounded per-call length (512 bytes) and validated flags | `sys_getrandom`; rejects unknown flag bits (`EINVAL`), null/bad buffers (`EFAULT`), serializes kernel PRNG draws under an IRQ-safe lock. Returns a short count above 512 bytes; flags do not alter the entropy source |
+| 98 | `SYS_NANOSLEEP` | Current task; validated `timespec` request pointer | `sys_nanosleep`; blocks on a per-task monotonic deadline woken by the timer IRQ (spurious wakeups retry against the same deadline); validates input (`EFAULT`/`EINVAL`/`EOVERFLOW`). No signal interruption or `rem` report yet; ignored `rem` pointer is not accessed |
+
+POSIX ABI syscalls 89–98 return negative `-errno` on failure; legacy syscalls
+(0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
+requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
+before the message enters the broker channel; direct raw IPC API calls are
+subject to the same gate.
 
 ## Confirmed gap closed in this audit
 

@@ -1148,6 +1148,10 @@ uint64_t irq_handler(uint64_t sp) {
         if (uart_drain_rx()) {
             if (sched_wake_blocked() && !in_syscall) do_switch = 1;
         }
+        // Wake only nanosleep sleepers whose monotonic deadline elapsed. This
+        // runs on every tick, so a sleeping task is never permanently blocked
+        // even though the timer does not otherwise bump the wake generation.
+        if (sched_wake_sleepers(now_ns()) && !in_syscall) do_switch = 1;
         if (cpu == 0) tick_count++;
         if (cpu == 0) net_poll();
         // Restart any supervised service that died (e.g. uartd, netd) even if

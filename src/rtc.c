@@ -8,6 +8,10 @@
 #define PL031_BASE  (0x09010000ULL + KERNEL_VA_OFFSET)
 #define PL031_DR    ((volatile uint32_t *)(PL031_BASE + 0x00))
 
+uint64_t rtc_epoch_seconds(void) {
+    return (uint64_t)(*PL031_DR);
+}
+
 // Из алгоритма Howard Hinnant (public domain).
 static void civil_from_days(int64_t z, int *y, int *m, int *d) {
     z += 719468;

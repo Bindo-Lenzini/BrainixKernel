@@ -76,6 +76,16 @@
 .global chown
 .global getgroups
 .global setgroups
+.global __bk_getpid
+.global __bk_getppid
+.global __bk_lseek
+.global __bk_stat
+.global __bk_fstat
+.global __bk_uname
+.global __bk_clock_gettime
+.global __bk_clock_getres
+.global __bk_getrandom
+.global __bk_nanosleep
 
 write_backend:
     mov x8, #0
@@ -469,5 +479,55 @@ drv_crash_arm:
 
 drv_crash_poll:
     mov x8, #78
+    svc #0
+    ret
+
+__bk_getpid:
+    mov x8, #89
+    svc #0
+    ret
+
+__bk_getppid:
+    mov x8, #90
+    svc #0
+    ret
+
+__bk_lseek:
+    mov x8, #91
+    svc #0
+    ret
+
+__bk_stat:
+    mov x8, #92
+    svc #0
+    ret
+
+__bk_fstat:
+    mov x8, #93
+    svc #0
+    ret
+
+__bk_uname:
+    mov x8, #94
+    svc #0
+    ret
+
+__bk_clock_gettime:
+    mov x8, #95
+    svc #0
+    ret
+
+__bk_clock_getres:
+    mov x8, #96
+    svc #0
+    ret
+
+__bk_getrandom:
+    mov x8, #97
+    svc #0
+    ret
+
+__bk_nanosleep:
+    mov x8, #98
     svc #0
     ret

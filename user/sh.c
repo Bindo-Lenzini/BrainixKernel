@@ -126,7 +126,7 @@ int main(void) {
 
         for (int i = 0; i < n_pids; i++) {
             int r;
-            while ((r = wait(pids[i])) == EAGAIN) yield();
+            while ((r = wait(pids[i])) == IPC_EAGAIN) yield();
         }
     }
 

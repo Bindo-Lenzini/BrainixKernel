@@ -107,6 +107,7 @@ static task_t *alloc_task(const char *name,
     t->in_syscall = 0;
     t->switched_out = 0;
     t->dev_irq_count = 0;
+    t->sleep_deadline_ns = 0;
     for (int fi = 0; fi < FP_STATE_WORDS; fi++) t->fp_state[fi] = 0;
     fds_init(t->fds);
 

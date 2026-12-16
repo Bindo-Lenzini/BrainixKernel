@@ -1,0 +1,95 @@
+// BrainixKernel — user/posix.c
+// POSIX wrappers over the raw syscall ABI (Roadmap 2.0 item 3).
+// New kernel syscalls return a negative POSIX errno on failure; these wrappers
+// translate that into the standard -1 return with `errno` set.
+
+#include "user.h"
+#include "libc.h"
+#include "vfs.h"
+
+int errno;
+
+static int posix_result(long ret) {
+    if (ret < 0) {
+        long code = -ret;
+        errno = (code > 0 && code < 4096) ? (int)code : POSIX_EIO;
+        return -1;
+    }
+    return (int)ret;
+}
+
+int64_t lseek(int fd, int64_t offset, int whence) {
+    long rights = vfs_fd_control(fd, 0);
+    if (rights >= 0) {
+        int64_t result = 0;
+        long ret = vfs_file_lseek(fd, offset, whence, &result);
+        if (ret < 0) {
+            posix_result(ret);
+            return -1;
+        }
+        return result;
+    }
+    long ret = __bk_lseek(fd, (long)offset, whence);
+    if (ret < 0) {
+        posix_result(ret);
+        return -1;
+    }
+    return ret;
+}
+
+int stat(const char *path, posix_stat_t *st) {
+    return posix_result(__bk_stat(path, st));
+}
+
+int fstat(int fd, posix_stat_t *st) {
+    long rights = vfs_fd_control(fd, 0);
+    if (rights >= 0) {
+        long ret = vfs_file_fstat(fd, st);
+        if (ret < 0) return posix_result(ret);
+        return 0;
+    }
+    return posix_result(__bk_fstat(fd, st));
+}
+
+int uname(posix_utsname_t *buf) {
+    return posix_result(__bk_uname(buf));
+}
+
+int clock_gettime(int clock_id, posix_timespec_t *ts) {
+    return posix_result(__bk_clock_gettime(clock_id, ts));
+}
+
+int clock_getres(int clock_id, posix_timespec_t *res) {
+    return posix_result(__bk_clock_getres(clock_id, res));
+}
+
+long getrandom(void *buf, unsigned long len, unsigned int flags) {
+    long ret = __bk_getrandom(buf, len, flags);
+    if (ret < 0) {
+        posix_result(ret);
+        return -1;
+    }
+    return ret;
+}
+
+int nanosleep(const posix_timespec_t *req, posix_timespec_t *rem) {
+    return posix_result(__bk_nanosleep(req, rem));
+}
+
+posix_pid_t getpid(void) {
+    long ret = __bk_getpid();
+    if (ret < 0) {
+        posix_result(ret);
+        return -1;
+    }
+    return (posix_pid_t)ret;
+}
+
+posix_pid_t getppid(void) {
+    long ret = __bk_getppid();
+    if (ret < 0) {
+        posix_result(ret);
+        return -1;
+    }
+    return (posix_pid_t)ret;
+}

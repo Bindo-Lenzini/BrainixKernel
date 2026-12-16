@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include "ipc_ring_proto.h"
+#include <posix_abi.h>
 
 #define SYS_WRITE   0
 #define SYS_EXIT    1
@@ -59,6 +60,18 @@
 #define SYS_CHMOD     29
 #define SYS_CHOWN     30
 
+// POSIX/musl ABI foundation (Roadmap 2.0 item 3).
+#define SYS_GETPID         89
+#define SYS_GETPPID        90
+#define SYS_LSEEK          91
+#define SYS_STAT           92
+#define SYS_FSTAT          93
+#define SYS_UNAME          94
+#define SYS_CLOCK_GETTIME  95
+#define SYS_CLOCK_GETRES   96
+#define SYS_GETRANDOM      97
+#define SYS_NANOSLEEP      98
+
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
@@ -69,8 +82,9 @@
 #define O_CREAT   0x40
 #define O_TRUNC   0x80
 
-// EAGAIN — из read/write на pipe.
-#define EAGAIN    (-2)
+// Legacy raw syscall sentinel returned by wait()/read()/write() on blocking
+// channels. POSIX errno names come from <posix_abi.h> (EAGAIN == 11).
+#define BK_EAGAIN (-2)
 
 long write(int fd, const void *buf, unsigned long n);
 long read (int fd, void *buf, unsigned long n);
@@ -177,6 +191,19 @@ long sendto(int fd, const void *buf, unsigned long len,
             unsigned short dst_port_be, const unsigned char dst_ip[4]);
 long recvfrom(int fd, void *buf, unsigned long len,
               unsigned short *src_port_be, unsigned char src_ip[4]);
+
+// Raw POSIX ABI syscalls (return value or negative POSIX errno). POSIX
+// wrappers with errno translation live in user/posix.c (declared in libc.h).
+long __bk_getpid(void);
+long __bk_getppid(void);
+long __bk_lseek(int fd, long offset, int whence);
+long __bk_stat(const char *path, posix_stat_t *st);
+long __bk_fstat(int fd, posix_stat_t *st);
+long __bk_uname(posix_utsname_t *buf);
+long __bk_clock_gettime(int clock_id, posix_timespec_t *ts);
+long __bk_clock_getres(int clock_id, posix_timespec_t *res);
+long __bk_getrandom(void *buf, unsigned long len, unsigned int flags);
+long __bk_nanosleep(const posix_timespec_t *req, posix_timespec_t *rem);
 
 // Credentials (uid/gid) — inline stubs.
 static inline long __bk_syscall0(long nr) {

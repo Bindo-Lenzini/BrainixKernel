@@ -1,0 +1,271 @@
+// tests/posix_abi_test.c
+//
+// Host harness for include/posix_abi.h, the Linux/musl AArch64-compatible
+// POSIX ABI definitions and pure helpers added by Roadmap 2.0 item 3. Checks
+// errno values, struct stat layout/offsets (128 bytes, musl aarch64), utsname
+// layout, timespec conversion/validation, lseek arithmetic edge cases, stat
+// construction, clock/seek/getrandom constants, and flag validation.
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "posix_abi.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void check(int cond, const char *name) {
+    if (cond) {
+        g_pass++;
+        printf("PASS: %s\n", name);
+    } else {
+        g_fail++;
+        fprintf(stderr, "FAIL: %s\n", name);
+    }
+}
+
+static void test_errno_and_constants(void) {
+    check(EPERM == 1 && ENOENT == 2 && ESRCH == 3 && EINTR == 4 &&
+          EIO == 5 && EBADF == 9 && ECHILD == 10 && EAGAIN == 11 &&
+          EWOULDBLOCK == 11 && ENOMEM == 12 && EACCES == 13 &&
+          EFAULT == 14 && EBUSY == 16 && EEXIST == 17 && ENOTDIR == 20 &&
+          EISDIR == 21 && EINVAL == 22 && EMFILE == 24 && EFBIG == 27 &&
+          ENOSPC == 28 && ESPIPE == 29 && EROFS == 30 && EPIPE == 32 &&
+          ERANGE == 34 && ENAMETOOLONG == 36 && ENOSYS == 38 &&
+          ENOTEMPTY == 39 && EOVERFLOW == 75 && EILSEQ == 84 &&
+          EOPNOTSUPP == 95 && ENOTSUP == 95 && ETIMEDOUT == 110 &&
+          ECONNREFUSED == 111,
+          "Linux/musl aarch64 errno values match");
+    check(POSIX_EPERM == EPERM && POSIX_ENOENT == ENOENT &&
+          POSIX_EAGAIN == EAGAIN && POSIX_EFAULT == EFAULT &&
+          POSIX_EINVAL == EINVAL && POSIX_ESPIPE == ESPIPE &&
+          POSIX_EOVERFLOW == EOVERFLOW && POSIX_ENOTSUP == ENOTSUP,
+          "unprefixed errno aliases match POSIX_ values");
+}
+
+static void test_constants(void) {
+    check(POSIX_CLOCK_REALTIME == 0 && POSIX_CLOCK_MONOTONIC == 1 &&
+          POSIX_CLOCK_MONOTONIC_RAW == 4 && POSIX_CLOCK_BOOTTIME == 7,
+          "clock ids match Linux AArch64/musl");
+    check(POSIX_SEEK_SET == 0 && POSIX_SEEK_CUR == 1 &&
+          POSIX_SEEK_END == 2 && POSIX_SEEK_DATA == 3 &&
+          POSIX_SEEK_HOLE == 4, "SEEK_* constants match Linux/musl");
+    check(POSIX_GRND_NONBLOCK == 1 && POSIX_GRND_RANDOM == 2 &&
+          POSIX_GRND_INSECURE == 4, "GRND_* constants match Linux");
+    check(POSIX_S_IFREG == 0100000u && POSIX_S_IFDIR == 0040000u &&
+          POSIX_S_IFCHR == 0020000u && POSIX_S_IFIFO == 0010000u &&
+          POSIX_S_IFSOCK == 0140000u && POSIX_S_IFMT == 0170000u,
+          "mode type bits match Linux AArch64");
+    check(POSIX_S_ISREG(POSIX_S_IFREG | 0644u) &&
+          !POSIX_S_ISREG(POSIX_S_IFDIR | 0755u) &&
+          POSIX_S_ISDIR(POSIX_S_IFDIR | 0755u) &&
+          POSIX_S_ISCHR(POSIX_S_IFCHR | 0600u) &&
+          POSIX_S_ISFIFO(POSIX_S_IFIFO | 0600u) &&
+          POSIX_S_ISSOCK(POSIX_S_IFSOCK | 0600u),
+          "S_IS* type predicates");
+}
+
+static void test_struct_layout(void) {
+    check(sizeof(posix_timespec_t) == 16, "timespec is 16 bytes");
+    check(sizeof(posix_stat_t) == 128, "posix_stat_t is 128 bytes");
+    check(offsetof(posix_stat_t, st_dev) == 0 &&
+          offsetof(posix_stat_t, st_ino) == 8 &&
+          offsetof(posix_stat_t, st_mode) == 16 &&
+          offsetof(posix_stat_t, st_nlink) == 20 &&
+          offsetof(posix_stat_t, st_uid) == 24 &&
+          offsetof(posix_stat_t, st_gid) == 28 &&
+          offsetof(posix_stat_t, st_rdev) == 32 &&
+          offsetof(posix_stat_t, __pad1) == 40 &&
+          offsetof(posix_stat_t, st_size) == 48 &&
+          offsetof(posix_stat_t, st_blksize) == 56 &&
+          offsetof(posix_stat_t, __pad2) == 60 &&
+          offsetof(posix_stat_t, st_blocks) == 64 &&
+          offsetof(posix_stat_t, st_atim) == 72 &&
+          offsetof(posix_stat_t, st_mtim) == 88 &&
+          offsetof(posix_stat_t, st_ctim) == 104 &&
+          offsetof(posix_stat_t, __unused4) == 120 &&
+          offsetof(posix_stat_t, __unused5) == 124,
+          "posix_stat_t field offsets match musl aarch64 stat");
+    check(sizeof(posix_utsname_t) == POSIX_UTS_LEN * 6 &&
+          sizeof(((posix_utsname_t *)0)->sysname) == POSIX_UTS_LEN &&
+          offsetof(posix_utsname_t, nodename) == 65 &&
+          offsetof(posix_utsname_t, release) == 130 &&
+          offsetof(posix_utsname_t, version) == 195 &&
+          offsetof(posix_utsname_t, machine) == 260 &&
+          offsetof(posix_utsname_t, domainname) == 325,
+          "posix_utsname_t is 6 x 65-byte fields");
+}
+
+static void test_clocks(void) {
+    check(posix_clock_supported(POSIX_CLOCK_REALTIME) &&
+          posix_clock_supported(POSIX_CLOCK_MONOTONIC) &&
+          posix_clock_supported(POSIX_CLOCK_MONOTONIC_RAW) &&
+          posix_clock_supported(POSIX_CLOCK_BOOTTIME),
+          "supported clock ids accepted");
+    check(!posix_clock_supported(-1) &&
+          !posix_clock_supported(99) &&
+          !posix_clock_supported(POSIX_CLOCK_PROCESS_CPUTIME_ID) &&
+          !posix_clock_supported(POSIX_CLOCK_THREAD_CPUTIME_ID),
+          "unsupported clock ids rejected");
+    check(posix_getrandom_flags_valid(0) &&
+          posix_getrandom_flags_valid(POSIX_GRND_NONBLOCK) &&
+          posix_getrandom_flags_valid(POSIX_GRND_RANDOM) &&
+          posix_getrandom_flags_valid(POSIX_GRND_INSECURE) &&
+          posix_getrandom_flags_valid(POSIX_GRND_ALL),
+          "valid getrandom flags accepted");
+    check(!posix_getrandom_flags_valid(0x8u) &&
+          !posix_getrandom_flags_valid(0xffffffffu) &&
+          !posix_getrandom_flags_valid(POSIX_GRND_ALL | 0x10u),
+          "unknown getrandom flag bits rejected");
+}
+
+static void test_timespec(void) {
+    posix_timespec_t ts = {1, 500000000};
+    check(posix_timespec_valid(&ts), "valid timespec accepted");
+    ts.tv_nsec = 1000000000;
+    check(!posix_timespec_valid(&ts), "timespec tv_nsec == 1e9 rejected");
+    ts.tv_nsec = -1;
+    check(!posix_timespec_valid(&ts), "negative tv_nsec rejected");
+    ts.tv_sec = -1;
+    ts.tv_nsec = 0;
+    check(!posix_timespec_valid(&ts), "negative tv_sec rejected");
+    check(!posix_timespec_valid(0), "NULL timespec rejected");
+
+    uint64_t ns = 0;
+    posix_timespec_t good = {1, 500000000};
+    check(posix_timespec_to_ns(&good, &ns) == 0 &&
+          ns == 1500000000ULL, "timespec to nanoseconds");
+    posix_timespec_t zero = {0, 0};
+    check(posix_timespec_to_ns(&zero, &ns) == 0 && ns == 0,
+          "zero timespec converts to 0 ns");
+    posix_timespec_t max_ok = {9223372036LL, 854775807LL};
+    check(posix_timespec_to_ns(&max_ok, &ns) == 0 &&
+          ns == (uint64_t)INT64_MAX,
+          "maximum representable timespec converts exactly");
+    posix_timespec_t too_big = {9223372037LL, 0};
+    check(posix_timespec_to_ns(&too_big, &ns) == -POSIX_EOVERFLOW,
+          "too-large timespec returns -EOVERFLOW");
+    check(posix_timespec_to_ns(&good, 0) == -POSIX_EINVAL,
+          "NULL timespec output rejected");
+
+    posix_timespec_t out;
+    posix_timespec_from_ns(1500000000ULL, &out);
+    check(out.tv_sec == 1 && out.tv_nsec == 500000000,
+          "nanoseconds to timespec");
+    posix_timespec_from_ns(999999999999ULL, &out);
+    check(out.tv_sec == 999 && out.tv_nsec == 999999999,
+          "large nanoseconds to timespec");
+
+    posix_timespec_from_ticks(0, 24000000, &out);
+    check(out.tv_sec == 0 && out.tv_nsec == 0, "zero ticks");
+    posix_timespec_from_ticks(12, 24000000, &out);
+    check(out.tv_sec == 0 && out.tv_nsec == 500, "tick to 500 ns");
+    posix_timespec_from_ticks(49200000ULL, 24000000, &out);
+    check(out.tv_sec == 2 && out.tv_nsec == 50000000,
+          "ticks to seconds + remainder nanoseconds");
+    posix_timespec_from_ticks(24000000ULL * 1000ULL, 0, &out);
+    check(out.tv_sec == 24000000000LL && out.tv_nsec == 0,
+          "zero frequency fallback does not divide by zero");
+    posix_timespec_from_ticks(1000000000ULL, 1000000000ULL, &out);
+    check(out.tv_sec == 1 && out.tv_nsec == 0,
+          "1 GHz counter one second");
+}
+
+static void test_seek(void) {
+    int64_t out = -1;
+    check(posix_seek_apply(0, 100, 0, POSIX_SEEK_SET, &out) == 0 &&
+          out == 0, "SEEK_SET 0");
+    check(posix_seek_apply(50, 100, 25, POSIX_SEEK_SET, &out) == 0 &&
+          out == 25, "SEEK_SET ignores current offset");
+    check(posix_seek_apply(50, 100, 10, POSIX_SEEK_CUR, &out) == 0 &&
+          out == 60, "SEEK_CUR positive");
+    check(posix_seek_apply(50, 100, -50, POSIX_SEEK_CUR, &out) == 0 &&
+          out == 0, "SEEK_CUR to start");
+    check(posix_seek_apply(50, 100, -51, POSIX_SEEK_CUR, &out) ==
+          -POSIX_EINVAL, "SEEK_CUR before start rejected");
+    check(posix_seek_apply(0, 100, 0, POSIX_SEEK_END, &out) == 0 &&
+          out == 100, "SEEK_END 0");
+    check(posix_seek_apply(0, 100, -100, POSIX_SEEK_END, &out) == 0 &&
+          out == 0, "SEEK_END to start");
+    check(posix_seek_apply(0, 100, -101, POSIX_SEEK_END, &out) ==
+          -POSIX_EINVAL, "SEEK_END before start rejected");
+    check(posix_seek_apply(10, 100, 1000, POSIX_SEEK_CUR, &out) == 0 &&
+          out == 1010, "seek past EOF allowed");
+    check(posix_seek_apply(0, 100, 0, POSIX_SEEK_DATA, &out) ==
+          -POSIX_EINVAL, "SEEK_DATA unsupported");
+    check(posix_seek_apply(0, 100, 0, POSIX_SEEK_HOLE, &out) ==
+          -POSIX_EINVAL, "SEEK_HOLE unsupported");
+    check(posix_seek_apply(0, 100, 0, 99, &out) == -POSIX_EINVAL,
+          "invalid whence rejected");
+    check(posix_seek_apply(0, 100, 0, POSIX_SEEK_SET, 0) ==
+          -POSIX_EINVAL, "NULL seek output rejected");
+    check(posix_seek_apply(UINT64_MAX, 100, 0, POSIX_SEEK_SET, &out) ==
+          -POSIX_EOVERFLOW, "current offset beyond off_t rejected");
+    check(posix_seek_apply((uint64_t)INT64_MAX, 100, 1, POSIX_SEEK_CUR,
+                           &out) == -POSIX_EOVERFLOW,
+          "positive lseek overflow rejected");
+    check(posix_seek_apply(0, 0, INT64_MIN, POSIX_SEEK_SET, &out) ==
+          -POSIX_EINVAL, "negative target rejected");
+    check(posix_seek_apply(0, 100, INT64_MIN, POSIX_SEEK_END, &out) ==
+          -POSIX_EINVAL, "INT64_MIN end offset rejected");
+}
+
+static void test_stat_helpers(void) {
+    posix_stat_t st;
+    memset(&st, 0xAA, sizeof(st));
+    posix_stat_set(&st, POSIX_DEV_BKFS, 7, POSIX_S_IFREG | 0640u, 1,
+                   1000, 1000, 1024);
+    check(st.st_dev == POSIX_DEV_BKFS && st.st_ino == 7 &&
+          st.st_mode == (POSIX_S_IFREG | 0640u) && st.st_nlink == 1 &&
+          st.st_uid == 1000 && st.st_gid == 1000 && st.st_size == 1024 &&
+          st.st_blksize == 512 && st.st_blocks == 2,
+          "posix_stat_set fills basic fields");
+    check(st.__pad1 == 0 && st.__pad2 == 0 && st.__unused4 == 0 &&
+          st.__unused5 == 0 && st.st_rdev == 0,
+          "posix_stat_set clears padding");
+    posix_stat_set(&st, POSIX_DEV_INITRD, 1, POSIX_S_IFREG | 0444u, 1,
+                   0, 0, 0);
+    check(st.st_size == 0 && st.st_blocks == 0,
+          "zero-size stat has zero blocks");
+    posix_stat_set(&st, POSIX_DEV_INITRD, 1, POSIX_S_IFREG | 0444u, 1,
+                   0, 0, 1);
+    check(st.st_blocks == 1, "one byte occupies one 512-byte block");
+    posix_stat_set(&st, POSIX_DEV_INITRD, 1, POSIX_S_IFREG | 0444u, 1,
+                   0, 0, 512);
+    check(st.st_blocks == 1, "exact block boundary");
+    posix_stat_set(&st, POSIX_DEV_INITRD, 1, POSIX_S_IFREG | 0444u, 1,
+                   0, 0, 513);
+    check(st.st_blocks == 2, "block rounding up");
+
+    posix_stat_set_time(&st, 1700000000, 123456789);
+    check(st.st_atim.tv_sec == 1700000000 &&
+          st.st_atim.tv_nsec == 123456789 &&
+          st.st_mtim.tv_sec == 1700000000 &&
+          st.st_mtim.tv_nsec == 123456789 &&
+          st.st_ctim.tv_sec == 1700000000 &&
+          st.st_ctim.tv_nsec == 123456789,
+          "posix_stat_set_time fills atime/mtime/ctime");
+
+    posix_stat_set(0, POSIX_DEV_BKFS, 1, 0, 1, 0, 0, 0);
+    posix_stat_set_time(0, 0, 0);
+    check(1, "NULL stat helpers are safe no-ops");
+}
+
+int main(void) {
+    test_errno_and_constants();
+    test_constants();
+    test_struct_layout();
+    test_clocks();
+    test_timespec();
+    test_seek();
+    test_stat_helpers();
+    printf("POSIX_ABI_TEST_PASS=%d FAIL=%d\n", g_pass, g_fail);
+    if (g_fail == 0) {
+        printf("POSIX_ABI_TEST_OK\n");
+        return 0;
+    }
+    printf("POSIX_ABI_TEST_FAIL\n");
+    return 1;
+}

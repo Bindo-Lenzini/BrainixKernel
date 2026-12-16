@@ -17,6 +17,10 @@ uint64_t sched_wait_generation(void);
 uint64_t sched_block_retry_gen(uint64_t sp, uint64_t generation);
 uint64_t sched_yield_from_frame(uint64_t sp);
 uint64_t sched_block_retry(uint64_t sp);
+// Wake only TASK_BLOCKED tasks whose nanosleep deadline (monotonic ns) has
+// elapsed. Does not bump the global wake generation (other blocked waiters
+// stay asleep). Returns 1 if at least one task became READY.
+int sched_wake_sleepers(uint64_t now_ns);
 task_t *sched_current(void);
 task_t *sched_first(void);
 void jump_to_frame(uint64_t sp) __attribute__((noreturn));

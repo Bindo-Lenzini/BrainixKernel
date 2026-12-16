@@ -4,6 +4,9 @@
 
 #include <stdint.h>
 
+// Seconds since the Unix epoch from the PL031 data register.
+uint64_t rtc_epoch_seconds(void);
+
 // Заполняет дату и время (Unix epoch + сдвиг в часах).
 void rtc_get(int tz_offset_hours,
              int *y, int *mo, int *d,

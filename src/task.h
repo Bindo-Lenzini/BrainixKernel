@@ -99,6 +99,9 @@ typedef struct task {
     // it registered as a device driver (incremented by the kernel IRQ path,
     // read by SYS_DEV_IRQ_COUNT). Non-zero only for a registered driver task.
     volatile uint64_t dev_irq_count;
+    // Monotonic deadline (ns) for a blocked nanosleep, 0 when not sleeping.
+    // The timer IRQ wakes only sleepers whose deadline has passed.
+    uint64_t      sleep_deadline_ns;
     task_fd_t     fds[TASK_MAX_FDS];
     struct cred  *cred;
     // Full SIMD/FP context (V0-V31 + FPCR + FPSR), FP_STATE_WORDS words. Only

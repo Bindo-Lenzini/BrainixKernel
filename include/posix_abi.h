@@ -1,0 +1,387 @@
+// BrainixKernel — posix_abi.h
+// Linux/musl AArch64-compatible POSIX ABI definitions and pure helpers shared
+// by the kernel, the user runtime, and host tests (Roadmap 2.0 item 3).
+#ifndef BRAINIX_POSIX_ABI_H
+#define BRAINIX_POSIX_ABI_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+// ---------------------------------------------------------------------------
+// errno (asm-generic / Linux AArch64 / musl values)
+// ---------------------------------------------------------------------------
+#define POSIX_EPERM           1
+#define POSIX_ENOENT          2
+#define POSIX_ESRCH           3
+#define POSIX_EINTR           4
+#define POSIX_EIO             5
+#define POSIX_ENXIO           6
+#define POSIX_E2BIG           7
+#define POSIX_ENOEXEC         8
+#define POSIX_EBADF           9
+#define POSIX_ECHILD          10
+#define POSIX_EAGAIN          11
+#define POSIX_ENOMEM          12
+#define POSIX_EACCES          13
+#define POSIX_EFAULT          14
+#define POSIX_ENOTBLK         15
+#define POSIX_EBUSY           16
+#define POSIX_EEXIST          17
+#define POSIX_EXDEV           18
+#define POSIX_ENODEV          19
+#define POSIX_ENOTDIR         20
+#define POSIX_EISDIR          21
+#define POSIX_EINVAL          22
+#define POSIX_ENFILE          23
+#define POSIX_EMFILE          24
+#define POSIX_ENOTTY          25
+#define POSIX_ETXTBSY         26
+#define POSIX_EFBIG           27
+#define POSIX_ENOSPC          28
+#define POSIX_ESPIPE          29
+#define POSIX_EROFS           30
+#define POSIX_EMLINK          31
+#define POSIX_EPIPE           32
+#define POSIX_EDOM            33
+#define POSIX_ERANGE          34
+#define POSIX_EDEADLK         35
+#define POSIX_ENAMETOOLONG    36
+#define POSIX_ENOLCK          37
+#define POSIX_ENOSYS          38
+#define POSIX_ENOTEMPTY       39
+#define POSIX_ELOOP           40
+#define POSIX_ENOMSG          42
+#define POSIX_EIDRM           43
+#define POSIX_EOVERFLOW       75
+#define POSIX_EILSEQ          84
+#define POSIX_EOPNOTSUPP      95
+#define POSIX_ENOTSUP         95
+#define POSIX_ETIMEDOUT       110
+#define POSIX_ECONNREFUSED    111
+
+#ifndef BRAINIX_POSIX_ABI_NO_STD_ERRNO
+#define EPERM           POSIX_EPERM
+#define ENOENT          POSIX_ENOENT
+#define ESRCH           POSIX_ESRCH
+#define EINTR           POSIX_EINTR
+#define EIO             POSIX_EIO
+#define ENXIO           POSIX_ENXIO
+#define E2BIG           POSIX_E2BIG
+#define ENOEXEC         POSIX_ENOEXEC
+#define EBADF           POSIX_EBADF
+#define ECHILD          POSIX_ECHILD
+#define EAGAIN          POSIX_EAGAIN
+#define EWOULDBLOCK     POSIX_EAGAIN
+#define ENOMEM          POSIX_ENOMEM
+#define EACCES          POSIX_EACCES
+#define EFAULT          POSIX_EFAULT
+#define ENOTBLK         POSIX_ENOTBLK
+#define EBUSY           POSIX_EBUSY
+#define EEXIST          POSIX_EEXIST
+#define EXDEV           POSIX_EXDEV
+#define ENODEV          POSIX_ENODEV
+#define ENOTDIR         POSIX_ENOTDIR
+#define EISDIR          POSIX_EISDIR
+#define EINVAL          POSIX_EINVAL
+#define ENFILE          POSIX_ENFILE
+#define EMFILE          POSIX_EMFILE
+#define ENOTTY          POSIX_ENOTTY
+#define ETXTBSY         POSIX_ETXTBSY
+#define EFBIG           POSIX_EFBIG
+#define ENOSPC          POSIX_ENOSPC
+#define ESPIPE          POSIX_ESPIPE
+#define EROFS           POSIX_EROFS
+#define EMLINK          POSIX_EMLINK
+#define EPIPE           POSIX_EPIPE
+#define EDOM            POSIX_EDOM
+#define ERANGE          POSIX_ERANGE
+#define EDEADLK         POSIX_EDEADLK
+#define EDEADLOCK       POSIX_EDEADLK
+#define ENAMETOOLONG    POSIX_ENAMETOOLONG
+#define ENOLCK          POSIX_ENOLCK
+#define ENOSYS          POSIX_ENOSYS
+#define ENOTEMPTY       POSIX_ENOTEMPTY
+#define ELOOP           POSIX_ELOOP
+#define ENOMSG          POSIX_ENOMSG
+#define EIDRM           POSIX_EIDRM
+#define EOVERFLOW       POSIX_EOVERFLOW
+#define EILSEQ          POSIX_EILSEQ
+#define EOPNOTSUPP      POSIX_EOPNOTSUPP
+#define ENOTSUP         POSIX_ENOTSUP
+#define ETIMEDOUT       POSIX_ETIMEDOUT
+#define ECONNREFUSED    POSIX_ECONNREFUSED
+#endif
+
+// ---------------------------------------------------------------------------
+// Basic POSIX types (AArch64 LP64)
+// ---------------------------------------------------------------------------
+typedef int64_t  posix_time_t;
+typedef uint64_t posix_dev_t;
+typedef uint64_t posix_ino_t;
+typedef uint32_t posix_mode_t;
+typedef uint32_t posix_nlink_t;
+typedef uint32_t posix_uid_t;
+typedef uint32_t posix_gid_t;
+typedef int64_t  posix_off_t;
+typedef int64_t  posix_blkcnt_t;
+typedef int32_t  posix_blksize_t;
+typedef int32_t  posix_pid_t;
+
+typedef struct {
+    posix_time_t tv_sec;
+    int64_t      tv_nsec;
+} posix_timespec_t;
+
+// Linux/asm-generic AArch64 `struct stat` layout (128 bytes). Field offsets
+// match musl's aarch64 userspace stat so a musl syscall shim can pass this
+// structure straight through.
+typedef struct {
+    uint64_t          st_dev;
+    uint64_t          st_ino;
+    uint32_t          st_mode;
+    uint32_t          st_nlink;
+    uint32_t          st_uid;
+    uint32_t          st_gid;
+    uint64_t          st_rdev;
+    uint64_t          __pad1;
+    int64_t           st_size;
+    int32_t           st_blksize;
+    int32_t           __pad2;
+    int64_t           st_blocks;
+    posix_timespec_t  st_atim;
+    posix_timespec_t  st_mtim;
+    posix_timespec_t  st_ctim;
+    uint32_t          __unused4;
+    uint32_t          __unused5;
+} posix_stat_t;
+
+#define POSIX_UTS_LEN 65
+typedef struct {
+    char sysname[POSIX_UTS_LEN];
+    char nodename[POSIX_UTS_LEN];
+    char release[POSIX_UTS_LEN];
+    char version[POSIX_UTS_LEN];
+    char machine[POSIX_UTS_LEN];
+    char domainname[POSIX_UTS_LEN];
+} posix_utsname_t;
+
+// ---------------------------------------------------------------------------
+// File mode bits (Linux/AArch64)
+// ---------------------------------------------------------------------------
+#define POSIX_S_IFMT    0170000u
+#define POSIX_S_IFSOCK  0140000u
+#define POSIX_S_IFLNK   0120000u
+#define POSIX_S_IFREG   0100000u
+#define POSIX_S_IFBLK   0060000u
+#define POSIX_S_IFDIR   0040000u
+#define POSIX_S_IFCHR   0020000u
+#define POSIX_S_IFIFO   0010000u
+#define POSIX_S_ISUID   04000u
+#define POSIX_S_ISGID   02000u
+#define POSIX_S_ISVTX   01000u
+#define POSIX_S_IRWXU   00700u
+#define POSIX_S_IRWXG   00070u
+#define POSIX_S_IRWXO   00007u
+
+#define POSIX_S_ISREG(m)  (((m) & POSIX_S_IFMT) == POSIX_S_IFREG)
+#define POSIX_S_ISDIR(m)  (((m) & POSIX_S_IFMT) == POSIX_S_IFDIR)
+#define POSIX_S_ISCHR(m)  (((m) & POSIX_S_IFMT) == POSIX_S_IFCHR)
+#define POSIX_S_ISFIFO(m) (((m) & POSIX_S_IFMT) == POSIX_S_IFIFO)
+#define POSIX_S_ISSOCK(m) (((m) & POSIX_S_IFMT) == POSIX_S_IFSOCK)
+
+// Small internal device ids reported in st_dev (no Linux dev_t major/minor
+// encoding is promised by this simple kernel).
+#define POSIX_DEV_BKFS     1u
+#define POSIX_DEV_INITRD   2u
+#define POSIX_DEV_CONSOLE  3u
+#define POSIX_DEV_PIPE     4u
+#define POSIX_DEV_SOCKET   5u
+#define POSIX_DEV_IPC      6u
+
+// ---------------------------------------------------------------------------
+// Clocks, lseek, getrandom
+// ---------------------------------------------------------------------------
+#define POSIX_CLOCK_REALTIME            0
+#define POSIX_CLOCK_MONOTONIC           1
+#define POSIX_CLOCK_PROCESS_CPUTIME_ID  2
+#define POSIX_CLOCK_THREAD_CPUTIME_ID   3
+#define POSIX_CLOCK_MONOTONIC_RAW       4
+#define POSIX_CLOCK_REALTIME_COARSE     5
+#define POSIX_CLOCK_MONOTONIC_COARSE    6
+#define POSIX_CLOCK_BOOTTIME            7
+#define POSIX_CLOCK_REALTIME_ALARM      8
+#define POSIX_CLOCK_BOOTTIME_ALARM      9
+#define POSIX_TIMER_ABSTIME             1
+
+#define POSIX_SEEK_SET  0
+#define POSIX_SEEK_CUR  1
+#define POSIX_SEEK_END  2
+#define POSIX_SEEK_DATA 3
+#define POSIX_SEEK_HOLE 4
+
+#define POSIX_GRND_NONBLOCK 0x0001u
+#define POSIX_GRND_RANDOM   0x0002u
+#define POSIX_GRND_INSECURE 0x0004u
+#define POSIX_GRND_ALL      (POSIX_GRND_NONBLOCK | POSIX_GRND_RANDOM | \
+                             POSIX_GRND_INSECURE)
+
+// Standard unprefixed POSIX/musl names (safe against already-included system
+// headers: the values are identical on Linux/musl).
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME            POSIX_CLOCK_REALTIME
+#define CLOCK_MONOTONIC           POSIX_CLOCK_MONOTONIC
+#define CLOCK_PROCESS_CPUTIME_ID  POSIX_CLOCK_PROCESS_CPUTIME_ID
+#define CLOCK_THREAD_CPUTIME_ID   POSIX_CLOCK_THREAD_CPUTIME_ID
+#define CLOCK_MONOTONIC_RAW       POSIX_CLOCK_MONOTONIC_RAW
+#endif
+#ifndef SEEK_SET
+#define SEEK_SET  POSIX_SEEK_SET
+#define SEEK_CUR  POSIX_SEEK_CUR
+#define SEEK_END  POSIX_SEEK_END
+#define SEEK_DATA POSIX_SEEK_DATA
+#define SEEK_HOLE POSIX_SEEK_HOLE
+#endif
+#ifndef S_IFMT
+#define S_IFMT   POSIX_S_IFMT
+#define S_IFSOCK POSIX_S_IFSOCK
+#define S_IFLNK  POSIX_S_IFLNK
+#define S_IFREG  POSIX_S_IFREG
+#define S_IFBLK  POSIX_S_IFBLK
+#define S_IFDIR  POSIX_S_IFDIR
+#define S_IFCHR  POSIX_S_IFCHR
+#define S_IFIFO  POSIX_S_IFIFO
+#define S_ISUID  POSIX_S_ISUID
+#define S_ISGID  POSIX_S_ISGID
+#define S_ISVTX  POSIX_S_ISVTX
+#define S_IRWXU  POSIX_S_IRWXU
+#define S_IRWXG  POSIX_S_IRWXG
+#define S_IRWXO  POSIX_S_IRWXO
+#define S_ISREG(m)  POSIX_S_ISREG(m)
+#define S_ISDIR(m)  POSIX_S_ISDIR(m)
+#define S_ISCHR(m)  POSIX_S_ISCHR(m)
+#define S_ISFIFO(m) POSIX_S_ISFIFO(m)
+#define S_ISSOCK(m) POSIX_S_ISSOCK(m)
+#endif
+#ifndef GRND_NONBLOCK
+#define GRND_NONBLOCK POSIX_GRND_NONBLOCK
+#define GRND_RANDOM   POSIX_GRND_RANDOM
+#define GRND_INSECURE POSIX_GRND_INSECURE
+#endif
+
+// ---------------------------------------------------------------------------
+// Pure helpers (host-testable)
+// ---------------------------------------------------------------------------
+static inline int posix_clock_supported(int clock_id) {
+    return clock_id == POSIX_CLOCK_REALTIME ||
+           clock_id == POSIX_CLOCK_MONOTONIC ||
+           clock_id == POSIX_CLOCK_MONOTONIC_RAW ||
+           clock_id == POSIX_CLOCK_BOOTTIME;
+}
+
+static inline int posix_timespec_valid(const posix_timespec_t *ts) {
+    if (!ts) return 0;
+    return ts->tv_sec >= 0 && ts->tv_nsec >= 0 &&
+           ts->tv_nsec < 1000000000LL;
+}
+
+static inline int posix_timespec_to_ns(const posix_timespec_t *ts,
+                                       uint64_t *out_ns) {
+    if (!posix_timespec_valid(ts) || !out_ns) return -POSIX_EINVAL;
+    if ((uint64_t)ts->tv_sec > (uint64_t)(INT64_MAX / 1000000000LL))
+        return -POSIX_EOVERFLOW;
+    uint64_t sec_ns = (uint64_t)ts->tv_sec * 1000000000ULL;
+    if (sec_ns > (uint64_t)INT64_MAX - (uint64_t)ts->tv_nsec)
+        return -POSIX_EOVERFLOW;
+    *out_ns = sec_ns + (uint64_t)ts->tv_nsec;
+    return 0;
+}
+
+static inline void posix_timespec_from_ns(uint64_t ns,
+                                          posix_timespec_t *out) {
+    if (!out) return;
+    out->tv_sec = (posix_time_t)(ns / 1000000000ULL);
+    out->tv_nsec = (int64_t)(ns % 1000000000ULL);
+}
+
+static inline void posix_timespec_from_ticks(uint64_t ticks, uint64_t freq,
+                                             posix_timespec_t *out) {
+    if (!out) return;
+    if (freq == 0) freq = 1;
+    // Keep rem*1e9 inside uint64 for sane hardware counter frequencies; the
+    // clamp only affects synthetic test frequencies above 1 GHz.
+    if (freq > 1000000000ULL) freq = 1000000000ULL;
+    uint64_t sec = ticks / freq;
+    uint64_t rem = ticks % freq;
+    out->tv_sec = (posix_time_t)sec;
+    out->tv_nsec = (int64_t)((rem * 1000000000ULL) / freq);
+}
+
+// Resolve a POSIX lseek() target from a non-negative current offset, file
+// size, signed offset and whence. Returns 0 on success and stores the new
+// non-negative offset, or a negative POSIX errno on failure.
+static inline int posix_seek_apply(uint64_t current, int64_t size,
+                                   int64_t offset, int whence,
+                                   int64_t *out_offset) {
+    if (!out_offset) return -POSIX_EINVAL;
+    if (current > (uint64_t)INT64_MAX) return -POSIX_EOVERFLOW;
+
+    int64_t base;
+    if (whence == POSIX_SEEK_SET) {
+        base = 0;
+    } else if (whence == POSIX_SEEK_CUR) {
+        base = (int64_t)current;
+    } else if (whence == POSIX_SEEK_END) {
+        base = size;
+    } else {
+        return -POSIX_EINVAL;
+    }
+
+    if (offset > 0 && base > INT64_MAX - offset)
+        return -POSIX_EOVERFLOW;
+    if (offset < 0 && base < INT64_MIN - offset)
+        return -POSIX_EOVERFLOW;
+    int64_t result = base + offset;
+    if (result < 0) return -POSIX_EINVAL;
+    *out_offset = result;
+    return 0;
+}
+
+static inline void posix_stat_clear(posix_stat_t *st) {
+    if (!st) return;
+    uint8_t *bytes = (uint8_t *)st;
+    for (size_t i = 0; i < sizeof(*st); i++) bytes[i] = 0;
+}
+
+static inline void posix_stat_set(posix_stat_t *st, uint64_t dev,
+                                  uint64_t ino, uint32_t mode,
+                                  uint32_t nlink, uint32_t uid, uint32_t gid,
+                                  int64_t size) {
+    if (!st) return;
+    posix_stat_clear(st);
+    st->st_dev = dev;
+    st->st_ino = ino;
+    st->st_mode = mode;
+    st->st_nlink = nlink;
+    st->st_uid = uid;
+    st->st_gid = gid;
+    st->st_size = size;
+    st->st_blksize = 512;
+    st->st_blocks = size > 0 ? (size + 511) / 512 : 0;
+}
+
+static inline void posix_stat_set_time(posix_stat_t *st, posix_time_t sec,
+                                       int64_t nsec) {
+    if (!st) return;
+    st->st_atim.tv_sec = sec;
+    st->st_atim.tv_nsec = nsec;
+    st->st_mtim.tv_sec = sec;
+    st->st_mtim.tv_nsec = nsec;
+    st->st_ctim.tv_sec = sec;
+    st->st_ctim.tv_nsec = nsec;
+}
+
+static inline int posix_getrandom_flags_valid(unsigned int flags) {
+    return (flags & ~POSIX_GRND_ALL) == 0;
+}
+
+#endif

@@ -25,6 +25,253 @@ static int exec_rejects_bad_argv(char *const *argv) {
     return status == 42;
 }
 
+// Roadmap 2.0 item 3: POSIX/musl ABI foundation. Exercises the new syscalls
+// (getpid/getppid, uname, clock_gettime/res, getrandom, nanosleep), stat/fstat
+// and lseek over both the VFS proxy (initrd + BKFS backend) and direct paths,
+// plus the -errno -> -1/errno wrapper translation in user/posix.c.
+static int run_posix_tests(void) {
+    int failures = 0;
+
+    posix_pid_t self = getpid();
+    posix_pid_t parent = getppid();
+    int pid_ok = self > 0 && parent > 0 && self != parent;
+    int child = fork();
+    if (child == 0) {
+        int ok = getpid() > 0 && getpid() != self && getppid() == self;
+        exit(ok ? 0 : 1);
+    }
+    if (child > 0) {
+        int status = IPC_EAGAIN;
+        while (status == IPC_EAGAIN) {
+            status = wait(child);
+            if (status == IPC_EAGAIN) yield();
+        }
+        if (status != 0) pid_ok = 0;
+    } else {
+        pid_ok = 0;
+    }
+    if (pid_ok) {
+        puts("[posix] getpid/getppid match process tree");
+    } else {
+        puts("[posix] getpid/getppid failed");
+        failures++;
+    }
+
+    posix_utsname_t uts;
+    memset(&uts, 0, sizeof(uts));
+    errno = 0;
+    if (uname(&uts) == 0 &&
+        strcmp(uts.sysname, "Brainix") == 0 &&
+        strcmp(uts.release, "0.4") == 0 &&
+        strcmp(uts.machine, "aarch64") == 0 &&
+        uname((posix_utsname_t *)(uintptr_t)0x20000000ULL) == -1 &&
+        errno == EFAULT) {
+        puts("[posix] uname reports Brainix/aarch64 and rejects bad pointers");
+    } else {
+        puts("[posix] uname or EFAULT mapping failed");
+        failures++;
+    }
+
+    posix_timespec_t realtime;
+    posix_timespec_t mono_before;
+    posix_timespec_t mono_after;
+    posix_timespec_t res;
+    errno = 0;
+    int clock_bad = clock_gettime(99, &realtime);
+    int clock_bad_errno = errno;
+    errno = 0;
+    int clock_bad_clock = clock_getres(99, &res);
+    int clock_res_errno = errno;
+    if (clock_gettime(CLOCK_REALTIME, &realtime) == 0 &&
+        realtime.tv_sec > 1000000000LL &&
+        realtime.tv_nsec >= 0 && realtime.tv_nsec < 1000000000LL &&
+        clock_gettime(CLOCK_MONOTONIC, &mono_before) == 0 &&
+        mono_before.tv_nsec >= 0 && mono_before.tv_nsec < 1000000000LL &&
+        clock_getres(CLOCK_MONOTONIC, &res) == 0 &&
+        res.tv_sec == 0 && res.tv_nsec > 0 &&
+        res.tv_nsec <= 1000000000LL &&
+        clock_getres(CLOCK_REALTIME, 0) == 0 &&
+        clock_bad == -1 && clock_bad_errno == EINVAL &&
+        clock_bad_clock == -1 && clock_res_errno == EINVAL) {
+        puts("[posix] clock_gettime/clock_getres report real time and monotonic");
+    } else {
+        puts("[posix] clock_gettime/clock_getres failed");
+        failures++;
+    }
+
+    unsigned char random_a[32];
+    unsigned char random_b[32];
+    memset(random_a, 0, sizeof(random_a));
+    memset(random_b, 0, sizeof(random_b));
+    int nonzero = 0;
+    long got_a = getrandom(random_a, sizeof(random_a), 0);
+    long got_b = getrandom(random_b, sizeof(random_b),
+                           GRND_NONBLOCK);
+    if (got_a == (long)sizeof(random_a) &&
+        got_b == (long)sizeof(random_b)) {
+        for (unsigned long i = 0; i < sizeof(random_a); i++) {
+            if (random_a[i] != 0) nonzero = 1;
+        }
+    }
+    errno = 0;
+    int bad_flags = getrandom(random_a, 4, 0x8u);
+    int bad_flags_errno = errno;
+    errno = 0;
+    int bad_ptr = getrandom(0, 4, 0);
+    int bad_ptr_errno = errno;
+    if (got_a == (long)sizeof(random_a) &&
+        got_b == (long)sizeof(random_b) && nonzero &&
+        memcmp(random_a, random_b, sizeof(random_a)) != 0 &&
+        getrandom(random_a, 0, 0) == 0 &&
+        bad_flags == -1 && bad_flags_errno == EINVAL &&
+        bad_ptr == -1 && bad_ptr_errno == EFAULT) {
+        puts("[posix] getrandom returns fresh bytes and validates flags/ptr");
+    } else {
+        puts("[posix] getrandom failed");
+        failures++;
+    }
+
+    posix_timespec_t sleep_req = {0, 30000000LL};
+    errno = 0;
+    int sleep_ret = nanosleep(&sleep_req, 0);
+    int sleep_errno = errno;
+    int mono_ok = clock_gettime(CLOCK_MONOTONIC, &mono_after) == 0;
+    long long elapsed_ns = 0;
+    if (mono_ok) {
+        elapsed_ns = (mono_after.tv_sec - mono_before.tv_sec) * 1000000000LL +
+                     (mono_after.tv_nsec - mono_before.tv_nsec);
+    }
+    posix_timespec_t bad_ts = {0, 1000000000LL};
+    posix_timespec_t zero_ts = {0, 0};
+    errno = 0;
+    int bad_sleep = nanosleep(&bad_ts, 0);
+    int bad_sleep_errno = errno;
+    errno = 0;
+    int null_sleep = nanosleep(0, 0);
+    int null_sleep_errno = errno;
+    if (sleep_ret == 0 && sleep_errno == 0 && mono_ok &&
+        elapsed_ns >= 25000000LL && elapsed_ns < 2000000000LL &&
+        nanosleep(&zero_ts, 0) == 0 &&
+        bad_sleep == -1 && bad_sleep_errno == EINVAL &&
+        null_sleep == -1 && null_sleep_errno == EFAULT) {
+        puts("[posix] nanosleep advances CLOCK_MONOTONIC and validates input");
+    } else {
+        puts("[posix] nanosleep failed");
+        failures++;
+    }
+
+    posix_stat_t st;
+    memset(&st, 0, sizeof(st));
+    char long_path[160];
+    memset(long_path, 'a', sizeof(long_path) - 1);
+    long_path[sizeof(long_path) - 1] = 0;
+    errno = 0;
+    int missing_stat = stat("no-such-posix-file", &st);
+    int missing_errno = errno;
+    errno = 0;
+    int long_stat = stat(long_path, &st);
+    int long_errno = errno;
+    errno = 0;
+    int null_stat = stat(0, &st);
+    int null_stat_errno = errno;
+    if (stat("hello.txt", &st) == 0 &&
+        S_ISREG(st.st_mode) && st.st_size == 55 && st.st_nlink == 1 &&
+        (st.st_mode & 0444u) == 0444u &&
+        missing_stat == -1 && missing_errno == ENOENT &&
+        long_stat == -1 && long_errno == ENAMETOOLONG &&
+        null_stat == -1 && null_stat_errno == EFAULT) {
+        puts("[posix] stat resolves initrd metadata and maps errors");
+    } else {
+        puts("[posix] stat failed");
+        failures++;
+    }
+
+    int initrd_fd = open("hello.txt", O_RDONLY);
+    char hello[14];
+    memset(hello, 0, sizeof(hello));
+    int lseek_ok = initrd_fd >= 0 &&
+        fstat(initrd_fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size == 55 &&
+        lseek(initrd_fd, 0, SEEK_END) == 55 &&
+        lseek(initrd_fd, 0, SEEK_SET) == 0 &&
+        read(initrd_fd, hello, 5) == 5 &&
+        lseek(initrd_fd, 7, SEEK_SET) == 7 &&
+        read(initrd_fd, hello, 5) == 5 &&
+        memcmp(hello, "world", 5) == 0 &&
+        lseek(initrd_fd, 2, SEEK_CUR) == 14 &&
+        lseek(initrd_fd, 0, SEEK_SET) == 0 &&
+        read(initrd_fd, hello, 13) == 13 &&
+        memcmp(hello, "Hello, world!", 13) == 0;
+    errno = 0;
+    int neg_seek = initrd_fd >= 0 ? lseek(initrd_fd, -1, SEEK_SET) : 0;
+    int neg_seek_errno = errno;
+    errno = 0;
+    int bad_whence = initrd_fd >= 0 ? lseek(initrd_fd, 0, 99) : 0;
+    int bad_whence_errno = errno;
+    errno = 0;
+    int bad_fd = fstat(100, &st);
+    int bad_fd_errno = errno;
+    if (initrd_fd >= 0) close(initrd_fd);
+    if (lseek_ok && neg_seek == -1 && neg_seek_errno == EINVAL &&
+        bad_whence == -1 && bad_whence_errno == EINVAL &&
+        bad_fd == -1 && bad_fd_errno == EBADF) {
+        puts("[posix] VFS proxy lseek/fstat work on initrd descriptors");
+    } else {
+        puts("[posix] VFS proxy lseek/fstat on initrd failed");
+        failures++;
+    }
+
+    int pipe_fds[2];
+    int pipe_ok = 0;
+    if (pipe(pipe_fds) == 0) {
+        char byte = 1;
+        errno = 0;
+        int pipe_seek = lseek(pipe_fds[0], 0, SEEK_SET);
+        int pipe_seek_errno = errno;
+        pipe_ok = pipe_seek == -1 && pipe_seek_errno == ESPIPE &&
+                  fstat(pipe_fds[0], &st) == 0 &&
+                  S_ISFIFO(st.st_mode) &&
+                  write(pipe_fds[1], &byte, 1) == 1;
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+    }
+    if (pipe_ok) {
+        puts("[posix] lseek on a pipe returns ESPIPE and fstat reports FIFO");
+    } else {
+        puts("[posix] pipe lseek/fstat failed");
+        failures++;
+    }
+
+    int bkfs_fd = open("posix-abi-test.tmp", O_CREAT | O_RDWR);
+    int bkfs_ok = 0;
+    if (bkfs_fd >= 0) {
+        char payload[6] = {'a', 'b', 'c', 'd', 'e', 'f'};
+        char readback[6];
+        memset(readback, 0, sizeof(readback));
+        int wrote = write(bkfs_fd, payload, sizeof(payload));
+        if (wrote == (int)sizeof(payload) &&
+            fstat(bkfs_fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size == 6 && st.st_uid == getuid() &&
+            lseek(bkfs_fd, 2, SEEK_SET) == 2 &&
+            read(bkfs_fd, readback, 1) == 1 && readback[0] == 'c' &&
+            lseek(bkfs_fd, -1, SEEK_END) == 5 &&
+            read(bkfs_fd, readback, 1) == 1 && readback[0] == 'f') {
+            bkfs_ok = 1;
+        }
+        close(bkfs_fd);
+    }
+    if (bkfs_ok && stat("posix-abi-test.tmp", &st) == 0 &&
+        S_ISREG(st.st_mode) && st.st_size == 6 &&
+        st.st_uid == getuid()) {
+        puts("[posix] BKFS stat/fstat/lseek preserve file metadata and offsets");
+    } else {
+        puts("[posix] BKFS stat/fstat/lseek failed");
+        failures++;
+    }
+
+    return failures;
+}
+
 static int console_stdio_requires_capability(void) {
     int child = fork();
     if (child == 0) {
@@ -75,6 +322,8 @@ int main(int argc, char **argv) {
         puts("[cred] unexpected user identity");
         failures++;
     }
+
+    failures += run_posix_tests();
 
     if (console_stdio_requires_capability()) {
         puts("[console] stdin/stdout require the inherited IPC capability");

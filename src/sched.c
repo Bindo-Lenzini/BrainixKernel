@@ -461,6 +461,28 @@ uint64_t sched_block_retry_gen(uint64_t sp, uint64_t generation) {
     return next_sp;
 }
 
+int sched_wake_sleepers(uint64_t now_ns) {
+    int woke = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (p->state == TASK_BLOCKED && p->sleep_deadline_ns != 0 &&
+                now_ns >= p->sleep_deadline_ns) {
+                p->state = TASK_READY;
+                woke = 1;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    if (woke) smp_reschedule_others();
+#endif
+    return woke;
+}
+
 int sched_wake_blocked(void) {
     int woke = 0;
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);

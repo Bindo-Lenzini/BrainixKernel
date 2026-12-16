@@ -1,4 +1,5 @@
 #include "vfs.h"
+#include "libc.h"
 
 #define VFS_MAX_OPEN_FILES 6
 
@@ -123,6 +124,34 @@ static void handle_file_request(vfs_open_file_t *file) {
                    VFS_IO_HEADER_SIZE + request.length) {
         reply.result = (int32_t)write_backend(file->file_fd, request.data,
                                               request.length);
+    } else if (request.operation == VFS_OP_SEEK &&
+               request.length == sizeof(vfs_seek_request_data_t) &&
+               (uint32_t)received ==
+                   VFS_IO_HEADER_SIZE + request.length) {
+        vfs_seek_request_data_t seek;
+        memcpy(&seek, request.data, sizeof(seek));
+        long result = __bk_lseek(file->file_fd, (long)seek.offset,
+                                 (int)seek.whence);
+        if (result < 0) {
+            reply.result = (int32_t)result;
+        } else {
+            int64_t new_offset = (int64_t)result;
+            reply.result = 0;
+            reply.length = sizeof(new_offset);
+            memcpy(reply.data, &new_offset, sizeof(new_offset));
+        }
+    } else if (request.operation == VFS_OP_FSTAT &&
+               request.length == 0 &&
+               (uint32_t)received == VFS_IO_HEADER_SIZE) {
+        posix_stat_t st;
+        long result = __bk_fstat(file->file_fd, &st);
+        if (result < 0) {
+            reply.result = (int32_t)result;
+        } else {
+            reply.result = 0;
+            reply.length = sizeof(st);
+            memcpy(reply.data, &st, sizeof(st));
+        }
     }
 
     long reply_size = VFS_IO_HEADER_SIZE + reply.length;

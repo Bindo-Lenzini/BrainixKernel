@@ -165,7 +165,8 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/libc.o \
     $(BUILD_DIR)/user/dns.o \
     $(BUILD_DIR)/user/io.o \
-    $(BUILD_DIR)/user/vfs_client.o
+    $(BUILD_DIR)/user/vfs_client.o \
+    $(BUILD_DIR)/user/posix.o
 
 USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo ringdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash
 
@@ -189,20 +190,23 @@ $(BUILD_DIR)/user/crt0.o: $(USER_DIR)/crt0.S | $(BUILD_DIR)/user
 $(BUILD_DIR)/user/syscall.o: $(USER_DIR)/syscall.S | $(BUILD_DIR)/user
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/user/libc.o: $(USER_DIR)/libc.c $(USER_DIR)/libc.h $(USER_DIR)/user.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/libc.o: $(USER_DIR)/libc.c $(USER_DIR)/libc.h $(USER_DIR)/user.h include/posix_abi.h | $(BUILD_DIR)/user
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/user/dns.o: $(USER_DIR)/dns.c $(USER_DIR)/dns.h $(USER_DIR)/user.h $(USER_DIR)/libc.h | $(BUILD_DIR)/user
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/user/vfs_client.o: $(USER_DIR)/vfs_client.c $(USER_DIR)/vfs.h $(USER_DIR)/user.h $(USER_DIR)/libc.h include/vfs_protocol.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/vfs_client.o: $(USER_DIR)/vfs_client.c $(USER_DIR)/vfs.h $(USER_DIR)/user.h $(USER_DIR)/libc.h include/vfs_protocol.h include/posix_abi.h | $(BUILD_DIR)/user
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/user/io.o: $(USER_DIR)/io.c $(USER_DIR)/vfs.h $(USER_DIR)/user.h include/vfs_protocol.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/io.o: $(USER_DIR)/io.c $(USER_DIR)/vfs.h $(USER_DIR)/user.h $(USER_DIR)/libc.h include/vfs_protocol.h include/posix_abi.h | $(BUILD_DIR)/user
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/user/posix.o: $(USER_DIR)/posix.c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/posix_abi.h | $(BUILD_DIR)/user
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define build_user_prog
-$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h include/ipc_ring_proto.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h include/ipc_ring_proto.h include/posix_abi.h | $(BUILD_DIR)/user
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
 
 $(BUILD_DIR)/user/$(1).elf: $(USER_OBJS_BASE) $(BUILD_DIR)/user/$(1).o $(USER_DIR)/linker.ld
@@ -521,6 +525,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
            $(BUILD_DIR)/cap_descriptor_test \
            $(BUILD_DIR)/cryptovault_test \
            $(BUILD_DIR)/sbuf_test $(BUILD_DIR)/ipc_ring_test \
+           $(BUILD_DIR)/posix_abi_test \
            $(BUILD_DIR)/fb_test \
            $(BUILD_DIR)/ttf_test \
            $(BUILD_DIR)/input_priority_test \
@@ -552,6 +557,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/cryptovault_test
 	$(BUILD_DIR)/sbuf_test
 	$(BUILD_DIR)/ipc_ring_test
+	$(BUILD_DIR)/posix_abi_test
 	$(BUILD_DIR)/fb_test
 	$(BUILD_DIR)/ttf_test
 	$(BUILD_DIR)/input_priority_test
@@ -752,6 +758,17 @@ crypto-vault-fuzz: $(BUILD_DIR)/cryptovault_test_libfuzzer
 # of an SBUF capability, cross-CSpace owner isolation, and a multi-threaded
 # concurrent create/map/unmap/destroy stress; built with -DSBUF_HOST_TEST
 # -DMMU_HOST_TEST -DSTANDALONE and run by `make sbuf-stress`.
+# POSIX/musl ABI header harness (include/posix_abi.h). Validates the
+# Linux/musl AArch64-compatible ABI layout (errno, struct stat, utsname,
+# timespec), clock/seek/getrandom constants, and the pure seek/timespec/stat
+# conversion helpers shared by the kernel and the user runtime.
+$(BUILD_DIR)/posix_abi_test: tests/posix_abi_test.c include/posix_abi.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -fsanitize=address,undefined \
+	    -fno-omit-frame-pointer -Iinclude tests/posix_abi_test.c -o $@
+
+posix-abi-test: $(BUILD_DIR)/posix_abi_test
+	$(BUILD_DIR)/posix_abi_test
+
 $(BUILD_DIR)/sbuf_test: tests/sbuf_test.c $(SRC_DIR)/sbuf.c $(SRC_DIR)/cap.c \
                         src/sbuf.h include/cap.h include/spinlock.h \
                         src/mmu.h src/physmem.h | $(BUILD_DIR)
