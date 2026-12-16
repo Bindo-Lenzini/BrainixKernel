@@ -68,12 +68,18 @@ static inline size_t ttf_strlen(const char *s) {
 // they must exist; simple approximations suffice there). AArch64 lowers
 // __builtin_fabsf/floorf/ceilf to hardware fabs/frintm/frintp, but
 // __builtin_sqrtf becomes a call to the libm symbol sqrtf (the kernel has no
-// libm), so sqrtf is defined here with a single inline fsqrt.
+// libm), so sqrtf is defined here with a single inline fsqrt. Host test builds
+// (ttf_test) compile on x86_64 where that inline asm is invalid — they use the
+// host libm (the Makefile links -lm) and define sqrtf via math.h.
+#if defined(__aarch64__)
 float sqrtf(float x) {
     float r;
     __asm__ volatile("fsqrt %s0, %s1" : "=w"(r) : "w"(x));
     return r;
 }
+#else
+#include <math.h>
+#endif
 static inline float ttf_fmodf(float x, float y) {
     if (y == 0.0f) return 0.0f;
     float q = (float)(int)(x / y);                   // trunc toward zero
