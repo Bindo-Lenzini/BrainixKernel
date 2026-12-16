@@ -110,6 +110,45 @@ long vfs_file_fstat(int fd, posix_stat_t *st) {
     return 0;
 }
 
+long vfs_file_ftruncate(int fd, int64_t length) {
+    vfs_io_request_t request;
+    memset(&request, 0, sizeof(request));
+    request.magic = VFS_IO_MAGIC;
+    request.operation = VFS_OP_FTRUNCATE;
+    request.length = sizeof(vfs_truncate_request_data_t);
+    vfs_truncate_request_data_t payload = { .length = length };
+    memcpy(request.data, &payload, sizeof(payload));
+    long sent = ipc_send_wait(fd, &request,
+                              VFS_IO_HEADER_SIZE + sizeof(payload));
+    if (sent != (long)(VFS_IO_HEADER_SIZE + sizeof(payload)))
+        return -POSIX_EIO;
+
+    vfs_io_reply_t reply;
+    long received = ipc_recv_wait(fd, &reply, sizeof(reply));
+    if (received != (long)VFS_IO_HEADER_SIZE || reply.magic != VFS_IO_MAGIC ||
+        reply.length != 0)
+        return -POSIX_EIO;
+    return reply.result < 0 ? reply.result : 0;
+}
+
+long vfs_file_fsync(int fd) {
+    vfs_io_request_t request;
+    memset(&request, 0, sizeof(request));
+    request.magic = VFS_IO_MAGIC;
+    request.operation = VFS_OP_FSYNC;
+    request.length = 0;
+    if (ipc_send_wait(fd, &request, VFS_IO_HEADER_SIZE) !=
+        (long)VFS_IO_HEADER_SIZE)
+        return -POSIX_EIO;
+
+    vfs_io_reply_t reply;
+    long received = ipc_recv_wait(fd, &reply, sizeof(reply));
+    if (received != (long)VFS_IO_HEADER_SIZE || reply.magic != VFS_IO_MAGIC ||
+        reply.length != 0)
+        return -POSIX_EIO;
+    return reply.result < 0 ? reply.result : 0;
+}
+
 long read(int fd, void *buffer, unsigned long length) {
     long rights = vfs_fd_control(fd, 0);
     if (rights >= 0) {

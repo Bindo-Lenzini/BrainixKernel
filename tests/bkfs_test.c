@@ -350,6 +350,35 @@ int main(void) {
           bkfs_get_metadata(inode, 0, 0, &mode) == BKFS_OK &&
           (mode & 06000u) == 0,
           "unprivileged writes and truncation clear set-ID mode bits");
+    // Truncate to an exact length: shrinking frees blocks and zeroes the
+    // tail of the last block, growing zero-fills the new range.
+    uint8_t resize_payload[10] = {'A','B','C','D','E','F','G','H','I','J'};
+    uint8_t resize_read[10];
+    memset(resize_read, 0x7f, sizeof(resize_read));
+    int resize_inode = -1;
+    check(bkfs_create_for("resize-me", &owner, 0600) == BKFS_OK &&
+          (resize_inode = bkfs_open("resize-me")) >= 0 &&
+          bkfs_write_at_for(resize_inode, 0, resize_payload,
+                            sizeof(resize_payload), &owner) ==
+              (int)sizeof(resize_payload) &&
+          bkfs_truncate_to_for(resize_inode, 4, &owner) == BKFS_OK &&
+          bkfs_size(resize_inode) == 4 &&
+          bkfs_read_at(resize_inode, 0, resize_read, 4) == 4 &&
+          memcmp(resize_read, "ABCD", 4) == 0 &&
+          bkfs_truncate_to_for(resize_inode, 8, &owner) == BKFS_OK &&
+          bkfs_size(resize_inode) == 8 &&
+          bkfs_read_at(resize_inode, 0, resize_read, 8) == 8 &&
+          memcmp(resize_read, "ABCD", 4) == 0 &&
+          resize_read[4] == 0 && resize_read[5] == 0 &&
+          resize_read[6] == 0 && resize_read[7] == 0,
+          "truncate_to shrinks and grows files with zero-filled growth");
+    check(bkfs_truncate_to_for(resize_inode, BKFS_MAX_FILE_SIZE + 1, &owner) ==
+              BKFS_EINVAL &&
+          bkfs_truncate_to_for(resize_inode, 2, &other) == BKFS_EINVAL &&
+          bkfs_truncate_to_for(resize_inode, 0, &owner) == BKFS_OK &&
+          bkfs_size(resize_inode) == 0 &&
+          bkfs_delete_for("resize-me", &owner) == BKFS_OK,
+          "truncate_to rejects oversized lengths and non-owners");
     int held_inode = -1;
     check(bkfs_create_for("delete-me", &owner, 0600) == BKFS_OK &&
           (held_inode = bkfs_open_or_create_retain(

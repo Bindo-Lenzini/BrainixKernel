@@ -71,6 +71,11 @@ int  bkfs_inode_retain(int inode);
 void bkfs_inode_release(int inode);
 int  bkfs_truncate(int inode);
 int  bkfs_truncate_for(int inode, const struct cred *cred);
+// Truncate/extend to an exact length; the new range of an extension reads as
+// zeros. `_for` requires write access to the inode.
+int  bkfs_truncate_to(int inode, uint32_t length);
+int  bkfs_truncate_to_for(int inode, uint32_t length,
+                          const struct cred *cred);
 int  bkfs_read_at(int inode, uint32_t offset, void *buf, uint32_t len);
 int  bkfs_write_at(int inode, uint32_t offset, const void *buf, uint32_t len);
 int  bkfs_write_at_for(int inode, uint32_t offset, const void *buf,

@@ -85,6 +85,8 @@ static int bkfs_read_for_impl(const char *name, void *buf, uint32_t max,
 static int bkfs_delete_for_impl(const char *name, const struct cred *cred);
 static int bkfs_list_for_impl(int idx, char *name_out, uint32_t name_max,
                               uint32_t *size_out, const struct cred *cred);
+static int bkfs_write_at_impl(int inode, uint32_t offset, const void *buf,
+                              uint32_t len);
 static int bkfs_list_entry_for_impl(int idx, char *name_out,
                                     uint32_t name_max, uint32_t *size_out,
                                     int *inode_out, uint32_t *mode_out,
@@ -346,6 +348,86 @@ static void free_all_blocks(bkfs_inode_t *in) {
         in->blocks[BKFS_INDIRECT_INDEX] = 0;
     }
     in->size = 0;
+}
+
+// Освобождает блоки с индекса keep_blocks и дальше, оставляя indirect при
+// необходимости. Используется усечением до произвольной длины.
+static void free_blocks_from(bkfs_inode_t *in, uint32_t keep_blocks) {
+    for (int b = (int)keep_blocks; b < BKFS_DIRECT_COUNT; b++) {
+        if (in->blocks[b]) free_block(in->blocks[b]);
+        in->blocks[b] = 0;
+    }
+    if (keep_blocks >= (uint32_t)BKFS_MAX_BLOCKS) return;
+
+    uint32_t ind = in->blocks[BKFS_INDIRECT_INDEX];
+    if (!ind) return;
+
+    uint8_t buf[512];
+    if (blk_read_sector(ind, buf)) {
+        int changed = 0;
+        for (int j = 0; j < (int)BKFS_INDIRECT_PTRS; j++) {
+            int blk = BKFS_DIRECT_COUNT + j;
+            if (blk < (int)keep_blocks) continue;
+            uint32_t sector = ptr_get(buf, j);
+            if (sector) {
+                free_block(sector);
+                ptr_set(buf, j, 0);
+                changed = 1;
+            }
+        }
+        if (changed) (void)blk_write_sector(ind, buf);
+    }
+    if (keep_blocks <= (uint32_t)BKFS_DIRECT_COUNT) {
+        free_block(ind);
+        in->blocks[BKFS_INDIRECT_INDEX] = 0;
+    }
+}
+
+// Усечение/расширение файла до точной длины. Расширение затирает новый
+// диапазон нулями (как POSIX), сжатие освобождает лишние блоки и обнуляет
+// хвост последнего блока, чтобы последующее расширение читало нули.
+static int bkfs_truncate_to_impl(int inode, uint32_t length) {
+    if (!g_ready) return BKFS_EIO;
+    if (inode < 0 || inode >= (int)BKFS_INODE_COUNT) return BKFS_ENOENT;
+    if (length > BKFS_MAX_FILE_SIZE) return BKFS_EINVAL;
+
+    bkfs_inode_t in;
+    if (!inode_load((uint32_t)inode, &in)) return BKFS_EIO;
+    if (in.type == 0) return BKFS_ENOENT;
+
+    uint32_t old = in.size;
+    if (length == old) return BKFS_OK;
+
+    if (length < old) {
+        uint32_t keep = (length + BKFS_BLOCK_SIZE - 1) / BKFS_BLOCK_SIZE;
+        free_blocks_from(&in, keep);
+        if (length != 0 && (length % BKFS_BLOCK_SIZE) != 0) {
+            uint32_t sector = get_block(&in, (int)(length / BKFS_BLOCK_SIZE));
+            if (sector) {
+                uint8_t sec[512];
+                if (!blk_read_sector(sector, sec)) return BKFS_EIO;
+                for (uint32_t i = length % BKFS_BLOCK_SIZE;
+                     i < BKFS_BLOCK_SIZE; i++)
+                    sec[i] = 0;
+                if (!blk_write_sector(sector, sec)) return BKFS_EIO;
+            }
+        }
+        in.size = length;
+        return inode_store((uint32_t)inode, &in) ? BKFS_OK : BKFS_EIO;
+    }
+
+    // Extension: write zeros over [old, length) so the range reads as zeros.
+    uint8_t zeros[512];
+    bytes_zero(zeros, sizeof(zeros));
+    uint32_t pos = old;
+    while (pos < length) {
+        uint32_t chunk = length - pos;
+        if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
+        if (bkfs_write_at_impl(inode, pos, zeros, chunk) != (int)chunk)
+            return BKFS_ENOSPC;
+        pos += chunk;
+    }
+    return BKFS_OK;
 }
 
 static int migrate_v2(void) {
@@ -1023,6 +1105,33 @@ int bkfs_truncate(int inode) {
 int bkfs_truncate_for(int inode, const struct cred *cred) {
     spinlock_lock(&g_bkfs_lock);
     int result = bkfs_truncate_for_impl(inode, cred);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_truncate_to(int inode, uint32_t length) {
+    spinlock_lock(&g_bkfs_lock);
+    int result = bkfs_truncate_to_impl(inode, length);
+    spinlock_unlock(&g_bkfs_lock);
+    return result;
+}
+
+int bkfs_truncate_to_for(int inode, uint32_t length, const struct cred *cred) {
+    spinlock_lock(&g_bkfs_lock);
+    int result;
+    if (!inode_access_for_impl(cred, inode, CRED_W, 0, 0, 0)) {
+        result = BKFS_EINVAL;
+    } else {
+        result = bkfs_truncate_to_impl(inode, length);
+        if (result == BKFS_OK && cred && !cred_has_cap(cred, CAP_FSETID)) {
+            bkfs_inode_t in;
+            if (inode_load((uint32_t)inode, &in) && in.type != 0 &&
+                (in.mode & 06000u)) {
+                in.mode &= (uint16_t)~06000u;
+                (void)inode_store((uint32_t)inode, &in);
+            }
+        }
+    }
     spinlock_unlock(&g_bkfs_lock);
     return result;
 }

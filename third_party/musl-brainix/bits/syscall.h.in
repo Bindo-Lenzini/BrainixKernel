@@ -52,8 +52,8 @@
 #define __NR_nfsservctl 999
 #define __NR_statfs 999
 #define __NR_fstatfs 999
-#define __NR_truncate 999
-#define __NR_ftruncate 999
+#define __NR_truncate 154
+#define __NR_ftruncate 153
 #define __NR_fallocate 999
 #define __NR_faccessat 132
 #define __NR_chdir 999
@@ -86,11 +86,11 @@
 #define __NR_splice 999
 #define __NR_tee 999
 #define __NR_readlinkat 999
-#define __NR_newfstatat 999
+#define __NR_newfstatat 118
 #define __NR_fstat 93
-#define __NR_sync 999
-#define __NR_fsync 999
-#define __NR_fdatasync 999
+#define __NR_sync 157
+#define __NR_fsync 155
+#define __NR_fdatasync 156
 #define __NR_sync_file_range 999
 #define __NR_timerfd_create 999
 #define __NR_timerfd_settime 999

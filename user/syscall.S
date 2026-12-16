@@ -119,6 +119,11 @@
 .global __bk_setrlimit
 .global __bk_prlimit64
 .global __bk_umask
+.global __bk_ftruncate
+.global __bk_truncate
+.global __bk_fsync
+.global __bk_fdatasync
+.global __bk_sync
 .global __bk_clone
 .global __bk_wait4
 .global __bk_waitid
@@ -742,6 +747,31 @@ __bk_prlimit64:
 
 __bk_umask:
     mov x8, #152
+    svc #0
+    ret
+
+__bk_ftruncate:
+    mov x8, #153
+    svc #0
+    ret
+
+__bk_truncate:
+    mov x8, #154
+    svc #0
+    ret
+
+__bk_fsync:
+    mov x8, #155
+    svc #0
+    ret
+
+__bk_fdatasync:
+    mov x8, #156
+    svc #0
+    ret
+
+__bk_sync:
+    mov x8, #157
     svc #0
     ret
 

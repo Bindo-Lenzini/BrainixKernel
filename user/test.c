@@ -792,6 +792,89 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // ftruncate/truncate: exact resize (including zero-filled growth), and
+    // fsync/fdatasync/sync descriptor validation.
+    unsigned tr_bad = 0;
+    int tfd = open("posix-trunc.tmp", O_CREAT | O_RDWR | O_TRUNC);
+    if (tfd < 0) {
+        tr_bad |= 1u << 0;
+    } else {
+        char payload[10] = {'A','B','C','D','E','F','G','H','I','J'};
+        char tbuf[10];
+        posix_stat_t tst;
+        if (write(tfd, payload, sizeof(payload)) != (int)sizeof(payload))
+            tr_bad |= 1u << 1;
+        if (ftruncate(tfd, 4) != 0) tr_bad |= 1u << 2;
+        if (fstat(tfd, &tst) != 0 || tst.st_size != 4) tr_bad |= 1u << 3;
+        memset(tbuf, 0, sizeof(tbuf));
+        if (lseek(tfd, 0, SEEK_SET) != 0 || read(tfd, tbuf, 4) != 4 ||
+            memcmp(tbuf, "ABCD", 4) != 0)
+            tr_bad |= 1u << 4;
+        // Growing the file must expose zeros, not stale block bytes.
+        if (ftruncate(tfd, 8) != 0) tr_bad |= 1u << 5;
+        if (fstat(tfd, &tst) != 0 || tst.st_size != 8) tr_bad |= 1u << 6;
+        memset(tbuf, 0x7f, sizeof(tbuf));
+        if (lseek(tfd, 0, SEEK_SET) != 0 || read(tfd, tbuf, 8) != 8 ||
+            memcmp(tbuf, "ABCD", 4) != 0)
+            tr_bad |= 1u << 7;
+        for (int i = 4; i < 8; i++)
+            if (tbuf[i] != 0) tr_bad |= 1u << 8;
+        if (fsync(tfd) != 0 || fdatasync(tfd) != 0) tr_bad |= 1u << 9;
+        if (truncate("posix-trunc.tmp", 2) != 0) tr_bad |= 1u << 10;
+        if (stat("posix-trunc.tmp", &tst) != 0 || tst.st_size != 2)
+            tr_bad |= 1u << 11;
+        if (__bk_ftruncate(tfd, -1) != -EINVAL) tr_bad |= 1u << 12;
+        if (__bk_ftruncate(900, 0) != -EBADF) tr_bad |= 1u << 13;
+        if (__bk_ftruncate(1, 0) != -EINVAL) tr_bad |= 1u << 14;
+        if (__bk_truncate("posix-missing.tmp", 0) != -ENOENT)
+            tr_bad |= 1u << 15;
+        if (__bk_truncate("motd.txt", 0) != -EROFS) tr_bad |= 1u << 16;
+        if (__bk_truncate("/", 0) != -EISDIR) tr_bad |= 1u << 17;
+        if (__bk_fsync(900) != -EBADF) tr_bad |= 1u << 18;
+        if (__bk_fsync(1) != -EINVAL) tr_bad |= 1u << 19;
+
+        int ro = open("posix-trunc.tmp", O_RDONLY);
+        if (ro < 0) {
+            tr_bad |= 1u << 20;
+        } else {
+            if (__bk_ftruncate(ro, 0) != -EINVAL) tr_bad |= 1u << 21;
+            close(ro);
+        }
+        int tp[2];
+        if (pipe(tp) != 0) {
+            tr_bad |= 1u << 22;
+        } else {
+            if (__bk_ftruncate(tp[1], 0) != -EINVAL) tr_bad |= 1u << 23;
+            close(tp[0]);
+            close(tp[1]);
+        }
+        close(tfd);
+
+        // The same surface through a direct kernel descriptor (openat), not
+        // the VFS broker proxy.
+        int dfd = openat(AT_FDCWD, "posix-trunc2.tmp",
+                         POSIX_O_CREAT | POSIX_O_RDWR | POSIX_O_TRUNC, 0600);
+        if (dfd < 0) {
+            tr_bad |= 1u << 24;
+        } else {
+            if (write(dfd, "abcdef", 6) != 6) tr_bad |= 1u << 25;
+            if (__bk_ftruncate(dfd, 3) != 0) tr_bad |= 1u << 26;
+            if (__bk_fsync(dfd) != 0) tr_bad |= 1u << 27;
+            if (fstat(dfd, &tst) != 0 || tst.st_size != 3)
+                tr_bad |= 1u << 28;
+            close(dfd);
+        }
+        (void)__bk_unlinkat(AT_FDCWD, "posix-trunc2.tmp", 0);
+    }
+    (void)__bk_unlinkat(AT_FDCWD, "posix-trunc.tmp", 0);
+    sync();
+    if (tr_bad == 0) {
+        puts("[posix] ftruncate/truncate resize files and fsync validates descriptors");
+    } else {
+        printf("[posix] truncate/fsync failed: bad=0x%x\n", tr_bad);
+        failures++;
+    }
+
     // fcntl/ioctl: descriptor status flags, F_DUPFD, FD_CLOEXEC across exec,
     // and the tty metadata ioctls answered by the kernel console.
     unsigned fc_bad = 0;

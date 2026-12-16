@@ -152,6 +152,18 @@ static void handle_file_request(vfs_open_file_t *file) {
             reply.length = sizeof(st);
             memcpy(reply.data, &st, sizeof(st));
         }
+    } else if (request.operation == VFS_OP_FTRUNCATE &&
+               request.length == sizeof(vfs_truncate_request_data_t) &&
+               (uint32_t)received ==
+                   VFS_IO_HEADER_SIZE + request.length) {
+        vfs_truncate_request_data_t trunc;
+        memcpy(&trunc, request.data, sizeof(trunc));
+        long result = __bk_ftruncate(file->file_fd, trunc.length);
+        reply.result = result < 0 ? (int32_t)result : 0;
+    } else if (request.operation == VFS_OP_FSYNC && request.length == 0 &&
+               (uint32_t)received == VFS_IO_HEADER_SIZE) {
+        long result = __bk_fsync(file->file_fd);
+        reply.result = result < 0 ? (int32_t)result : 0;
     }
 
     long reply_size = VFS_IO_HEADER_SIZE + reply.length;

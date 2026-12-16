@@ -183,6 +183,12 @@
 #define SYS_SETRLIMIT         150
 #define SYS_PRLIMIT64         151
 #define SYS_UMASK             152
+// File write-back: resize through a descriptor or a path, and flush.
+#define SYS_FTRUNCATE         153
+#define SYS_TRUNCATE          154
+#define SYS_FSYNC             155
+#define SYS_FDATASYNC         156
+#define SYS_SYNC              157
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

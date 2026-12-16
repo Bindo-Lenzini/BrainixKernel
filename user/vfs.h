@@ -30,5 +30,7 @@ long vfs_file_write(int fd, const void *buffer, unsigned long length);
 // Return 0 on success, or a negative POSIX errno.
 long vfs_file_lseek(int fd, int64_t offset, int whence, int64_t *out_offset);
 long vfs_file_fstat(int fd, posix_stat_t *st);
+long vfs_file_ftruncate(int fd, int64_t length);
+long vfs_file_fsync(int fd);
 
 #endif

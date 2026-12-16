@@ -110,8 +110,13 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 150 | `SYS_SETRLIMIT` | Same, a readable `rlimit` | `sys_setrlimit`; validates the resource and the pointer, then accepts the request. Limits are not enforced yet |
 | 151 | `SYS_PRLIMIT64` | `pid` is 0 or the caller's own id | `sys_prlimit64`; `new`/`old` are optional and behave like `setrlimit`/`getrlimit`; another pid is `EPERM` |
 | 152 | `SYS_UMASK` | Current task | `sys_umask`; stores `mask & 0777` and returns the previous mask (default `022`, inherited across fork/exec). BKFS modes are fixed, so it is reported but not applied |
+| 153 | `SYS_FTRUNCATE` | `fd` is a writable BKFS descriptor owned by the caller | `sys_ftruncate`; resizes the inode to an exact length (`bkfs_truncate_to_for`). Negative length `EINVAL`, bad fd `EBADF`, initrd `EROFS`, read-only or non-BKFS descriptors `EINVAL`, length past `BKFS_MAX_FILE_SIZE` `EINVAL` |
+| 154 | `SYS_TRUNCATE` | A BKFS path and the caller's write access | `sys_truncate`; same resize by path, opening the inode for the check. Missing file `ENOENT`, initrd `EROFS`, root `EISDIR`, no write access `EINVAL` |
+| 155 | `SYS_FSYNC` | A live BKFS or initrd descriptor | `sys_fsync`; BKFS writes go straight to the block device, so this only validates the descriptor and returns 0. Bad fd `EBADF`, pipes/sockets/console/directories `EINVAL` |
+| 156 | `SYS_FDATASYNC` | Same as `SYS_FSYNC` | `sys_fsync`; identical validation-only flush |
+| 157 | `SYS_SYNC` | No arguments | `0`; nothing is buffered in the kernel |
 
-POSIX ABI syscalls 89–152 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–157 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are

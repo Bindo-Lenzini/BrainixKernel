@@ -107,6 +107,31 @@ int main(int argc, char **argv) {
         }
     }
 
+    // ftruncate/truncate/fsync through musl: exact resize (zero-filled
+    // growth), stat() over newfstatat, and descriptor validation.
+    int trunc_ok = 0;
+    int tf = open("/musl-trunc.tmp", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (tf >= 0) {
+        char tb[8];
+        struct stat tst;
+        if (write(tf, "ABCDEFGH", 8) == 8 &&
+            ftruncate(tf, 3) == 0 &&
+            fstat(tf, &tst) == 0 && tst.st_size == 3 &&
+            fsync(tf) == 0 && fdatasync(tf) == 0 &&
+            lseek(tf, 0, SEEK_SET) == 0 &&
+            read(tf, tb, 3) == 3 && memcmp(tb, "ABC", 3) == 0 &&
+            ftruncate(tf, 6) == 0 &&
+            lseek(tf, 3, SEEK_SET) == 3 &&
+            read(tf, tb, 3) == 3 && tb[0] == 0 && tb[1] == 0 &&
+            tb[2] == 0 &&
+            truncate("/musl-trunc.tmp", 1) == 0 &&
+            stat("/musl-trunc.tmp", &tst) == 0 && tst.st_size == 1) {
+            trunc_ok = 1;
+        }
+        close(tf);
+        unlink("/musl-trunc.tmp");
+    }
+
     // Identity, process groups, umask and resource limits through musl.
     int id_ok = 0;
     struct rlimit rl;
@@ -122,12 +147,13 @@ int main(int argc, char **argv) {
     }
 
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
-           "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d\n",
+           "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
-           entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok);
+           entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
+           trunc_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
-            wait_ok && id_ok)
+            wait_ok && id_ok && trunc_ok)
         ? 0 : 2;
 }

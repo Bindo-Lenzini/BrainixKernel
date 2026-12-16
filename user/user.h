@@ -270,6 +270,11 @@ long __bk_setrlimit(int resource, const posix_rlimit_t *lim);
 long __bk_prlimit64(int pid, int resource, const posix_rlimit_t *new_lim,
                     posix_rlimit_t *old_lim);
 long __bk_umask(int mask);
+long __bk_ftruncate(int fd, int64_t length);
+long __bk_truncate(const char *path, int64_t length);
+long __bk_fsync(int fd);
+long __bk_fdatasync(int fd);
+long __bk_sync(void);
 long __bk_wait4(int pid, int *status, int options, void *rusage);
 long __bk_waitid(int idtype, int id, posix_siginfo_t *info, int options);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,

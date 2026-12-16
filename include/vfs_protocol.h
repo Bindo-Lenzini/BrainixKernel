@@ -13,6 +13,8 @@
 #define VFS_OP_WRITE 2u
 #define VFS_OP_SEEK  3u
 #define VFS_OP_FSTAT 4u
+#define VFS_OP_FTRUNCATE 5u
+#define VFS_OP_FSYNC 6u
 
 typedef struct {
     uint32_t magic;
@@ -34,5 +36,10 @@ typedef struct {
     int32_t whence;
     uint32_t reserved;
 } vfs_seek_request_data_t;
+
+// Payload of VFS_OP_FTRUNCATE (in vfs_io_request_t.data, request.length = 8).
+typedef struct {
+    int64_t length;
+} vfs_truncate_request_data_t;
 
 #endif

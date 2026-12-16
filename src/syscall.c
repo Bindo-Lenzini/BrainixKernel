@@ -984,6 +984,20 @@ static int vfs_proxy_request_allowed(task_t *task, int fd,
                length == sizeof(vfs_seek_request_data_t) &&
                len == VFS_IO_HEADER_SIZE + sizeof(vfs_seek_request_data_t);
     }
+    if (operation == VFS_OP_FTRUNCATE) {
+        return (descriptor->file_rights & FD_RIGHT_WRITE) != 0 &&
+               length == sizeof(vfs_truncate_request_data_t) &&
+               len == VFS_IO_HEADER_SIZE + sizeof(vfs_truncate_request_data_t) &&
+               task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE);
+    }
+    if (operation == VFS_OP_FSYNC) {
+        int has_right =
+            ((descriptor->file_rights & FD_RIGHT_READ) &&
+             task_fd_cap_ok(task, fd, CAP_RIGHT_READ)) ||
+            ((descriptor->file_rights & FD_RIGHT_WRITE) &&
+             task_fd_cap_ok(task, fd, CAP_RIGHT_WRITE));
+        return has_right && length == 0 && len == VFS_IO_HEADER_SIZE;
+    }
     if (operation == VFS_OP_FSTAT) {
         int has_right =
             ((descriptor->file_rights & FD_RIGHT_READ) &&
@@ -3154,6 +3168,76 @@ static uint64_t sys_umask(int mask) {
 }
 
 // ------------------------------------------------------------------
+// File write-back: ftruncate/truncate/fsync/fdatasync/sync
+// ------------------------------------------------------------------
+// Only writable BKFS inodes can change size; initrd is read-only, and pipes,
+// sockets, the console and directories cannot be truncated (Linux EINVAL).
+static uint64_t sys_ftruncate(int fd, int64_t length) {
+    if (length < 0) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+    task_fd_t *f = fd_used(fd);
+    if (!f) {
+        if (fd >= 0 && fd <= 2) return syscall_errno(POSIX_EINVAL);
+        return syscall_errno(POSIX_EBADF);
+    }
+    if (f->src == TFD_INITRD) return syscall_errno(POSIX_EROFS);
+    if (f->src != TFD_BKFS) return syscall_errno(POSIX_EINVAL);
+    if (!task_fd_rights_cap_ok(cur, fd, f)) return syscall_errno(POSIX_EBADF);
+    if ((fd_status_flags(f) & POSIX_O_ACCMODE) == POSIX_O_RDONLY)
+        return syscall_errno(POSIX_EINVAL);
+
+    int result = bkfs_truncate_to_for(f->bkfs_inode, (uint32_t)length,
+                                      cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EINVAL);
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+static uint64_t sys_truncate(const char *user_path, int64_t length) {
+    if (length < 0) return syscall_errno(POSIX_EINVAL);
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) return syscall_errno(POSIX_ENOENT);
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) return syscall_errno(POSIX_EISDIR);
+    if (initrd_find(name)) return syscall_errno(POSIX_EROFS);
+
+    int inode = bkfs_open(name);
+    if (inode < 0)
+        return syscall_errno(inode == BKFS_ENOENT ? POSIX_ENOENT
+                                                  : bkfs_posix_errno(inode));
+    int result = bkfs_truncate_to_for(inode, (uint32_t)length, cur->cred);
+    if (result == BKFS_OK) return 0;
+    if (result == BKFS_EINVAL) return syscall_errno(POSIX_EINVAL);
+    if (result == BKFS_ENOENT) return syscall_errno(POSIX_ENOENT);
+    return syscall_errno(bkfs_posix_errno(result));
+}
+
+// Nothing is cached: BKFS writes go straight to the block device, so a flush
+// is a validation-only no-op. Pipes, sockets, the console and directories
+// cannot be flushed (Linux EINVAL).
+static uint64_t sys_fsync(int fd) {
+    task_t *cur = sched_current();
+    task_fd_t *f = fd_used(fd);
+    if (!f) {
+        if (fd >= 0 && fd <= 2) return syscall_errno(POSIX_EINVAL);
+        return syscall_errno(POSIX_EBADF);
+    }
+    if (f->src != TFD_BKFS && f->src != TFD_INITRD)
+        return syscall_errno(POSIX_EINVAL);
+    if (cur && !task_fd_rights_cap_ok(cur, fd, f))
+        return syscall_errno(POSIX_EBADF);
+    return 0;
+}
+
+// ------------------------------------------------------------------
 // POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
 // ------------------------------------------------------------------
 // The legacy read/write/close return the bare -1 sentinel. A stock libc
@@ -4747,6 +4831,10 @@ uint64_t syscall_dispatch(uint64_t sp) {
         ret = sys_prlimit64((int)a0, (int)a1, (const posix_rlimit_t *)a2,
                             (posix_rlimit_t *)a3);
     if (nr == SYS_UMASK) ret = sys_umask((int)a0);
+    if (nr == SYS_FTRUNCATE) ret = sys_ftruncate((int)a0, (int64_t)a1);
+    if (nr == SYS_TRUNCATE) ret = sys_truncate((const char *)a0, (int64_t)a1);
+    if (nr == SYS_FSYNC || nr == SYS_FDATASYNC) ret = sys_fsync((int)a0);
+    if (nr == SYS_SYNC) ret = 0;
     if (nr == SYS_WAITID) ret = sys_waitid((int)a0, (int)a1,
                                            (posix_siginfo_t *)a2, (int)a3,
                                            (posix_rusage_t *)a4);

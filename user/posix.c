@@ -221,6 +221,38 @@ int waitid(int idtype, int id, posix_siginfo_t *info, int options) {
     return posix_result(__bk_waitid(idtype, id, info, options));
 }
 
+int ftruncate(int fd, int64_t length) {
+    long rights = vfs_fd_control(fd, 0);
+    if (rights >= 0) {
+        if (!(rights & FD_RIGHT_WRITE)) {
+            errno = POSIX_EINVAL;
+            return -1;
+        }
+        return posix_result(vfs_file_ftruncate(fd, length));
+    }
+    return posix_result(__bk_ftruncate(fd, length));
+}
+
+int truncate(const char *path, int64_t length) {
+    return posix_result(__bk_truncate(path, length));
+}
+
+int fsync(int fd) {
+    long rights = vfs_fd_control(fd, 0);
+    if (rights >= 0) return posix_result(vfs_file_fsync(fd));
+    return posix_result(__bk_fsync(fd));
+}
+
+int fdatasync(int fd) {
+    long rights = vfs_fd_control(fd, 0);
+    if (rights >= 0) return posix_result(vfs_file_fsync(fd));
+    return posix_result(__bk_fdatasync(fd));
+}
+
+void sync(void) {
+    (void)__bk_sync();
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {
