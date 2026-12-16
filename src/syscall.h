@@ -132,6 +132,16 @@
 #define SYS_GETCWD            111
 #define SYS_ACCESS            112
 #define SYS_OPENAT            113
+// POSIX-shaped descriptor/process syscalls for a stock libc (Roadmap 2.0
+// item 3, musl port). Unlike the legacy calls these return -errno.
+#define SYS_POSIX_READ        114
+#define SYS_POSIX_WRITE       115
+#define SYS_POSIX_CLOSE       116
+#define SYS_EXIT_GROUP        117
+#define SYS_FSTATAT           118
+#define SYS_SET_TID_ADDRESS   119
+#define SYS_DUP3              120
+#define SYS_PIPE2             121
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

@@ -86,6 +86,14 @@
 #define SYS_GETCWD         111
 #define SYS_ACCESS         112
 #define SYS_OPENAT         113
+#define SYS_POSIX_READ     114
+#define SYS_POSIX_WRITE    115
+#define SYS_POSIX_CLOSE    116
+#define SYS_EXIT_GROUP     117
+#define SYS_FSTATAT        118
+#define SYS_SET_TID_ADDRESS 119
+#define SYS_DUP3           120
+#define SYS_PIPE2          121
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1
@@ -228,6 +236,13 @@ long __bk_writev(int fd, const posix_iovec_t *iov, int iovcnt);
 long __bk_getcwd(char *buf, unsigned long size);
 long __bk_access(const char *path, int mode);
 long __bk_openat(int dirfd, const char *path, int flags, unsigned long mode);
+long __bk_posix_read(int fd, void *buf, unsigned long len);
+long __bk_posix_write(int fd, const void *buf, unsigned long len);
+long __bk_posix_close(int fd);
+long __bk_fstatat(int dirfd, const char *path, posix_stat_t *st, int flags);
+long __bk_set_tid_address(void *tid);
+long __bk_dup3(int oldfd, int newfd, int flags);
+long __bk_pipe2(int *fds, int flags);
 long __bk_mmap(void *addr, unsigned long len, int prot, int flags, int fd,
                long offset);
 long __bk_munmap(void *addr, unsigned long len);

@@ -179,6 +179,18 @@ int openat(int dirfd, const char *path, int flags, ...) {
     return posix_result(__bk_openat(dirfd, path, flags, mode));
 }
 
+int fstatat(int dirfd, const char *path, posix_stat_t *st, int flags) {
+    return posix_result(__bk_fstatat(dirfd, path, st, flags));
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+    return posix_result(__bk_dup3(oldfd, newfd, flags));
+}
+
+int pipe2(int fds[2], int flags) {
+    return posix_result(__bk_pipe2(fds, flags));
+}
+
 posix_pid_t getpid(void) {
     long ret = __bk_getpid();
     if (ret < 0) {

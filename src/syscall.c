@@ -2444,6 +2444,95 @@ static uint64_t sys_openat(int dirfd, const char *user_path, int flags,
     return syscall_errno(POSIX_ENOENT);
 }
 
+// ------------------------------------------------------------------
+// POSIX-shaped descriptor and process syscalls (Roadmap 2.0 item 3)
+// ------------------------------------------------------------------
+// The legacy read/write/close return the bare -1 sentinel. A stock libc
+// syscall layer expects -errno, so these variants translate the internal
+// result and validate the user buffer up front.
+
+static uint64_t posix_fd_ready(int fd) {
+    if (fd < 0) return 0;
+    if (fd <= 2) return 1;                 // implicit console descriptors
+    return fd_used(fd) != 0;
+}
+
+static uint64_t sys_posix_read(int fd, void *user_buf, size_t len) {
+    if (len != 0 && !posix_user_range_ok((uint64_t)(uintptr_t)user_buf, len))
+        return syscall_errno(POSIX_EFAULT);
+    if (!posix_fd_ready(fd)) return syscall_errno(POSIX_EBADF);
+    uint64_t ret = sys_read(fd, user_buf, len);
+    if ((int64_t)ret == IPC_EAGAIN) return syscall_errno(POSIX_EAGAIN);
+    if ((int64_t)ret < 0)
+        return syscall_errno(posix_fd_ready(fd) ? POSIX_EIO : POSIX_EBADF);
+    return ret;
+}
+
+static uint64_t sys_posix_write(int fd, const void *user_buf, size_t len) {
+    if (len != 0 && !posix_user_range_ok((uint64_t)(uintptr_t)user_buf, len))
+        return syscall_errno(POSIX_EFAULT);
+    if (!posix_fd_ready(fd)) return syscall_errno(POSIX_EBADF);
+    uint64_t ret = sys_write(fd, user_buf, len);
+    if ((int64_t)ret == IPC_EAGAIN) return syscall_errno(POSIX_EAGAIN);
+    if ((int64_t)ret < 0)
+        return syscall_errno(posix_fd_ready(fd) ? POSIX_EIO : POSIX_EBADF);
+    return ret;
+}
+
+static uint64_t sys_posix_close(int fd) {
+    if (fd < 0) return syscall_errno(POSIX_EBADF);
+    // The console descriptors 0-2 have no slot to release; closing them is a
+    // documented no-op (the implicit console path stays available).
+    if (fd <= 2 && !fd_used(fd)) return 0;
+    if (!fd_used(fd)) return syscall_errno(POSIX_EBADF);
+    return sys_close(fd) == 0 ? 0 : syscall_errno(POSIX_EBADF);
+}
+
+static uint64_t sys_set_tid_address(void *user_tid) {
+    (void)user_tid;                        // no robust futex list yet
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    return cur->id;
+}
+
+static uint64_t sys_dup3(int oldfd, int newfd, int flags) {
+    if ((flags & ~POSIX_O_CLOEXEC) != 0) return syscall_errno(POSIX_EINVAL);
+    if (oldfd == newfd) return syscall_errno(POSIX_EINVAL);
+    if (newfd < 0 || newfd >= TASK_MAX_FDS) return syscall_errno(POSIX_EBADF);
+    if (!posix_fd_ready(oldfd)) return syscall_errno(POSIX_EBADF);
+    uint64_t ret = sys_dup2(oldfd, newfd);
+    if ((int64_t)ret < 0) return syscall_errno(POSIX_EBADF);
+    if (flags & POSIX_O_CLOEXEC) {
+        task_fd_t *f = fd_slot(newfd);
+        if (f) f->fd_flags |= FD_FLAG_CLOEXEC;
+    }
+    return ret;
+}
+
+static uint64_t sys_pipe2(int *user_fds, int flags) {
+    const int accepted = POSIX_O_CLOEXEC | POSIX_O_NONBLOCK;
+    if ((flags & ~accepted) != 0) return syscall_errno(POSIX_EINVAL);
+    if (!user_fds ||
+        !posix_user_range_ok((uint64_t)(uintptr_t)user_fds,
+                             2 * sizeof(int)))
+        return syscall_errno(POSIX_EFAULT);
+
+    // sys_pipe() writes the pair straight into the user buffer; read it back
+    // to tag the descriptors, and close them if that copy fails.
+    if ((int64_t)sys_pipe(user_fds) < 0) return syscall_errno(POSIX_EMFILE);
+    int kfds[2];
+    if (copy_from_user(kfds, user_fds, sizeof(kfds)) < 0) {
+        return syscall_errno(POSIX_EFAULT);
+    }
+    for (int i = 0; i < 2; i++) {
+        task_fd_t *f = fd_slot(kfds[i]);
+        if (!f) continue;
+        if (flags & POSIX_O_CLOEXEC) f->fd_flags |= FD_FLAG_CLOEXEC;
+        if (flags & POSIX_O_NONBLOCK) f->status_flags |= FD_STATUS_NONBLOCK;
+    }
+    return 0;
+}
+
 static uint64_t sys_stat(const char *user_path, posix_stat_t *user_st) {
     if (!user_st) return syscall_errno(POSIX_EFAULT);
     task_t *cur = sched_current();
@@ -2537,6 +2626,48 @@ static void uts_copy_field(char dst[POSIX_UTS_LEN], const char *src) {
         i++;
     }
     dst[i] = 0;
+}
+
+// fstatat(2): the flat namespace has no directories, so a relative path needs
+// AT_FDCWD (a live descriptor is ENOTDIR) and an absolute path ignores dirfd.
+static uint64_t sys_fstatat(int dirfd, const char *user_path,
+                            posix_stat_t *user_st, int flags) {
+    if (!user_st) return syscall_errno(POSIX_EFAULT);
+    const int accepted = POSIX_AT_SYMLINK_NOFOLLOW | POSIX_AT_EMPTY_PATH;
+    if ((flags & ~accepted) != 0) return syscall_errno(POSIX_EINVAL);
+
+    task_t *cur = sched_current();
+    if (!cur || !cur->cred) return syscall_errno(POSIX_EACCES);
+
+    char path[128];
+    int rc = copy_user_path_errno(path, user_path, sizeof(path));
+    if (rc < 0) return syscall_errno(-rc);
+    if (path[0] == 0) {
+        if (flags & POSIX_AT_EMPTY_PATH) return sys_fstat(dirfd, user_st);
+        return syscall_errno(POSIX_ENOENT);
+    }
+    if (path[0] != '/' && dirfd != POSIX_AT_FDCWD) {
+        if (fd_io_valid(dirfd)) return syscall_errno(POSIX_ENOTDIR);
+        return syscall_errno(POSIX_EBADF);
+    }
+    const char *name = path;
+    while (*name == '/') name++;
+    if (*name == 0) {
+        // "/" is the root directory of the flat namespace.
+        posix_stat_t st;
+        posix_stat_set(&st, POSIX_DEV_BKFS, 1, POSIX_S_IFDIR | 0555u, 2,
+                       0, 0, 0);
+        posix_stat_set_time(&st, (posix_time_t)rtc_epoch_seconds(), 0);
+        if (copy_to_user(user_st, &st, sizeof(st)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        return 0;
+    }
+    posix_stat_t st;
+    rc = stat_resolve_path(cur, name, &st);
+    if (rc < 0) return syscall_errno(-rc);
+    if (copy_to_user(user_st, &st, sizeof(st)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    return 0;
 }
 
 static uint64_t sys_uname(posix_utsname_t *user_buf) {
@@ -3661,6 +3792,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     task_t *cur = sched_current();
     if (syscall_take_interrupt(cur, f, nr)) return sp;
     if (nr == SYS_EXIT)    return do_exit(a0, sp);
+    if (nr == SYS_EXIT_GROUP) return do_exit(a0, sp);
     if (nr == SYS_YIELD) {
         // Unlike blocking syscalls, yield resumes after the SVC instruction.
         // Clear in_syscall now so the task is preemptible as soon as it
@@ -3828,6 +3960,17 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_ACCESS) ret = sys_access((const char *)a0, (int)a1);
     if (nr == SYS_OPENAT) ret = sys_openat((int)a0, (const char *)a1,
                                            (int)a2, a3);
+    if (nr == SYS_POSIX_READ)
+        ret = sys_posix_read((int)a0, (void *)a1, (size_t)a2);
+    if (nr == SYS_POSIX_WRITE)
+        ret = sys_posix_write((int)a0, (const void *)a1, (size_t)a2);
+    if (nr == SYS_POSIX_CLOSE) ret = sys_posix_close((int)a0);
+    if (nr == SYS_FSTATAT)
+        ret = sys_fstatat((int)a0, (const char *)a1, (posix_stat_t *)a2,
+                          (int)a3);
+    if (nr == SYS_SET_TID_ADDRESS) ret = sys_set_tid_address((void *)a0);
+    if (nr == SYS_DUP3) ret = sys_dup3((int)a0, (int)a1, (int)a2);
+    if (nr == SYS_PIPE2) ret = sys_pipe2((int *)a0, (int)a1);
     if (nr == SYS_READV)  ret = sys_readv((int)a0,
                                           (const posix_iovec_t *)a1, (int)a2);
     if (nr == SYS_WRITEV) ret = sys_writev((int)a0,

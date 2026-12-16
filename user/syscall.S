@@ -94,6 +94,13 @@
 .global __bk_getcwd
 .global __bk_access
 .global __bk_openat
+.global __bk_posix_read
+.global __bk_posix_write
+.global __bk_posix_close
+.global __bk_fstatat
+.global __bk_set_tid_address
+.global __bk_dup3
+.global __bk_pipe2
 .global __bk_mmap
 .global __bk_munmap
 .global __bk_mprotect
@@ -584,6 +591,41 @@ __bk_access:
 
 __bk_openat:
     mov x8, #113
+    svc #0
+    ret
+
+__bk_posix_read:
+    mov x8, #114
+    svc #0
+    ret
+
+__bk_posix_write:
+    mov x8, #115
+    svc #0
+    ret
+
+__bk_posix_close:
+    mov x8, #116
+    svc #0
+    ret
+
+__bk_fstatat:
+    mov x8, #118
+    svc #0
+    ret
+
+__bk_set_tid_address:
+    mov x8, #119
+    svc #0
+    ret
+
+__bk_dup3:
+    mov x8, #120
+    svc #0
+    ret
+
+__bk_pipe2:
+    mov x8, #121
     svc #0
     ret
 

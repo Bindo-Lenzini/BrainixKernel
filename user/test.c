@@ -1046,6 +1046,84 @@ static int run_posix_tests(void) {
         failures++;
     }
 
+    // POSIX-shaped descriptor syscalls (errno-returning variants) and the
+    // fstatat/dup3/pipe2 helpers a stock libc uses.
+    unsigned pd_bad = 0;
+    // openat() returns a kernel descriptor; the legacy open() would return a
+    // VFS proxy that only the broker RPC wrappers understand.
+    int pfd = openat(AT_FDCWD, "posix-fd-test.tmp",
+                     POSIX_O_CREAT | POSIX_O_TRUNC | POSIX_O_RDWR, 0600);
+    if (pfd < 0) {
+        pd_bad |= 1u << 0;
+    } else {
+        char pbuf[8];
+        memset(pbuf, 0, sizeof(pbuf));
+        if (__bk_posix_write(pfd, "posix", 5) != 5) pd_bad |= 1u << 1;
+        if (lseek(pfd, 0, SEEK_SET) != 0) pd_bad |= 1u << 2;
+        if (__bk_posix_read(pfd, pbuf, 5) != 5 ||
+            memcmp(pbuf, "posix", 5) != 0)
+            pd_bad |= 1u << 3;
+        if (__bk_posix_read(-1, pbuf, 1) != -EBADF) pd_bad |= 1u << 4;
+        if (__bk_posix_write(100, pbuf, 1) != -EBADF) pd_bad |= 1u << 5;
+        if (__bk_posix_read(pfd, 0, 1) != -EFAULT) pd_bad |= 1u << 6;
+        if (__bk_posix_read(pfd, pbuf, 0) != 0) pd_bad |= 1u << 7;
+        if (__bk_set_tid_address(0) != (long)getpid()) pd_bad |= 1u << 8;
+        if (__bk_posix_close(pfd) != 0) pd_bad |= 1u << 9;
+        if (__bk_posix_close(pfd) != -EBADF) pd_bad |= 1u << 10;
+    }
+
+    posix_stat_t pst;
+    posix_stat_t sst;
+    if (fstatat(AT_FDCWD, "hello.txt", &pst, 0) != 0 ||
+        stat("hello.txt", &sst) != 0 || !S_ISREG(pst.st_mode) ||
+        pst.st_ino != sst.st_ino || pst.st_size != sst.st_size)
+        pd_bad |= 1u << 11;
+    errno = 0;
+    if (fstatat(AT_FDCWD, "posix-missing.tmp", &pst, 0) != -1 ||
+        errno != ENOENT)
+        pd_bad |= 1u << 12;
+    errno = 0;
+    if (fstatat(1, "relative.tmp", &pst, 0) != -1 || errno != ENOTDIR)
+        pd_bad |= 1u << 13;
+    if (fstatat(AT_FDCWD, "/", &pst, 0) != 0 || !S_ISDIR(pst.st_mode))
+        pd_bad |= 1u << 14;
+
+    int dp[2] = { -1, -1 };
+    if (pipe2(dp, POSIX_O_CLOEXEC | POSIX_O_NONBLOCK) != 0) {
+        pd_bad |= 1u << 15;
+    } else {
+        if (fcntl(dp[0], F_GETFD) != FD_CLOEXEC ||
+            fcntl(dp[1], F_GETFD) != FD_CLOEXEC ||
+            (fcntl(dp[0], F_GETFL) & POSIX_O_NONBLOCK) == 0 ||
+            (fcntl(dp[1], F_GETFL) & POSIX_O_NONBLOCK) == 0)
+            pd_bad |= 1u << 16;
+        if (write(dp[1], "dup", 3) != 3) pd_bad |= 1u << 17;
+        char dbuf[4];
+        memset(dbuf, 0, sizeof(dbuf));
+        if (read(dp[0], dbuf, 3) != 3 || memcmp(dbuf, "dup", 3) != 0)
+            pd_bad |= 1u << 18;
+        errno = 0;
+        if (dup3(dp[1], dp[1], 0) != -1 || errno != EINVAL)
+            pd_bad |= 1u << 19;
+        errno = 0;
+        if (dup3(dp[1], 9, 0x400000) != -1 || errno != EINVAL)
+            pd_bad |= 1u << 20;
+        if (dup3(dp[1], 9, POSIX_O_CLOEXEC) != 9) {
+            pd_bad |= 1u << 21;
+        } else {
+            if (fcntl(9, F_GETFD) != FD_CLOEXEC) pd_bad |= 1u << 22;
+            close(9);
+        }
+        close(dp[0]);
+        close(dp[1]);
+    }
+    if (pd_bad == 0) {
+        puts("[posix] errno read/write/close, fstatat, dup3 and pipe2");
+    } else {
+        printf("[posix] posix fd syscalls failed: bad=0x%x\n", pd_bad);
+        failures++;
+    }
+
     return failures;
 }
 
