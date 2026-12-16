@@ -110,15 +110,45 @@ static volatile int g_sig_usr2;
 static volatile int g_sig_chld;
 static volatile int g_sig_eintr;
 static volatile int g_sig_restart;
+static volatile int g_sig_siginfo;
+static volatile int g_si_signo;
+static volatile int g_si_code;
+static volatile int g_si_pid;
+static volatile int g_si_uid;
+static volatile int g_si_uc_ok;
+static volatile int g_chld_pid;
+static volatile int g_chld_status;
+static volatile int g_chld_code;
 
 static void sig_usr1_handler(int signo) {
     if (signo == SIGUSR1) g_sig_usr1++;
     else g_sig_usr1 += 100;
 }
 static void sig_usr2_handler(int signo) { (void)signo; g_sig_usr2++; }
-static void sig_chld_handler(int signo) { (void)signo; g_sig_chld++; }
+static void sig_chld_handler(int signo, posix_siginfo_t *si, void *ctx) {
+    (void)signo;
+    (void)ctx;
+    g_sig_chld++;
+    if (si) {
+        g_chld_pid = si->_sifields._chld.si_pid;
+        g_chld_status = si->_sifields._chld.si_status;
+        g_chld_code = si->si_code;
+    }
+}
 static void sig_eintr_handler(int signo) { (void)signo; g_sig_eintr++; }
 static void sig_restart_handler(int signo) { (void)signo; g_sig_restart++; }
+static void sig_siginfo_handler(int signo, posix_siginfo_t *si, void *ctx) {
+    g_sig_siginfo++;
+    g_si_signo = signo;
+    if (si) {
+        g_si_code = si->si_code;
+        g_si_pid = si->_sifields._kill.si_pid;
+        g_si_uid = (int)si->_sifields._kill.si_uid;
+    }
+    posix_ucontext_t *uc = (posix_ucontext_t *)ctx;
+    g_si_uc_ok = uc && uc->uc_mcontext.pc != 0 &&
+                 uc->uc_mcontext.sp != 0;
+}
 
 static int wait_child(int child) {
     int status = IPC_EAGAIN;
@@ -132,6 +162,8 @@ static int wait_child(int child) {
 static int run_posix_signal_tests(void) {
     int failures = 0;
     int ok = 1;
+    int step = 0;
+    posix_sigaction_t sa;
 
     g_sig_usr1 = 0;
     void (*prev)(int) = signal(SIGUSR1, sig_usr1_handler);
@@ -141,6 +173,7 @@ static int run_posix_signal_tests(void) {
     if (ok && kill(getpid(), SIGUSR1) != 0) ok = 0;
     if (ok && g_sig_usr1 != 2) ok = 0;
 
+    step = 2;
     // Handler must not run on signal()/sigaction() itself.
     (void)signal(SIGUSR1, prev == SIG_ERR ? SIG_DFL : prev);
     if (ok && g_sig_usr1 != 2) ok = 0;
@@ -159,8 +192,8 @@ static int run_posix_signal_tests(void) {
     if (ok && sigprocmask(SIG_SETMASK, &oldset, 0) != 0) ok = 0;
     (void)signal(SIGUSR2, SIG_DFL);
 
+    step = 3;
     // SIGKILL/SIGSTOP cannot be caught; bad targets/signals are rejected.
-    posix_sigaction_t sa;
     sa.handler = sig_usr1_handler;
     sa.flags = 0;
     sa.restorer = 0;
@@ -179,20 +212,51 @@ static int run_posix_signal_tests(void) {
                 bad_pid == -1 && bad_pid_errno == EINVAL))
         ok = 0;
 
-    // SIGCHLD is posted when a child exits.
+    step = 4;
+    // SIGCHLD is posted with siginfo (pid/status/code) when a child exits.
     g_sig_chld = 0;
-    (void)signal(SIGCHLD, sig_chld_handler);
+    g_chld_pid = -1;
+    g_chld_status = -1;
+    g_chld_code = -1;
+    sa.handler = (void (*)(int))(uintptr_t)sig_chld_handler;
+    sa.flags = SA_SIGINFO;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sigaction(SIGCHLD, &sa, 0) != 0) ok = 0;
     int child = ok ? fork() : -1;
     if (child == 0) exit(7);
     if (child > 0) {
         if (wait_child(child) != 7) ok = 0;
         for (int i = 0; i < 2000 && g_sig_chld == 0; i++) yield();
-        if (g_sig_chld == 0) ok = 0;
+        if (g_sig_chld == 0 || g_chld_pid != child ||
+            g_chld_status != 7 || g_chld_code != CLD_EXITED)
+            ok = 0;
     } else {
         ok = 0;
     }
     (void)signal(SIGCHLD, SIG_DFL);
 
+    step = 5;
+    // SA_SIGINFO passes a siginfo_t and a compact ucontext_t.
+    g_sig_siginfo = 0;
+    g_si_signo = -1;
+    g_si_code = -1;
+    g_si_pid = -1;
+    g_si_uid = -1;
+    g_si_uc_ok = 0;
+    sa.handler = (void (*)(int))(uintptr_t)sig_siginfo_handler;
+    sa.flags = SA_SIGINFO;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sigaction(SIGUSR1, &sa, 0) != 0) ok = 0;
+    if (ok && kill(getpid(), SIGUSR1) != 0) ok = 0;
+    if (ok && (g_sig_siginfo != 1 || g_si_signo != SIGUSR1 ||
+               g_si_code != SI_USER || g_si_pid != (int)getpid() ||
+               g_si_uid != (int)geteuid() || !g_si_uc_ok))
+        ok = 0;
+    (void)signal(SIGUSR1, SIG_DFL);
+
+    step = 6;
     // A caught signal interrupts a blocking nanosleep with EINTR, and the
     // handler runs before the wrapper returns.
     g_sig_eintr = 0;
@@ -201,15 +265,25 @@ static int run_posix_signal_tests(void) {
     sa.restorer = 0;
     sa.mask = 0;
     if (sigaction(SIGUSR1, &sa, 0) != 0) ok = 0;
+    // Handshake: the child only starts its delay once the parent has sent the
+    // go byte, so the signal cannot be delivered before nanosleep() begins.
+    int sync_fds[2] = {-1, -1};
+    if (ok && ipc_pair(sync_fds) != 0) ok = 0;
     child = ok ? fork() : -1;
     if (child == 0) {
-        posix_timespec_t delay = {0, 50000000LL};
+        close(sync_fds[1]);
+        char go[1];
+        (void)ipc_recv_wait(sync_fds[0], go, sizeof(go));
+        posix_timespec_t delay = {0, 200000000LL};
         (void)nanosleep(&delay, 0);
         (void)kill(getppid(), SIGUSR1);
         exit(0);
     }
     if (child > 0) {
-        posix_timespec_t req = {0, 800000000LL};
+        close(sync_fds[0]);
+        (void)ipc_send(sync_fds[1], "g", 1);
+        close(sync_fds[1]);
+        posix_timespec_t req = {1, 0};
         errno = 0;
         int sleep_ret = nanosleep(&req, 0);
         int sleep_errno = errno;
@@ -219,7 +293,10 @@ static int run_posix_signal_tests(void) {
     } else {
         ok = 0;
     }
+    if (sync_fds[0] >= 0) close(sync_fds[0]);
+    if (sync_fds[1] >= 0) close(sync_fds[1]);
 
+    step = 7;
     // SA_RESTART restarts a blocking IPC receive after the handler returns.
     g_sig_restart = 0;
     sa.handler = sig_restart_handler;
@@ -229,9 +306,14 @@ static int run_posix_signal_tests(void) {
     if (sigaction(SIGUSR1, &sa, 0) != 0) ok = 0;
     int restart_fds[2] = {-1, -1};
     if (ok && ipc_pair(restart_fds) != 0) ok = 0;
+    int go_fds[2] = {-1, -1};
+    if (ok && ipc_pair(go_fds) != 0) ok = 0;
     child = ok ? fork() : -1;
     if (child == 0) {
         close(restart_fds[1]);
+        close(go_fds[1]);
+        char go[1];
+        (void)ipc_recv_wait(go_fds[0], go, sizeof(go));
         posix_timespec_t delay = {0, 50000000LL};
         (void)nanosleep(&delay, 0);
         (void)kill(getppid(), SIGUSR1);
@@ -240,6 +322,9 @@ static int run_posix_signal_tests(void) {
     }
     if (child > 0) {
         close(restart_fds[0]);
+        close(go_fds[0]);
+        (void)ipc_send(go_fds[1], "g", 1);
+        close(go_fds[1]);
         char msg[8] = {0};
         long got = ipc_recv_wait(restart_fds[1], msg, sizeof(msg));
         if (got != 7 || memcmp(msg, "restart", 7) != 0 ||
@@ -251,25 +336,39 @@ static int run_posix_signal_tests(void) {
     }
     if (restart_fds[0] >= 0) close(restart_fds[0]);
     if (restart_fds[1] >= 0) close(restart_fds[1]);
+    if (go_fds[0] >= 0) close(go_fds[0]);
+    if (go_fds[1] >= 0) close(go_fds[1]);
     (void)signal(SIGUSR1, SIG_DFL);
 
+    step = 8;
     // A fatal default action terminates the target with status 128+signo.
+    // The child yields forever so it cannot exit on its own before the kill
+    // arrives (which would race the SIGKILL test).
     child = ok ? fork() : -1;
     if (child == 0) {
-        for (int i = 0; i < 2000; i++) yield();
-        exit(0);
+        for (;;) yield();
     }
     if (child > 0) {
-        if (kill(child, SIGKILL) != 0) ok = 0;
-        if (wait_child(child) != 128 + SIGKILL) ok = 0;
+        int kret = kill(child, SIGKILL);
+        if (kret != 0) {
+            // The child never exits on its own, so do not wait for it here.
+            printf("[posix] sigkill check: kill=%d\n", kret);
+            ok = 0;
+        } else {
+            int status = wait_child(child);
+            if (status != 128 + SIGKILL) {
+                printf("[posix] sigkill check: status=%d\n", status);
+                ok = 0;
+            }
+        }
     } else {
         ok = 0;
     }
 
     if (ok) {
-        puts("[posix] signals: handler, mask, kill, SIGKILL, SIGCHLD, EINTR and SA_RESTART");
+        puts("[posix] signals: handler, mask, kill, SIGKILL, SIGCHLD, siginfo, EINTR and SA_RESTART");
     } else {
-        puts("[posix] signals failed");
+        printf("[posix] signals failed at step %d\n", step);
         failures++;
     }
     return failures;

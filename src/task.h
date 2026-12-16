@@ -89,6 +89,9 @@ typedef struct task {
     uint64_t      heap_end;
     uint64_t      parent_id;
     uint64_t      exit_code;
+    // Non-zero when the task was terminated by a signal (the signal number).
+    // Used for SIGCHLD si_code/si_status while exit_code stays 128+signo.
+    int           exit_signal;
     // Non-zero while the task is executing a syscall. Kept per task (not per
     // CPU) so blocking syscalls and per-CPU idle tasks cannot inherit it.
     volatile int  in_syscall;

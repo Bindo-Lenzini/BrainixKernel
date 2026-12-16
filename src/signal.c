@@ -45,6 +45,13 @@ void signal_task_init(task_signal_t *sig) {
     sig->restart_armed = 0;
     sig->restart_frame = 0;
     for (int i = 0; i < 6; i++) sig->restart_args[i] = 0;
+    for (int i = 0; i < SIGNAL_MAX; i++) {
+        sig->info[i].code = 0;
+        sig->info[i].pid = 0;
+        sig->info[i].uid = 0;
+        sig->info[i].status = 0;
+        sig->info[i].addr = 0;
+    }
 }
 
 void signal_task_fork(task_signal_t *dst, const task_signal_t *src) {
@@ -64,6 +71,13 @@ void signal_task_fork(task_signal_t *dst, const task_signal_t *src) {
     dst->restart_armed = 0;
     dst->restart_frame = 0;
     for (int i = 0; i < 6; i++) dst->restart_args[i] = 0;
+    for (int i = 0; i < SIGNAL_MAX; i++) {
+        dst->info[i].code = 0;
+        dst->info[i].pid = 0;
+        dst->info[i].uid = 0;
+        dst->info[i].status = 0;
+        dst->info[i].addr = 0;
+    }
 }
 
 void signal_task_exec(task_signal_t *sig) {
@@ -81,6 +95,13 @@ void signal_task_exec(task_signal_t *sig) {
     sig->restart_armed = 0;
     sig->restart_frame = 0;
     for (int i = 0; i < 6; i++) sig->restart_args[i] = 0;
+    for (int i = 0; i < SIGNAL_MAX; i++) {
+        sig->info[i].code = 0;
+        sig->info[i].pid = 0;
+        sig->info[i].uid = 0;
+        sig->info[i].status = 0;
+        sig->info[i].addr = 0;
+    }
 }
 
 int signal_action_set(task_signal_t *sig, int signo,
@@ -140,9 +161,16 @@ int signal_mask_set(task_signal_t *sig, int how, uint64_t set,
     return 0;
 }
 
-void signal_post(task_signal_t *sig, int signo) {
+void signal_post_info(task_signal_t *sig, int signo,
+                      const signal_info_t *info) {
     if (!sig || !posix_signal_valid(signo)) return;
+    if (info) sig->info[signo] = *info;
     __atomic_fetch_or(&sig->pending, 1ULL << signo, __ATOMIC_RELEASE);
+}
+
+void signal_post(task_signal_t *sig, int signo) {
+    signal_info_t info = { POSIX_SI_USER, 0, 0, 0, 0 };
+    signal_post_info(sig, signo, &info);
 }
 
 // A deliverable signal arriving while the task is blocked in (or entering) a
@@ -158,20 +186,28 @@ static void signal_note_interrupt(task_t *t) {
 
 typedef struct {
     int blocked;
+    uint64_t child_id;
+    uint32_t child_uid;
+    int32_t  status;
+    int32_t  code;
 } wake_ctx_t;
 
 static int post_child_exit_cb(task_t *t, void *v) {
     wake_ctx_t *ctx = (wake_ctx_t *)v;
     if (t->state == TASK_DEAD || t->state == TASK_REAPED) return 1;
-    signal_post(&t->sig, POSIX_SIGCHLD);
+    signal_info_t info = {
+        ctx->code, (int32_t)ctx->child_id, ctx->child_uid, ctx->status, 0
+    };
+    signal_post_info(&t->sig, POSIX_SIGCHLD, &info);
     signal_note_interrupt(t);
     if (t->state == TASK_BLOCKED) ctx->blocked = 1;
     return 1;
 }
 
-void signal_notify_child_exit(uint64_t parent_id) {
+void signal_notify_child_exit(uint64_t parent_id, uint64_t child_id,
+                              uint32_t child_uid, int32_t status, int32_t code) {
     if (parent_id == 0) return;
-    wake_ctx_t ctx = { 0 };
+    wake_ctx_t ctx = { 0, child_id, child_uid, status, code };
     (void)sched_with_task(parent_id, post_child_exit_cb, &ctx);
     if (ctx.blocked) (void)sched_wake_blocked();
 }
@@ -202,7 +238,14 @@ static int signal_send_cb(task_t *t, void *v) {
             return 1;
         }
     }
-    signal_post(&t->sig, ctx->signo);
+    signal_info_t info = {
+        POSIX_SI_USER,
+        (int32_t)ctx->sender->id,
+        ctx->sender->cred ? ctx->sender->cred->euid : 0,
+        0,
+        0
+    };
+    signal_post_info(&t->sig, ctx->signo, &info);
     signal_note_interrupt(t);
     if (t->state == TASK_BLOCKED) ctx->blocked = 1;
     return 1;
@@ -298,9 +341,48 @@ int signal_next_deliverable(const task_signal_t *sig) {
 }
 
 static uint64_t signal_terminate(task_t *cur, int signo, uint64_t sp) {
+    cur->exit_signal = signo;
     cur->exit_code = (uint64_t)(128 + signo);
     sched_mark_current_dead(cur->exit_code);
     return sched_yield_from_frame(sp);
+}
+
+static void signal_build_siginfo(posix_siginfo_t *si, int signo,
+                                 const signal_info_t *info) {
+    for (int i = 0; i < 28; i++) si->_sifields._pad[i] = 0;
+    si->si_signo = signo;
+    si->si_errno = 0;
+    si->si_code = info->code;
+    si->__pad0 = 0;
+
+    if (signo == POSIX_SIGCHLD) {
+        si->_sifields._chld.si_pid = info->pid;
+        si->_sifields._chld.si_uid = info->uid;
+        si->_sifields._chld.si_status = info->status;
+    } else if (signo == POSIX_SIGSEGV || signo == POSIX_SIGBUS ||
+               signo == POSIX_SIGILL || signo == POSIX_SIGFPE ||
+               signo == POSIX_SIGTRAP) {
+        si->_sifields._fault.si_addr = (void *)(uintptr_t)info->addr;
+    } else {
+        si->_sifields._kill.si_pid = info->pid;
+        si->_sifields._kill.si_uid = info->uid;
+    }
+}
+
+static void signal_build_ucontext(posix_ucontext_t *uc, const uint64_t *f,
+                                  uint64_t oldmask) {
+    uc->uc_flags = 0;
+    uc->uc_link = 0;
+    uc->uc_stack.ss_sp = 0;
+    uc->uc_stack.ss_flags = 0;
+    uc->uc_stack.ss_size = 0;
+    uc->uc_sigmask.bits = oldmask;
+    uc->__pad = 0;
+    uc->uc_mcontext.fault_address = 0;
+    for (int i = 0; i < 31; i++) uc->uc_mcontext.regs[i] = f[i];
+    uc->uc_mcontext.sp = f[FRAME_SP];
+    uc->uc_mcontext.pc = f[FRAME_ELR];
+    uc->uc_mcontext.pstate = f[FRAME_SPSR];
 }
 
 uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
@@ -343,9 +425,15 @@ uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
 
         // Build the user signal frame below the interrupted stack pointer.
         uint64_t user_sp = f[FRAME_SP];
-        if (user_sp < sizeof(signal_frame_t))
+        uint64_t frame_bytes = sizeof(signal_frame_t);
+        uint64_t extra_bytes = (cur->sig.flags[signo] & POSIX_SA_SIGINFO)
+            ? sizeof(posix_siginfo_t) + sizeof(posix_ucontext_t) : 0;
+        uint64_t total_bytes = frame_bytes + extra_bytes;
+        if (user_sp < total_bytes + 16)
             return signal_terminate(cur, POSIX_SIGSEGV, sp);
-        uint64_t frame_va = (user_sp - sizeof(signal_frame_t)) & ~0xFULL;
+        uint64_t frame_va = (user_sp - total_bytes) & ~0xFULL;
+        uint64_t info_va = frame_va + frame_bytes;
+        uint64_t ucontext_va = info_va + sizeof(posix_siginfo_t);
 
         // Tie a pending SA_RESTART to the frame we are about to enter, so only
         // this handler's sigreturn restarts the interrupted syscall.
@@ -367,6 +455,22 @@ uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
             return signal_terminate(cur, POSIX_SIGSEGV, sp);
         }
 
+        if (extra_bytes) {
+            posix_siginfo_t si;
+            signal_build_siginfo(&si, signo, &cur->sig.info[signo]);
+            if (copy_to_user((void *)(uintptr_t)info_va, &si, sizeof(si)) < 0) {
+                if (switched) *switched = 1;
+                return signal_terminate(cur, POSIX_SIGSEGV, sp);
+            }
+            posix_ucontext_t uc;
+            signal_build_ucontext(&uc, f, cur->sig.blocked);
+            if (copy_to_user((void *)(uintptr_t)ucontext_va, &uc,
+                             sizeof(uc)) < 0) {
+                if (switched) *switched = 1;
+                return signal_terminate(cur, POSIX_SIGSEGV, sp);
+            }
+        }
+
         uint64_t newmask = cur->sig.blocked | cur->sig.mask[signo];
         if (!(cur->sig.flags[signo] & POSIX_SA_NODEFER)) newmask |= bit;
         cur->sig.blocked = posix_sigset_sanitize(newmask);
@@ -374,6 +478,10 @@ uint64_t signal_deliver_frame(uint64_t sp, int *switched) {
             cur->sig.handler[signo] = 0;
 
         f[0] = (uint64_t)signo;                     // x0 = signal number
+        if (extra_bytes) {
+            f[1] = info_va;                         // x1 = siginfo_t *
+            f[2] = ucontext_va;                     // x2 = ucontext_t *
+        }
         f[30] = cur->sig.restorer[signo];           // x30 = trampoline
         f[FRAME_ELR] = handler;
         f[FRAME_SPSR] = SPSR_EL0T_UNMASKED;
@@ -393,6 +501,7 @@ uint64_t signal_rt_sigreturn(uint64_t sp) {
         sf.elr == 0 || sf.elr >= USER_VA_LIMIT ||
         sf.sp >= USER_VA_LIMIT) {
         if (cur) {
+            cur->exit_signal = POSIX_SIGSEGV;
             cur->exit_code = (uint64_t)(128 + POSIX_SIGSEGV);
             sched_mark_current_dead(cur->exit_code);
         }

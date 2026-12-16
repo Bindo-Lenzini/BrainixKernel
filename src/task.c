@@ -104,6 +104,7 @@ static task_t *alloc_task(const char *name,
     t->heap_end   = 0;
     t->parent_id  = 0;
     t->exit_code  = 0;
+    t->exit_signal = 0;
     t->in_syscall = 0;
     t->switched_out = 0;
     t->dev_irq_count = 0;
@@ -627,6 +628,7 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->asid       = new_asid;
     child->parent_id  = parent->id;
     child->exit_code  = 0;
+    child->exit_signal = 0;
     child->heap_end   = parent->heap_end;
     child->mmap_base  = parent->mmap_base;
     signal_task_fork(&child->sig, &parent->sig);

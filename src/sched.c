@@ -197,7 +197,15 @@ void sched_mark_current_dead(uint64_t exit_code) {
 
     // POSIX: a child's death posts SIGCHLD to its parent (default: ignored).
 #ifndef SCHED_HOST_TEST
-    if (parent_id != 0) signal_notify_child_exit(parent_id);
+    if (parent_id != 0 && current) {
+        uint32_t child_uid = current->cred ? current->cred->euid : 0;
+        int32_t status = current->exit_signal
+            ? current->exit_signal : (int32_t)exit_code;
+        int32_t code = current->exit_signal
+            ? POSIX_CLD_KILLED : POSIX_CLD_EXITED;
+        signal_notify_child_exit(parent_id, current->id, child_uid,
+                                 status, code);
+    }
 #else
     (void)parent_id;
 #endif

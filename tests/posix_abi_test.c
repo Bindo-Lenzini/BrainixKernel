@@ -290,6 +290,34 @@ static void test_signal_helpers(void) {
           offsetof(posix_sigaction_t, mask) == 24,
           "kernel sigaction field offsets");
 
+    check(sizeof(posix_siginfo_t) == 128,
+          "siginfo_t is 128 bytes");
+    check(offsetof(posix_siginfo_t, si_signo) == 0 &&
+          offsetof(posix_siginfo_t, si_errno) == 4 &&
+          offsetof(posix_siginfo_t, si_code) == 8 &&
+          offsetof(posix_siginfo_t, _sifields) == 16,
+          "siginfo_t header offsets");
+    check(offsetof(posix_siginfo_t, _sifields._kill.si_pid) == 16 &&
+          offsetof(posix_siginfo_t, _sifields._kill.si_uid) == 20 &&
+          offsetof(posix_siginfo_t, _sifields._chld.si_status) == 24 &&
+          offsetof(posix_siginfo_t, _sifields._fault.si_addr) == 16,
+          "siginfo_t kill/child/fault field offsets");
+    check(SI_USER == 0 && SI_KERNEL == 0x80 && SI_QUEUE == -1 &&
+          SI_TKILL == -6 && CLD_EXITED == 1 && CLD_KILLED == 2,
+          "siginfo si_code values match Linux");
+    check(offsetof(posix_ucontext_t, uc_flags) == 0 &&
+          offsetof(posix_ucontext_t, uc_link) == 8 &&
+          offsetof(posix_ucontext_t, uc_stack) == 16 &&
+          offsetof(posix_ucontext_t, uc_sigmask) == 40 &&
+          offsetof(posix_ucontext_t, uc_mcontext) == 56,
+          "compact ucontext field offsets");
+    check(sizeof(posix_mcontext_t) == 280 &&
+          offsetof(posix_mcontext_t, regs) == 8 &&
+          offsetof(posix_mcontext_t, sp) == 256 &&
+          offsetof(posix_mcontext_t, pc) == 264 &&
+          offsetof(posix_mcontext_t, pstate) == 272,
+          "compact mcontext register layout");
+
     check(posix_signal_valid(1) && posix_signal_valid(SIGKILL) &&
           posix_signal_valid(31) && !posix_signal_valid(0) &&
           !posix_signal_valid(32) && !posix_signal_valid(-1),

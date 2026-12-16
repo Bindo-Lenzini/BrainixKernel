@@ -259,6 +259,36 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-16 — `SA_SIGINFO` and `siginfo_t` (Roadmap 2.0 item 3)
+
+`rt_sigaction` now honors `SA_SIGINFO`. `include/posix_abi.h` gained the Linux
+AArch64 `siginfo_t` (128 bytes: `si_signo`/`si_errno`/`si_code` plus the
+`_kill`/`_chld`/`_fault` union), the `SI_*`/`CLD_*` codes, and a compact
+`ucontext_t`/`mcontext_t` carrying the interrupted registers, SP/PC/PSTATE and
+the saved mask.
+
+- **Delivery**: an `SA_SIGINFO` action writes the `siginfo_t` and `ucontext_t`
+  above the signal frame and enters the handler as
+  `handler(signo, siginfo_t *, ucontext_t *)`; plain handlers keep the single
+  `handler(signo)` argument.
+- **Origins**: each pending signal records where it came from (`signal_info_t`).
+  `kill` stores `SI_USER` with the sender pid/uid, and a child's exit stores the
+  `SIGCHLD` payload (`si_pid`, `si_status`, `CLD_EXITED`/`CLD_KILLED`); fatal
+  signals also record `task_t.exit_signal` so the parent can tell a signal
+  death from a normal exit.
+- **Limits**: the `ucontext_t` is Brainix's compact layout, not Linux's fixed
+  sigcontext; alternate stacks are still absent; and kernel faults do not raise
+  catchable `SIGSEGV`/`SIGBUS`/`SIGILL` yet, so `si_addr` is never produced.
+- **Validation**: host ABI tests pin the `siginfo_t` size and field offsets and
+  the `SI_*`/`CLD_*` values (1320 checks, 0 fail). The guest suite checks the
+  `SIGCHLD` siginfo (pid/status/code) and an `SA_SIGINFO` `SIGUSR1` handler that
+  inspects `si_code`/`si_pid`/`si_uid` and the ucontext PC/SP; the `SIGKILL`
+  test child now yields forever so the kill cannot race a normal exit, and the
+  `EINTR`/`SA_RESTART` tests hand-shake with the child over an IPC pair before
+  sleeping. `SMOKE_OK` ×12.
+- **Follow-ups**: `nanosleep` remaining time, `clock_nanosleep`, `fcntl`/
+  `ioctl`, `readv`/`writev`, and the `getcwd`/`access`/`openat` layer.
+
 ### 2026-12-16 — Signal-interrupted blocking syscalls (EINTR/SA_RESTART)
 
 Blocking syscalls now honor POSIX signal interruption. A deliverable signal
@@ -274,11 +304,12 @@ pointer is still not filled. `signal_action_set` now preserves `SA_RESTART`
 (it was previously stripped), and the scheduler declines to block when a signal
 arrived between the EAGAIN result and the block.
 
-- **Validation**: the guest signal test now interrupts an 800 ms `nanosleep`
-  with a child-sent `SIGUSR1` and checks `-1`/`EINTR` plus handler execution,
-  then blocks in `ipc_recv_wait` with `SA_RESTART` and checks that the handler
-  runs and the receive still returns the child's message. `make host-test`
-  remains 1314 PASS / 0 FAIL; QEMU smoke passes (`SMOKE_OK`).
+- **Validation**: the guest signal test interrupts a 1 s `nanosleep` with a
+  child-sent `SIGUSR1` (the child is released by an IPC handshake so the signal
+  cannot arrive before the sleep starts) and checks `-1`/`EINTR` plus handler
+  execution, then blocks in `ipc_recv_wait` with `SA_RESTART` and checks that
+  the handler runs and the receive still returns the child's message.
+  `make host-test` remains 1314 PASS / 0 FAIL; QEMU smoke passes (`SMOKE_OK`).
 - **Follow-ups**: `SA_SIGINFO`/`siginfo_t`, `nanosleep` remaining time,
   `clock_nanosleep`, `fcntl`/`ioctl`, `readv`/`writev`, and the
   `getcwd`/`access`/`openat`-compatible layer.
@@ -308,6 +339,13 @@ contexts other than rewriting the frame the CPU is about to restore.
   forces `SPSR_EL0t`, and restores the blocked mask. Delivery runs on syscall
   exit and on timer-IRQ return to EL0, so a compute-bound task still observes
   `SIGKILL`.
+- **`SA_SIGINFO` payload**: when the action sets `SA_SIGINFO`, the same
+  delivery also writes a 128-byte `posix_siginfo_t` and a compact
+  `posix_ucontext_t` (registers, SP/PC/PSTATE, saved mask) above the signal
+  frame and enters the handler as `handler(signo, siginfo_t *, ucontext_t *)`.
+  Signal origins are recorded per signal (`signal_info_t`): `kill` fills
+  `si_pid`/`si_uid` with `SI_USER`, and child exit fills the `SIGCHLD` branch
+  with `si_pid`, `si_status`, and `CLD_EXITED`/`CLD_KILLED`.
 - **Semantics**: `SA_NODEFER`, `SA_RESETHAND`, and per-action masks are honored.
   A deliverable signal that arrives while a task is blocked in a syscall wakes
   it; the syscall returns `EINTR`, except that `SA_RESTART` re-issues the
@@ -327,8 +365,7 @@ contexts other than rewriting the frame the CPU is about to restore.
   unblocked delivery, `SIGKILL` rejection by `sigaction`, bad pid/signal errors,
   `SIGCHLD` on child exit, and a `SIGKILL`ed child reaped with status 137.
   `make host-test` passes 1314 checks (0 fail) and QEMU smoke passes
-  (`SMOKE_OK` ×3). Signals that interrupt blocking syscalls, `SA_SIGINFO`
-  siginfo payloads, alternate stacks, and job control remain follow-up work.
+  (`SMOKE_OK` ×3).
 
 ### 2026-12-16 — Anonymous `mmap`/`munmap`/`mprotect` (Roadmap 2.0 item 3, VM prerequisite)
 
@@ -1227,7 +1264,7 @@ certification.
   POSIX syscalls (89–105) report negative POSIX errnos, while legacy syscalls
   and the stdio read/write paths keep their historical `-1`/`-2` sentinels.
   `getrandom` uses the kernel PRNG (flags are validated but do not alter the
-  source), `nanosleep` has no signal interruption/remaining-time report yet, and
+  source), `nanosleep` does not fill the remaining-time pointer yet, and
   `stat`/`fstat` report synthetic metadata for non-BKFS descriptors. `mmap`
   supports only private anonymous mappings (no file-backed/shared/demand-paged
   mappings yet) and `munmap` frees pages without reusing the VA range; there is
@@ -1236,8 +1273,11 @@ certification.
   signal wakes a task blocked in a syscall and the syscall reports `EINTR`;
   `SA_RESTART` re-issues the interrupted syscall after the handler, but
   `nanosleep` never restarts and its remaining-time pointer is not filled.
-  `SA_SIGINFO` handlers do not receive a `siginfo_t`, alternate signal stacks
-  and process groups are absent, and job-control stop signals are accepted but
+  `SA_SIGINFO` handlers get a `siginfo_t` and a compact Brainix
+  `ucontext_t` (not the full Linux 4 KB sigcontext), kernel faults do not yet
+  raise catchable `SIGSEGV`/`SIGBUS`/`SIGILL` (a bad user access kills the task
+  directly, so `si_addr` is never produced), alternate signal stacks and
+  process groups are absent, and job-control stop signals are accepted but
   ignored. Initrd remains
   read-only, has no per-file metadata beyond mode `0444`, and treats `.elf`
   entries as executable based on their name.
@@ -1333,7 +1373,7 @@ and QEMU smoke green at each step:
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
 | 2 | Real ARM64 hardware | Planned |
-| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–105, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, and `EINTR`/`SA_RESTART` for blocking syscalls); full musl integration, `SA_SIGINFO`, file-backed mappings, and the broader libc surface next |
+| 3 | POSIX/musl layer | **In progress** — POSIX/musl ABI foundation landed (syscalls 89–105, `include/posix_abi.h`, `user/posix.c`, VFS proxy `lseek`/`fstat`, nanosleep sleep/wake, anonymous `mmap`/`munmap`/`mprotect` with COW-safe `mprotect`, frame-based signals with `kill`/`sigaction`/`sigprocmask`/`sigreturn`, `SIGCHLD`, `EINTR`/`SA_RESTART` for blocking syscalls, and `SA_SIGINFO`/`siginfo_t`); full musl integration, file-backed mappings, `clock_nanosleep`/`fcntl`/`ioctl`/`readv`/`writev`/`openat`, and the broader libc surface next |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
 | 5 | User environment / BKOS | Planned |
 | 6 | ABI stabilization and process | Planned |

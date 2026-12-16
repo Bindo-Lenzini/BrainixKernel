@@ -306,6 +306,79 @@ typedef struct {
     uint64_t mask;
 } posix_sigaction_t;
 
+// Linux AArch64 `siginfo_t` (128 bytes). `si_code` values and the SIGCHLD
+// sub-codes match asm-generic; `_sifields` is padded to the full 112 bytes so
+// a musl program can read the kernel-filled structure directly.
+#define POSIX_SI_USER    0
+#define POSIX_SI_KERNEL  0x80
+#define POSIX_SI_QUEUE   (-1)
+#define POSIX_SI_TIMER   (-2)
+#define POSIX_SI_MESGQ   (-3)
+#define POSIX_SI_ASYNCIO (-4)
+#define POSIX_SI_SIGIO   (-5)
+#define POSIX_SI_TKILL   (-6)
+
+#define POSIX_CLD_EXITED   1
+#define POSIX_CLD_KILLED   2
+#define POSIX_CLD_DUMPED   3
+#define POSIX_CLD_TRAPPED  4
+#define POSIX_CLD_STOPPED  5
+#define POSIX_CLD_CONTINUED 6
+
+typedef struct {
+    int32_t  si_signo;
+    int32_t  si_errno;
+    int32_t  si_code;
+    int32_t  __pad0;
+    union {
+        struct {
+            int32_t  si_pid;
+            uint32_t si_uid;
+        } _kill;
+        struct {
+            int32_t  si_pid;
+            uint32_t si_uid;
+            int32_t  si_status;
+            int32_t  __pad;
+            uint64_t si_utime;
+            uint64_t si_stime;
+        } _chld;
+        struct {
+            void    *si_addr;
+        } _fault;
+        int32_t _pad[28];
+    } _sifields;
+} posix_siginfo_t;
+
+// Compact Brainix `ucontext_t` for the third SA_SIGINFO argument. The layout
+// is intentionally smaller than Linux's 4 KB-reserved sigcontext; it carries
+// the interrupted general registers, SP/PC/PSTATE, and signal mask so a handler
+// can inspect the context. A future musl port can grow this without changing
+// the siginfo ABI.
+typedef struct {
+    uint64_t ss_sp;
+    int32_t  ss_flags;
+    uint32_t __pad;
+    uint64_t ss_size;
+} posix_stack_t;
+
+typedef struct {
+    uint64_t fault_address;
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+} posix_mcontext_t;
+
+typedef struct posix_ucontext {
+    uint64_t          uc_flags;
+    struct posix_ucontext *uc_link;
+    posix_stack_t     uc_stack;
+    posix_sigset_t    uc_sigmask;
+    uint32_t          __pad;
+    posix_mcontext_t  uc_mcontext;
+} posix_ucontext_t;
+
 static inline int posix_signal_valid(int sig) {
     return sig >= 1 && sig < POSIX_NSIG;
 }
@@ -443,6 +516,38 @@ static inline uint64_t posix_sigset_sanitize(uint64_t bits) {
 #define SIG_BLOCK    POSIX_SIG_BLOCK
 #define SIG_UNBLOCK  POSIX_SIG_UNBLOCK
 #define SIG_SETMASK  POSIX_SIG_SETMASK
+#ifndef SI_USER
+#define SI_USER     POSIX_SI_USER
+#endif
+#ifndef SI_KERNEL
+#define SI_KERNEL   POSIX_SI_KERNEL
+#endif
+#ifndef SI_QUEUE
+#define SI_QUEUE    POSIX_SI_QUEUE
+#endif
+#ifndef SI_TIMER
+#define SI_TIMER    POSIX_SI_TIMER
+#endif
+#ifndef SI_MESGQ
+#define SI_MESGQ    POSIX_SI_MESGQ
+#endif
+#ifndef SI_ASYNCIO
+#define SI_ASYNCIO  POSIX_SI_ASYNCIO
+#endif
+#ifndef SI_SIGIO
+#define SI_SIGIO    POSIX_SI_SIGIO
+#endif
+#ifndef SI_TKILL
+#define SI_TKILL    POSIX_SI_TKILL
+#endif
+#ifndef CLD_EXITED
+#define CLD_EXITED    POSIX_CLD_EXITED
+#define CLD_KILLED    POSIX_CLD_KILLED
+#define CLD_DUMPED    POSIX_CLD_DUMPED
+#define CLD_TRAPPED   POSIX_CLD_TRAPPED
+#define CLD_STOPPED   POSIX_CLD_STOPPED
+#define CLD_CONTINUED POSIX_CLD_CONTINUED
+#endif
 #endif
 
 // ---------------------------------------------------------------------------
