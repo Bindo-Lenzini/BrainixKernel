@@ -203,6 +203,10 @@ static unsigned char g_thread_stacks[2][THREAD_STACK_SIZE]
     __attribute__((aligned(16)));
 static volatile int g_thread_counter;
 static volatile int g_thread_futex_word;
+// PARENT_SETTID and CHILD_CLEARTID use different words: the parent must be
+// able to read its own word after the child has already exited and cleared the
+// join word, so checking the shared one would race.
+static volatile int g_thread_settids[2];
 static volatile int g_thread_tid_words[2];
 static volatile int g_thread_ids[2];
 static volatile int g_thread_seen_pid[2];
@@ -226,19 +230,20 @@ static int run_posix_thread_tests(void) {
     g_thread_futex_word = 0;
 
     for (int i = 0; i < 2; i++) {
+        g_thread_settids[i] = 0;
         g_thread_tid_words[i] = 0;
         g_thread_ids[i] = 0;
         g_thread_seen_pid[i] = 0;
         unsigned char *top = g_thread_stacks[i] + THREAD_STACK_SIZE;
         long tid = __bk_thread_create(thread_main, (void *)(uintptr_t)i,
                                       top, 0,
-                                      (int *)&g_thread_tid_words[i],
+                                      (int *)&g_thread_settids[i],
                                       (int *)&g_thread_tid_words[i]);
         if (tid <= 0) {
             bad |= 1u << i;
             break;
         }
-        if (g_thread_tid_words[i] != (int)tid) bad |= 1u << (4 + i);
+        if (g_thread_settids[i] != (int)tid) bad |= 1u << (4 + i);
     }
 
     // Wait for both threads through the shared futex word. Every wakeup is
@@ -294,6 +299,99 @@ static int run_posix_thread_tests(void) {
         return 0;
     }
     printf("[posix] threads/futex failed: bad=0x%x\n", bad);
+    return 1;
+}
+
+// Robust futexes: when a thread dies still owning a robust mutex, the kernel
+// walks the thread's robust list, leaves FUTEX_OWNER_DIED in the lock word
+// and wakes a waiter. This is how pthread_mutex_lock reports EOWNERDEAD.
+typedef struct {
+    uint64_t head;      // first list entry (or &head itself when empty)
+    int64_t  offset;    // &lock - &entry
+    uint64_t pending;
+} robust_list_head_t;
+
+typedef struct {
+    uint64_t next;
+    volatile uint32_t lock;
+} robust_mutex_t;
+
+static unsigned char g_robust_stack[THREAD_STACK_SIZE]
+    __attribute__((aligned(16)));
+static robust_list_head_t g_robust_head;
+static robust_mutex_t g_robust_mutex;
+static volatile int g_robust_ready;
+static volatile int g_robust_set_ret;
+static volatile int g_robust_exited;
+
+static void robust_owner_thread(void *arg) {
+    (void)arg;
+    uint32_t tid = (uint32_t)__bk_gettid();
+    // Prepend the mutex to the robust list and publish the head.
+    g_robust_mutex.next = (uint64_t)(uintptr_t)&g_robust_head.head;
+    g_robust_head.head = (uint64_t)(uintptr_t)&g_robust_mutex.next;
+    g_robust_head.offset = (int64_t)((uintptr_t)&g_robust_mutex.lock -
+                                     (uintptr_t)&g_robust_mutex.next);
+    g_robust_head.pending = 0;
+    g_robust_set_ret = (int)__bk_set_robust_list(&g_robust_head,
+                                                 sizeof(g_robust_head));
+
+    __atomic_store_n(&g_robust_mutex.lock, tid, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_robust_ready, 1, __ATOMIC_SEQ_CST);
+    (void)__bk_futex((void *)&g_robust_ready, POSIX_FUTEX_WAKE, 1, 0, 0, 0);
+    // Hold the lock briefly so the waiter below is registered before exit.
+    posix_timespec_t ts = {0, 50000000};
+    (void)__bk_nanosleep(&ts, 0);
+    __atomic_store_n(&g_robust_exited, 1, __ATOMIC_SEQ_CST);
+    exit(0); // dies holding g_robust_mutex
+}
+
+static int run_posix_robust_futex_tests(void) {
+    int bad = 0;
+    g_robust_ready = 0;
+    g_robust_set_ret = 0;
+    g_robust_exited = 0;
+    g_robust_mutex.next = 0;
+    g_robust_mutex.lock = 0;
+
+    unsigned char *top = g_robust_stack + THREAD_STACK_SIZE;
+    int tid_word = 0;
+    long tid = __bk_thread_create(robust_owner_thread, 0, top, 0,
+                                  &tid_word, &tid_word);
+    if (tid <= 0) return 1;
+
+    for (int round = 0; round < 200 &&
+         __atomic_load_n(&g_robust_ready, __ATOMIC_SEQ_CST) == 0; round++) {
+        posix_timespec_t ts = {0, 5000000};
+        (void)__bk_futex((void *)&g_robust_ready, POSIX_FUTEX_WAIT, 0, &ts,
+                         0, 0);
+    }
+    if (!__atomic_load_n(&g_robust_ready, __ATOMIC_SEQ_CST)) bad |= 1u;
+
+    // Block on the owned word; the owner's death must set FUTEX_OWNER_DIED
+    // and wake this waiter (EAGAIN is also correct if the death raced ahead).
+    posix_timespec_t ts = {1, 0};
+    long r = __bk_futex((void *)&g_robust_mutex.lock, POSIX_FUTEX_WAIT,
+                        (uint32_t)tid, &ts, 0, 0);
+    uint32_t word = __atomic_load_n(&g_robust_mutex.lock, __ATOMIC_SEQ_CST);
+    if (r != 0 && r != -POSIX_EAGAIN) bad |= 1u << 1;
+    if ((word & POSIX_FUTEX_OWNER_DIED) == 0) bad |= 1u << 2;
+    if ((word & POSIX_FUTEX_TID_MASK) != 0) bad |= 1u << 3;
+
+    // Join the dead thread through CLEARTID.
+    for (int round = 0; round < 400 && tid_word != 0; round++) {
+        posix_timespec_t jt = {0, 5000000};
+        (void)__bk_futex((void *)&tid_word, POSIX_FUTEX_WAIT,
+                         (uint32_t)tid_word, &jt, 0, 0);
+    }
+    if (tid_word != 0) bad |= 1u << 4;
+
+    if (bad == 0) {
+        puts("[posix] robust futex: an owner's death leaves FUTEX_OWNER_DIED and wakes the waiter");
+        return 0;
+    }
+    printf("[posix] robust futex failed: bad=0x%x word=0x%x r=%d set=%d exit=%d tid=%d\n",
+           bad, word, (int)r, g_robust_set_ret, g_robust_exited, (int)tid);
     return 1;
 }
 
@@ -2035,6 +2133,7 @@ int main(int argc, char **argv) {
     failures += run_posix_mmap_tests();
     failures += run_posix_mmap_file_tests();
     failures += run_posix_thread_tests();
+    failures += run_posix_robust_futex_tests();
     failures += run_posix_signal_tests();
 
     if (console_stdio_requires_capability()) {

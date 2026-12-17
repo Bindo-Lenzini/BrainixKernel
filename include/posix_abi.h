@@ -1205,6 +1205,13 @@ static inline int posix_mmap_prot_valid(int prot) {
 #define POSIX_FUTEX_CMD_MASK        127
 #define POSIX_FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFu
 
+// Robust futexes: the low 30 bits of the word hold the owner's tid. The
+// kernel sets OWNER_DIED when the owner exits without unlocking, and keeps
+// WAITERS so the next lock can tell whether a futex wake is needed.
+#define POSIX_FUTEX_TID_MASK        0x3FFFFFFFu
+#define POSIX_FUTEX_OWNER_DIED      0x40000000u
+#define POSIX_FUTEX_WAITERS         0x80000000u
+
 static inline int posix_page_round_up(uint64_t len, uint64_t page_size,
                                       uint64_t *out) {
     if (!out || page_size == 0 || (page_size & (page_size - 1)) != 0)

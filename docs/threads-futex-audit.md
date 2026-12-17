@@ -85,7 +85,11 @@ tokens are per-fd-table, not per-thread), `fork` still copies it.
 7. A task with `tgid != id` is a thread. Threads never appear in
    `wait_child_common`, and dead threads are reaped as orphans by
    `reap_dead_orphans_unlocked`.
-8. `robust_list` is stored but not walked.
+8. `robust_list` belongs to the thread that registered it. It is walked once,
+   at that thread's exit, before `clear_child_tid`: each entry's futex word is
+   read with `copy_from_user`, and when it is still owned by the exiting tid
+   the kernel writes `(word & FUTEX_WAITERS) | FUTEX_OWNER_DIED` and wakes one
+   waiter. The walk is bounded and tolerates a malicious list.
 
 ### ASID allocator
 
@@ -147,10 +151,38 @@ futex at that address.
 * `exit_group` exits every thread of the group: the caller takes the group
   exit path and the remaining threads are marked dead.
 
-## 6. Deferred
+## 6. Robust futexes
+
+A robust mutex is an ordinary futex word (owner tid in the low 30 bits) plus a
+per-thread list registered with `SYS_SET_ROBUST_LIST`. The head is
+`{next, futex_offset, pending}` (24 bytes) and each entry starts with its own
+`next` pointer; the futex word is at `entry + futex_offset`.
+
+On `SYS_exit` (before `clear_child_tid`, while the mm is still mapped) the
+kernel:
+
+1. reads the head and `next` with `copy_from_user`;
+2. walks the list up to 1024 entries, rejecting wrapped offsets, misaligned
+   words and addresses outside the user range;
+3. for each word still owned by `cur->id`, writes
+   `(word & FUTEX_WAITERS) | FUTEX_OWNER_DIED` and wakes one futex waiter on
+   `(mm, uaddr)`;
+4. processes `pending` as well, so a thread that died between its user-space
+   CAS and clearing `pending` is still covered (re-processing is harmless).
+
+`pthread_mutex_lock` sees the owner-died bit, takes the lock and returns
+`EOWNERDEAD`; `pthread_mutex_consistent` clears the bit. `SYS_GET_ROBUST_LIST`
+(274) reports the caller's own head and the 24-byte size, which is what musl
+probes before enabling `PTHREAD_MUTEX_ROBUST`.
+
+Because the whole group shares one mm, `exit_group` does not need to walk the
+other threads' lists: the group is gone and nothing can observe those words
+afterwards. A thread's own exit always walks its list.
+
+## 7. Deferred
 
 * `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, `FUTEX_CMP_REQUEUE_PI` → `ENOSYS`.
-* Robust futex list walk (the pointer is stored).
+* `get_robust_list` exposes only the caller's list (no ptrace access).
 * `CLONE_VM` without `CLONE_THREAD` (and `CLONE_VFORK`) → `EINVAL`/`ENOSYS`;
   `posix_spawn` therefore keeps using the plain fork path.
 * Per-thread signal *handler* sharing (`CLONE_SIGHAND` is accepted, but each

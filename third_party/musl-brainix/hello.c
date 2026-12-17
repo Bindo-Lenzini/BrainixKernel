@@ -32,6 +32,16 @@ static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static volatile int g_counter;
 static volatile int g_ids[3];
 static volatile int g_detached_done;
+static pthread_mutex_t g_robust;
+
+// Dies while holding a robust mutex: the kernel's robust-list walk must mark
+// the word with FUTEX_OWNER_DIED so the next lock() returns EOWNERDEAD.
+static void *robust_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_robust);
+    pthread_exit((void *)0x1234L);
+    return 0;
+}
 
 static void *thread_worker(void *arg) {
     int idx = (int)(long)arg;
@@ -305,16 +315,41 @@ int main(int argc, char **argv) {
                      g_ids[1] != pid;
     }
 
+    // Robust mutex: a thread dies holding it, and the next lock must observe
+    // the kernel's FUTEX_OWNER_DIED through EOWNERDEAD.
+    int robust_ok = 0;
+    pthread_mutexattr_t rattr;
+    if (pthread_mutexattr_init(&rattr) == 0) {
+        if (pthread_mutexattr_setrobust(&rattr, PTHREAD_MUTEX_ROBUST) == 0 &&
+            pthread_mutex_init(&g_robust, &rattr) == 0) {
+            pthread_t rth;
+            if (pthread_create(&rth, 0, robust_worker, 0) == 0) {
+                void *rr = 0;
+                if (pthread_join(rth, &rr) == 0 && (long)rr == 0x1234L) {
+                    int rc = pthread_mutex_lock(&g_robust);
+                    if (rc == EOWNERDEAD &&
+                        pthread_mutex_consistent(&g_robust) == 0) {
+                        if (pthread_mutex_unlock(&g_robust) == 0)
+                            robust_ok = 1;
+                    } else if (rc == 0) {
+                        pthread_mutex_unlock(&g_robust);
+                    }
+                }
+            }
+        }
+        pthread_mutexattr_destroy(&rattr);
+    }
+
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
            "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
-           "meta=%d fs=%d map=%d sys=%d pthread=%d\n",
+           "meta=%d fs=%d map=%d sys=%d pthread=%d robust=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok, pthread_ok);
+           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok, pthread_ok, robust_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
             wait_ok && id_ok && trunc_ok && meta_ok && fs_ok && map_ok &&
-            sys_ok && pthread_ok)
+            sys_ok && pthread_ok && robust_ok)
         ? 0 : 2;
 }

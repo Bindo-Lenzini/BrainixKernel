@@ -94,6 +94,7 @@
 #define SYS_SET_TID_ADDRESS 119
 #define SYS_DUP3           120
 #define SYS_PIPE2          121
+#define SYS_SET_ROBUST_LIST 127
 #define SYS_FACCESSAT      132
 #define SYS_GETDENTS64     133
 #define SYS_UNLINKAT       134
@@ -262,6 +263,7 @@ long __bk_thread_create(void (*fn)(void *), void *arg, void *stack_top,
                         void *tls, int *ptid, int *ctid);
 long __bk_futex(void *uaddr, int op, uint32_t val,
                 const posix_timespec_t *timeout, void *uaddr2, uint32_t val3);
+long __bk_set_robust_list(void *head, unsigned long len);
 long __bk_getuid(void);
 long __bk_geteuid(void);
 long __bk_getgid(void);

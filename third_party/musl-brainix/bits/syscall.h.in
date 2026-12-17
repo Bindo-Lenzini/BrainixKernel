@@ -107,7 +107,7 @@
 #define __NR_unshare 999
 #define __NR_futex 124
 #define __NR_set_robust_list 127
-#define __NR_get_robust_list 999
+#define __NR_get_robust_list 274
 #define __NR_nanosleep 98
 #define __NR_getitimer 125
 #define __NR_setitimer 126

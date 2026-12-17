@@ -150,6 +150,7 @@
 .global __bk_clone
 .global __bk_thread_create
 .global __bk_futex
+.global __bk_set_robust_list
 .global __bk_wait4
 .global __bk_waitid
 .global __bk_mmap
@@ -951,6 +952,11 @@ __bk_thread_create:
 
 __bk_futex:
     mov x8, #124
+    svc #0
+    ret
+
+__bk_set_robust_list:
+    mov x8, #127
     svc #0
     ret
 

@@ -2066,6 +2066,58 @@ static void build_exit_msg(char *out, uint64_t code, int *len) {
     *len = i;
 }
 
+// Robust futex list: struct robust_list_head { next; futex_offset; pending; }
+// and each entry's first word is its own next pointer, so the futex word is
+// at entry + futex_offset. When a thread dies still owning one of these
+// futexes, Linux leaves FUTEX_OWNER_DIED (keeping WAITERS) in the word and
+// wakes one waiter; musl's robust mutex turns that into EOWNERDEAD. Every
+// pointer comes from user space, so each read is fault-checked and the walk
+// is bounded.
+#define ROBUST_LIST_MAX 1024
+
+static void robust_futex_death(task_t *cur, uint64_t entry, int64_t offset) {
+    uint64_t uaddr = entry + (uint64_t)offset;
+    // Reject a user-supplied offset that wraps around.
+    if (offset > 0 && uaddr < entry) return;
+    if (offset < 0 && uaddr > entry) return;
+    if ((uaddr & 3) != 0 || uaddr >= USER_VA_LIMIT) return;
+
+    uint32_t word = 0;
+    if (copy_from_user(&word, (void *)(uintptr_t)uaddr, sizeof(word)) < 0)
+        return;
+    if ((word & POSIX_FUTEX_TID_MASK) != (uint32_t)cur->id) return;
+    uint32_t died = (word & POSIX_FUTEX_WAITERS) | POSIX_FUTEX_OWNER_DIED;
+    if (copy_to_user((void *)(uintptr_t)uaddr, &died, sizeof(died)) < 0)
+        return;
+    (void)sched_futex_wake((uint64_t)(uintptr_t)cur->mm, uaddr,
+                           0x7FFFFFFF, POSIX_FUTEX_BITSET_MATCH_ANY);
+}
+
+static void exit_robust_list(task_t *cur) {
+    if (!cur || !cur->robust_list || !cur->mm) return;
+    uint64_t head = cur->robust_list;
+    struct {
+        uint64_t next;
+        int64_t  offset;
+        uint64_t pending;
+    } h;
+    if (copy_from_user(&h, (void *)(uintptr_t)head, sizeof(h)) < 0) return;
+
+    uint64_t entry = h.next;
+    for (int i = 0; i < ROBUST_LIST_MAX && entry && entry != head; i++) {
+        robust_futex_death(cur, entry, h.offset);
+        uint64_t next = 0;
+        if (copy_from_user(&next, (void *)(uintptr_t)entry, sizeof(next)) < 0)
+            break;
+        entry = next;
+    }
+    // A lock that died between its user-space CAS and clearing `pending`.
+    // Re-processing an entry already walked is harmless: its owner bits no
+    // longer match.
+    if (h.pending && h.pending != head)
+        robust_futex_death(cur, h.pending, h.offset);
+}
+
 // CLONE_CHILD_CLEARTID / set_tid_address: zero the user word and wake the
 // futex parked on it (pthread_join and musl's thread-list lock rely on it).
 static void exit_clear_child_tid(task_t *cur) {
@@ -2096,6 +2148,10 @@ static uint64_t do_exit(uint64_t code, uint64_t sp) {
         for (int i = 0; i < mlen; i++) uart_putc(msg[i]);
     }
 
+    // Robust mutexes must see their owner's death before the mm can go away,
+    // and before clear_child_tid lets the joiner destroy the thread.
+    exit_robust_list(cur);
+    cur->robust_list = 0;
     exit_clear_child_tid(cur);
 
     // A thread exits only itself; the group leader parks itself until the last
@@ -3839,7 +3895,8 @@ static uint64_t sys_tkill(int tid, int sig) {
 // finds no registered waiter, so a check-then-block race is retried instead of
 // losing the wakeup (docs/threads-futex-audit.md). All futexes are per-mm, so
 // the PRIVATE flag changes nothing. Priority-inheritance futexes are not
-// implemented (ENOSYS) and the robust list is not walked yet.
+// implemented (ENOSYS); a robust mutex is plain futex plus the list walked by
+// exit_robust_list() when its owner dies.
 static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
                           const posix_timespec_t *timeout, void *uaddr2,
                           uint32_t val3) {
@@ -3932,10 +3989,31 @@ static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
 static uint64_t sys_set_robust_list(void *head, size_t len) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    // The pointer is stored for a future robust-futex walk; the list itself is
-    // not processed yet (documented limitation).
+    // Linux's struct robust_list_head is {next, futex_offset, pending} = 24
+    // bytes on AArch64. A null pointer clears the list, as musl does before
+    // unmapping a detached thread's stack.
     if (len != 24) return syscall_errno(POSIX_EINVAL);
     cur->robust_list = (uint64_t)(uintptr_t)head;
+    return 0;
+}
+
+// get_robust_list(2): report the caller's own list head and entry size. musl
+// probes this before enabling robust mutexes, so a working answer is what
+// makes PTHREAD_MUTEX_ROBUST available; ptrace-style access to another task
+// is not supported.
+static uint64_t sys_get_robust_list(int pid, uint64_t *user_head,
+                                    size_t *user_len) {
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (pid != 0 && (uint64_t)pid != cur->id)
+        return syscall_errno(POSIX_ESRCH);
+    if (!user_head || !user_len) return syscall_errno(POSIX_EFAULT);
+    uint64_t head = cur->robust_list;
+    size_t len = 24;
+    if (copy_to_user(user_head, &head, sizeof(head)) < 0)
+        return syscall_errno(POSIX_EFAULT);
+    if (copy_to_user(user_len, &len, sizeof(len)) < 0)
+        return syscall_errno(POSIX_EFAULT);
     return 0;
 }
 
@@ -5707,6 +5785,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
                         (const posix_timespec_t *)a3, (void *)a4,
                         (uint32_t)a5);
     if (nr == SYS_SET_ROBUST_LIST) ret = sys_set_robust_list((void *)a0, a1);
+    if (nr == SYS_GET_ROBUST_LIST)
+        ret = sys_get_robust_list((int)a0, (uint64_t *)a1, (size_t *)a2);
     if (nr == SYS_GETITIMER || nr == SYS_SETITIMER ||
         nr == SYS_SCHED_SETSCHEDULER || nr == SYS_SCHED_GETSCHEDULER ||
         nr == SYS_SCHED_GETPARAM || nr == SYS_RT_SIGQUEUEINFO)

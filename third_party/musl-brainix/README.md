@@ -20,8 +20,9 @@ unchanged.
   its identity, process group and resource limits, resizes, stats and syncs a
   file, chmods and renames a file, reports filesystem capacity, resolves a
   path with `realpath()`, maps a file privately, checks its
-  rusage/times/groups/sigaltstack/priority/affinity surface, and runs two
-  joinable pthreads plus a detached one through a mutex/condvar (`pthread=1`).
+  rusage/times/groups/sigaltstack/priority/affinity surface, runs two
+  joinable pthreads plus a detached one through a mutex/condvar (`pthread=1`),
+  and recovers a `PTHREAD_MUTEX_ROBUST` mutex whose owner died (`robust=1`).
 
 ## Build
 
@@ -43,10 +44,11 @@ shell (`hello`). The kernel loads it like any other ELF.
 
 - Threads work through `clone(CLONE_VM|CLONE_THREAD)` and `futex`
   (`WAIT`/`WAKE`/`*_BITSET`/`REQUEUE`): `pthread_create`, mutexes, condvars,
-  `pthread_join` and detached threads are supported. `CLONE_SIGHAND` copies
-  the signal state instead of sharing it, so a handler installed after a
-  thread is created is not seen by that thread; priority-inheritance futexes
-  and robust-list walking are not implemented. `fork()`, `waitpid()` and
+  `pthread_join`, detached threads and `PTHREAD_MUTEX_ROBUST` (the kernel
+  walks the owner's robust list on exit and reports `EOWNERDEAD`) are
+  supported. `CLONE_SIGHAND` copies the signal state instead of sharing it, so
+  a handler installed after a thread is created is not seen by that thread;
+  priority-inheritance futexes are not implemented. `fork()`, `waitpid()` and
   `waitid()` work; `posix_spawn` (`CLONE_VFORK`) does not, and `exec` is
   refused while the process has more than one thread.
 - No `getdents` (only `getdents64`) and no socket syscalls yet.

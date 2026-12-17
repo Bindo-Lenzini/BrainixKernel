@@ -84,10 +84,10 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 121 | `SYS_PIPE2` | Current task; writable user pair of `int` | `sys_pipe2`; flags other than `O_CLOEXEC`/`O_NONBLOCK` `EINVAL`, null/faulting pair `EFAULT`, no free pipe or descriptor `EMFILE`. Both ends inherit the requested status/close-on-exec bits |
 | 122 | `SYS_DUP` | Current task; a live descriptor (implicit console fd 0–2 excluded) | `sys_dup`; allocates the lowest free slot and shares the resource through `dup2`'s retain/release path, re-minting the capability token. The implicit console descriptors own no slot, so duplicating them is `EMFILE`; a missing descriptor is `EBADF` and a full table `EMFILE` |
 | 123 | `SYS_TKILL` | Current task; target tid and a signal number | `sys_tkill`; identical to `SYS_KILL`, and the tid may name a thread (`gettid()` value) of any group. Signal delivery remains subject to the same permission rules |
-| 124 | `SYS_FUTEX` | Current task and its address space; the word is read with `copy_from_user` and the wait is keyed by `(mm, uaddr)` | `sys_futex`; `WAIT`/`WAIT_BITSET` re-check the user word, register a waiter and block through the retried-syscall path (lost wakes are closed by a scheduler wake generation); `WAKE`/`WAKE_BITSET` wake up to `val` matching waiters and always bump the generation; `REQUEUE`/`CMP_REQUEUE` wake both words (spurious wakes are legal). PI futexes and `FUTEX_FD` are `ENOSYS`; robust-list walking is not implemented |
+| 124 | `SYS_FUTEX` | Current task and its address space; the word is read with `copy_from_user` and the wait is keyed by `(mm, uaddr)` | `sys_futex`; `WAIT`/`WAIT_BITSET` re-check the user word, register a waiter and block through the retried-syscall path (lost wakes are closed by a scheduler wake generation); `WAKE`/`WAKE_BITSET` wake up to `val` matching waiters and always bump the generation; `REQUEUE`/`CMP_REQUEUE` wake both words (spurious wakes are legal). PI futexes and `FUTEX_FD` are `ENOSYS`. A robust mutex is a plain futex: `SYS_EXIT` walks the thread's robust list (fault-checked, bounded, `pending` included), leaves `(word & FUTEX_WAITERS) | FUTEX_OWNER_DIED` when the tid still owns the word, and wakes one waiter |
 | 125 | `SYS_GETITIMER` | Current task | `ENOSYS`; interval timers are not implemented |
 | 126 | `SYS_SETITIMER` | Current task | `ENOSYS`; interval timers are not implemented |
-| 127 | `SYS_SET_ROBUST_LIST` | Current task | `sys_set_robust_list`; validates the list length (24 bytes, `EINVAL` otherwise) and stores the user pointer for a future robust-futex walk. The list is not walked yet, so it grants no authority |
+| 127 | `SYS_SET_ROBUST_LIST` | Current task | `sys_set_robust_list`; validates the list length (24 bytes, `EINVAL` otherwise) and stores the caller's own list head (a null pointer clears it). The list is walked only when this thread exits, and only addresses inside its own address space are touched |
 | 128 | `SYS_SCHED_SETSCHEDULER` | Current task | `ENOSYS`; there is no POSIX scheduler policy interface |
 | 129 | `SYS_SCHED_GETSCHEDULER` | Current task | `ENOSYS`; there is no POSIX scheduler policy interface |
 | 130 | `SYS_SCHED_GETPARAM` | Current task | `ENOSYS`; there is no POSIX scheduler parameter interface |
@@ -138,8 +138,9 @@ Unknown syscall numbers and number 4 are rejected by the dispatcher default.
 | 178 | `SYS_SETPRIORITY` | A valid `which` and nice value | `sys_setpriority`; clamps to `[-20, 19]`, accepts and does not schedule on the value |
 | 179 | `SYS_SCHED_GETAFFINITY` | `pid` 0 or the caller; buffer of at least 8 bytes | `sys_sched_getaffinity`; writes the online-CPU mask and returns the 8 bytes written. Unknown pid `ESRCH`, short buffer `EINVAL`, bad pointer `EFAULT` |
 | 180 | `SYS_SCHED_SETAFFINITY` | `pid` 0 or the caller; an 8-byte mask | `sys_sched_setaffinity`; accepts a mask that intersects the online CPUs (the mask is reported, not enforced). Empty/unknown mask `EINVAL` |
+| 274 | `SYS_GET_ROBUST_LIST` | Current task (`pid` 0 or the caller's own tid) | `sys_get_robust_list`; writes the caller's own `robust_list` head and the 24-byte entry size. A foreign pid is `ESRCH`, a missing pointer `EFAULT`; no other task's list is exposed |
 
-POSIX ABI syscalls 89–180 return negative `-errno` on failure; legacy syscalls
+POSIX ABI syscalls 89–180 and 274 return negative `-errno` on failure; legacy syscalls
 (0–43) retain their historical `(uint64_t)-1` / `-2` conventions. VFS proxy
 requests for READ/WRITE/SEEK/FSTAT are checked by `vfs_proxy_request_allowed`
 before the message enters the broker channel; direct raw IPC API calls are
