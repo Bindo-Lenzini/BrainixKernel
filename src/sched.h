@@ -9,6 +9,18 @@ int sched_remove(task_t *t);
 int sched_set_reaper(task_t *t);
 void sched_reparent_children(uint64_t parent_id);
 void sched_mark_current_dead(uint64_t exit_code);
+// Exit only the calling thread (SYS_exit from a non-leader, or the group
+// leader parking itself until the last thread exits). The group is reported to
+// the parent once, when mm->live reaches zero.
+void sched_thread_exit(uint64_t exit_code);
+// exit_group(2): mark the other live tasks of the group dead and drop their
+// live references. Returns how many tasks were killed.
+int sched_exit_group_threads(uint64_t tgid, uint64_t self_id,
+                             uint64_t exit_code);
+// Futex wait registration and targeted wake (see docs/threads-futex-audit.md).
+void sched_futex_wait_begin(uint64_t mm_key, uint64_t addr, uint32_t bits,
+                            uint64_t deadline_ns);
+int sched_futex_wake(uint64_t mm_key, uint64_t addr, int count, uint32_t bits);
 int sched_wait_child(uint64_t parent_id, int64_t child_id,
                      uint64_t *out_exit_code);
 // Like sched_wait_child(), but also reports how the child died and its id.

@@ -97,6 +97,7 @@ void cspace_init(cspace_t *cs) {
         cs->caps[i].next_sibling = CAP_NO_SLOT;
     }
     cs->used = 0;
+    cs->refs = 1;
 }
 
 void cap_revoke_all(cspace_t *cs) {

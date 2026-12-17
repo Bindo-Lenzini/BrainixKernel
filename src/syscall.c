@@ -129,9 +129,9 @@ void syscall_console_configure(int ipc_idx) {
 // ------------------------------------------------------------------
 static task_fd_t *fd_slot(int fd) {
     task_t *cur = sched_current();
-    if (!cur) return 0;
+    if (!cur || !cur->fdtab) return 0;
     if (fd < 0 || fd >= TASK_MAX_FDS) return 0;
-    return &cur->fds[fd];
+    return &cur->fdtab->fds[fd];
 }
 
 static task_fd_t *fd_used(int fd) {
@@ -149,9 +149,10 @@ static task_fd_t *fd_used(int fd) {
 // denies once the token is revoked (service teardown / cascade), which is the
 // point: revoking a service's CSpace invalidates its descriptors immediately.
 static int task_fd_cap_ok(task_t *task, int fd, uint32_t cap_right) {
-    if (!task || !task->cspace || fd < 0 || fd >= TASK_MAX_FDS)
+    if (!task || !task->cspace || !task->fdtab ||
+        fd < 0 || fd >= TASK_MAX_FDS)
         return 0;
-    task_fd_t *d = &task->fds[fd];
+    task_fd_t *d = &task->fdtab->fds[fd];
     if (!d->used) return 0;
     if (d->cap_idx < 0) return 1;   // no token -> descriptor rights only
 
@@ -244,7 +245,7 @@ static int bkfs_access_allowed(task_t *task, int inode, int want) {
 static int task_has_console_right(const task_t *task, uint8_t right) {
     if (!task || g_console_ipc_idx < 0) return 0;
     for (int i = 0; i < TASK_MAX_FDS; i++) {
-        const task_fd_t *descriptor = &task->fds[i];
+        const task_fd_t *descriptor = &task->fdtab->fds[i];
         if (descriptor->used && descriptor->src == TFD_IPC &&
             descriptor->ipc_idx == g_console_ipc_idx &&
             descriptor->ipc_endpoint == CONSOLE_IPC_ENDPOINT &&
@@ -266,7 +267,7 @@ static uint64_t sys_write(int fd, const void *user_buf, size_t len) {
     // fd 1/2 без override — идут в UART или ksh.
     if (!f && (fd == 1 || fd == 2)) {
         task_t *cur = sched_current();
-        if (cur && cur->ttbr0_pa && !cur->to_window &&
+        if (cur && task_ttbr0(cur) && !cur->to_window &&
             !cur->console_server &&
             !task_has_console_right(cur, IPC_RIGHT_SEND)) {
             return (uint64_t)-1;
@@ -367,7 +368,7 @@ static uint64_t sys_read(int fd, void *user_buf, size_t len) {
     // fd 0 без override — UART.
     if (!f && fd == 0) {
         task_t *cur = sched_current();
-        if (cur && cur->ttbr0_pa && !cur->console_server &&
+        if (cur && task_ttbr0(cur) && !cur->console_server &&
             !task_has_console_right(cur, IPC_RIGHT_RECEIVE)) {
             return (uint64_t)-1;
         }
@@ -767,22 +768,22 @@ static uint64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
         if (low < FD_BASE) low = FD_BASE;
         int nfd = -1;
         for (int i = low; i < TASK_MAX_FDS; i++) {
-            if (!cur->fds[i].used) { nfd = i; break; }
+            if (!cur->fdtab->fds[i].used) { nfd = i; break; }
         }
         if (nfd < 0) return syscall_errno(POSIX_EMFILE);
         task_fd_t copy = *f;
         if (!task_fd_retain(&copy)) return syscall_errno(POSIX_EMFILE);
-        task_fd_release(&cur->fds[nfd], cur->cspace);
-        cur->fds[nfd] = copy;
+        task_fd_release(&cur->fdtab->fds[nfd], cur->cspace);
+        cur->fdtab->fds[nfd] = copy;
         // Same reasoning as dup2: the copy aliases the source token, so drop it
         // and mint an independent one for the new descriptor.
-        cur->fds[nfd].cap_idx = -1;
-        cur->fds[nfd].cap_gen = 0;
+        cur->fdtab->fds[nfd].cap_idx = -1;
+        cur->fdtab->fds[nfd].cap_gen = 0;
         task_fd_mint_token(cur, nfd);
         if (cmd == POSIX_F_DUPFD_CLOEXEC)
-            cur->fds[nfd].fd_flags |= FD_FLAG_CLOEXEC;
+            cur->fdtab->fds[nfd].fd_flags |= FD_FLAG_CLOEXEC;
         else
-            cur->fds[nfd].fd_flags &= (uint8_t)~FD_FLAG_CLOEXEC;
+            cur->fdtab->fds[nfd].fd_flags &= (uint8_t)~FD_FLAG_CLOEXEC;
         return (uint64_t)nfd;
     }
 
@@ -1243,7 +1244,7 @@ static uint64_t sys_ipc_recv_endpoint(int fd, void *user_message,
     int new_fd = -1;
     if (transfer_idx >= 0) {
         for (int candidate = FD_BASE; candidate < TASK_MAX_FDS; candidate++) {
-            if (!current->fds[candidate].used) {
+            if (!current->fdtab->fds[candidate].used) {
                 new_fd = candidate;
                 break;
             }
@@ -1379,7 +1380,7 @@ static uint64_t sys_ipc_recv_file(int fd, void *user_message,
     int new_fd = -1;
     if (file || transfer_inode >= 0) {
         for (int candidate = FD_BASE; candidate < TASK_MAX_FDS; candidate++) {
-            if (!current->fds[candidate].used) {
+            if (!current->fdtab->fds[candidate].used) {
                 new_fd = candidate;
                 break;
             }
@@ -1414,7 +1415,7 @@ static uint64_t sys_ipc_recv_file(int fd, void *user_message,
     }
 
     if (file || transfer_inode >= 0) {
-        task_fd_t *received = &current->fds[new_fd];
+        task_fd_t *received = &current->fdtab->fds[new_fd];
         received->used = 1;
         received->src = file ? TFD_INITRD : TFD_BKFS;
         received->flags = BKFS_O_RDONLY;
@@ -1514,7 +1515,7 @@ static uint64_t sys_ipc_recv_vfs(int fd, void *user_message,
 
     int new_fd = -1;
     for (int candidate = FD_BASE; candidate < TASK_MAX_FDS; candidate++) {
-        if (!current->fds[candidate].used) {
+        if (!current->fdtab->fds[candidate].used) {
             new_fd = candidate;
             break;
         }
@@ -1549,8 +1550,8 @@ static uint64_t sys_ipc_recv_vfs(int fd, void *user_message,
         ipc_close(transfer_idx, transfer_endpoint);
         return (uint64_t)-1;
     }
-    current->fds[new_fd].vfs_proxy = 1;
-    current->fds[new_fd].file_rights = transfer_rights;
+    current->fdtab->fds[new_fd].vfs_proxy = 1;
+    current->fdtab->fds[new_fd].file_rights = transfer_rights;
     // The fd was adopted as a plain IPC endpoint (minting an IPC_END token),
     // but it is now a VFS proxy: re-mint the descriptor token as VFS_NODE so
     // task_fd_cap_ok (type VFS_NODE) authorizes the proxy's channel rights.
@@ -1567,7 +1568,7 @@ static uint64_t sys_ipc_map(int fd, uint64_t user_va) {
     if (!descriptor || descriptor->src != TFD_IPC ||
         descriptor->vfs_proxy ||
         !(descriptor->ipc_rights & IPC_RIGHT_MAP) ||
-        !cur || !cur->ttbr0_pa ||
+        !cur || !task_ttbr0(cur) ||
         !task_fd_cap_ok(cur, fd, CAP_RIGHT_READ)) {
         return (uint64_t)-1;
     }
@@ -1583,8 +1584,8 @@ static uint64_t sys_ipc_map(int fd, uint64_t user_va) {
         return (uint64_t)-1;
     }
 
-    if (!mmu_map_user_shared_page(cur->ttbr0_pa, user_va,
-                                  KVA_TO_PA(page), cur->asid)) {
+    if (!mmu_map_user_shared_page(task_ttbr0(cur), user_va,
+                                  KVA_TO_PA(page), task_asid(cur))) {
         phys_free_page(page);
         return (uint64_t)-1;
     }
@@ -1625,11 +1626,11 @@ static uint64_t sys_dup2(int oldfd, int newfd) {
 // ------------------------------------------------------------------
 // brk
 // ------------------------------------------------------------------
-static uint64_t sys_brk(uint64_t new_end) {
+static uint64_t sys_brk_locked(uint64_t new_end) {
     task_t *cur = sched_current();
-    if (!cur || !cur->ttbr0_pa) return 0;
+    if (!cur || !task_ttbr0(cur)) return 0;
 
-    uint64_t old_end = cur->heap_end;
+    uint64_t old_end = cur->mm->heap_end;
     if (old_end == 0) old_end = USER_HEAP_BASE;
 
     if (new_end == 0) return old_end;
@@ -1644,10 +1645,10 @@ static uint64_t sys_brk(uint64_t new_end) {
     if (new_end < old_end) {
         for (uint64_t va = new_pages_end; va < old_pages_end;
              va += PAGE_SIZE) {
-            if (!mmu_unmap_user_page(cur->ttbr0_pa, va, cur->asid))
+            if (!mmu_unmap_user_page(task_ttbr0(cur), va, task_asid(cur)))
                 return old_end;
         }
-        cur->heap_end = new_end;
+        cur->mm->heap_end = new_end;
         return new_end;
     }
 
@@ -1659,22 +1660,31 @@ static uint64_t sys_brk(uint64_t new_end) {
         uint8_t *pg = (uint8_t *)phys_alloc_page();
         if (!pg) goto rollback;
         for (int j = 0; j < (int)PAGE_SIZE; j++) pg[j] = 0;
-        if (!mmu_map_user_page_prot(cur->ttbr0_pa, va, KVA_TO_PA(pg),
-                                   VM_READ | VM_WRITE, cur->asid)) {
+        if (!mmu_map_user_page_prot(task_ttbr0(cur), va, KVA_TO_PA(pg),
+                                   VM_READ | VM_WRITE, task_asid(cur))) {
             phys_free_page(pg);
             goto rollback;
         }
     }
-    cur->heap_end = new_end;
+    cur->mm->heap_end = new_end;
     return new_end;
 
 rollback:
     for (uint64_t rollback_va = start; rollback_va < va;
          rollback_va += PAGE_SIZE) {
-        if (!mmu_unmap_user_page(cur->ttbr0_pa, rollback_va, cur->asid))
+        if (!mmu_unmap_user_page(task_ttbr0(cur), rollback_va, task_asid(cur)))
             break;
     }
     return old_end;
+}
+
+static uint64_t sys_brk(uint64_t new_end) {
+    task_t *cur = sched_current();
+    if (!cur || !task_ttbr0(cur)) return 0;
+    spinlock_irq_state_t irq = spinlock_lock_irqsave(&cur->mm->lock);
+    uint64_t result = sys_brk_locked(new_end);
+    spinlock_unlock_irqrestore(&cur->mm->lock, irq);
+    return result;
 }
 
 // ------------------------------------------------------------------
@@ -1684,7 +1694,13 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
                          const char *const *user_argv)
 {
     task_t *cur = sched_current();
-    if (!cur || !cur->cred || !cur->ttbr0_pa || !user_path)
+    if (!cur || !cur->cred || !task_ttbr0(cur) || !user_path)
+        return (uint64_t)-1;
+
+    // exec() replaces the whole address space, so it is only meaningful for a
+    // single-threaded group. A multithreaded exec (which Linux implements by
+    // killing the other threads) is rejected rather than half-done.
+    if (cur->mm && __atomic_load_n(&cur->mm->live, __ATOMIC_ACQUIRE) > 1)
         return (uint64_t)-1;
 
     char kpath[128];
@@ -1831,16 +1847,16 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     }
     if (allocated_image) kfree(allocated_image);
 
-    uint64_t old_l0 = cur->ttbr0_pa;
-    uint16_t old_asid = cur->asid;
-    cur->ttbr0_pa = new_l0;
-    cur->asid     = new_asid;
-    cur->heap_end = USER_HEAP_BASE;
-    cur->mmap_base = 0;
+    uint64_t old_l0 = task_ttbr0(cur);
+    uint16_t old_asid = task_asid(cur);
+    cur->mm->ttbr0_pa = new_l0;
+    cur->mm->asid     = new_asid;
+    cur->mm->heap_end = USER_HEAP_BASE;
+    cur->mm->mmap_base = 0;
     // POSIX: descriptors marked FD_CLOEXEC (via open or fcntl) close on exec.
     for (int i = FD_BASE; i < TASK_MAX_FDS; i++) {
-        if (cur->fds[i].used && (cur->fds[i].fd_flags & FD_FLAG_CLOEXEC))
-            task_fd_release(&cur->fds[i], cur->cspace);
+        if (cur->fdtab->fds[i].used && (cur->fdtab->fds[i].fd_flags & FD_FLAG_CLOEXEC))
+            task_fd_release(&cur->fdtab->fds[i], cur->cspace);
     }
     signal_task_exec(&cur->sig);
     task_clear_service_roles(cur);
@@ -1867,7 +1883,7 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
 // Returns a negative -errno on failure.
 static int64_t fork_process(uint64_t sp) {
     task_t *parent = sched_current();
-    if (!parent || !parent->ttbr0_pa) return -POSIX_ESRCH;
+    if (!parent || !task_ttbr0(parent)) return -POSIX_ESRCH;
 
     uint64_t child_l0 = mmu_create_user_as();
     if (!child_l0) return -POSIX_ENOMEM;
@@ -1878,7 +1894,7 @@ static int64_t fork_process(uint64_t sp) {
         return -POSIX_EAGAIN;
     }
 
-    if (!mmu_clone_user_as_cow(parent->ttbr0_pa, parent->asid, child_l0,
+    if (!mmu_clone_user_as_cow(task_ttbr0(parent), task_asid(parent), child_l0,
                                child_asid)) {
         mmu_release_asid(child_asid);
         return -POSIX_ENOMEM;
@@ -1902,27 +1918,89 @@ static uint64_t sys_fork(uint64_t sp) {
 }
 
 // POSIX clone(): the low byte of `flags` is the signal sent to the parent when
-// the child exits. Only a plain process fork is supported so far: a shared
-// address space (CLONE_VM), threads, a caller-provided stack, a new TLS block
-// and clear-tid still need the futex-based thread layer.
+// the child exits. Without CLONE_VM this is a plain process fork (COW address
+// space, copied descriptors). CLONE_VM|CLONE_THREAD creates a thread that
+// shares the address space, fd table, fs state and CSpace with its group.
+// CLONE_VM without CLONE_THREAD and CLONE_VFORK are rejected (documented):
+// the kernel has no vfork/posix_spawn path, and an ungrouped shared mm would
+// have no owner for wait4.
 static uint64_t sys_clone(int flags, void *stack, int *ptid, void *tls,
                           int *ctid, uint64_t sp) {
     uint64_t result;
     int exit_signal = flags & 0xff;
     int clone_flags = flags & ~0xff;
-    if (clone_flags != 0) {
+
+    // Reject flags whose semantics are not implemented (ENOSYS tells a libc
+    // to fall back) versus flags that are invalid in combination (EINVAL).
+    const int rejected = POSIX_CLONE_PTRACE | POSIX_CLONE_VFORK |
+                         POSIX_CLONE_PARENT | POSIX_CLONE_NEWNS |
+                         POSIX_CLONE_UNTRACED;
+    if (clone_flags & rejected) {
         result = syscall_errno(POSIX_ENOSYS);
+    } else if ((clone_flags & ~POSIX_CLONE_THREAD_FLAGS) != 0) {
+        result = syscall_errno(POSIX_EINVAL);
     } else if (exit_signal != 0 && exit_signal != POSIX_SIGCHLD) {
         result = syscall_errno(POSIX_EINVAL);
-    } else if (stack) {
-        // A caller-provided stack means a thread, not a new process.
-        result = syscall_errno(POSIX_ENOSYS);
+    } else if (clone_flags & POSIX_CLONE_VM) {
+        task_t *cur = sched_current();
+        if (!(clone_flags & POSIX_CLONE_THREAD)) {
+            // A shared mm without a thread group has no leader to report to
+            // the parent; refuse instead of leaking an unowned address space.
+            result = syscall_errno(POSIX_EINVAL);
+        } else if (!(clone_flags & POSIX_CLONE_SIGHAND)) {
+            // Linux requires CLONE_SIGHAND alongside CLONE_THREAD.
+            result = syscall_errno(POSIX_EINVAL);
+        } else if (!cur || !cur->mm || !task_ttbr0(cur)) {
+            result = syscall_errno(POSIX_ESRCH);
+        } else if (!stack || ((uintptr_t)stack & 0xF) != 0) {
+            result = syscall_errno(POSIX_EINVAL);
+        } else {
+            // The caller-provided pointers must be in the shared address
+            // space before anything is created.
+            if (((clone_flags & POSIX_CLONE_PARENT_SETTID) && !ptid) ||
+                ((clone_flags & POSIX_CLONE_CHILD_SETTID) && !ctid)) {
+                result = syscall_errno(POSIX_EFAULT);
+            } else {
+                // Without CLONE_SETTLS the child keeps the parent's TPIDR_EL0;
+                // with it, the caller-supplied pointer becomes the new TLS.
+                uint64_t child_tls = (clone_flags & POSIX_CLONE_SETTLS)
+                    ? (uint64_t)tls : ((const uint64_t *)sp)[0x118 / 8];
+                task_t *child = task_clone_thread(cur, (uint64_t)stack,
+                                                  child_tls, sp);
+                if (!child) {
+                    result = syscall_errno(POSIX_ENOMEM);
+                } else {
+                    uint32_t tid = (uint32_t)child->id;
+                    int ok = 1;
+                    if (clone_flags & POSIX_CLONE_CHILD_SETTID) {
+                        child->set_child_tid = (uint64_t)ctid;
+                        ok = copy_to_user((void *)ctid, &tid, sizeof(tid)) >= 0;
+                    }
+                    if (clone_flags & POSIX_CLONE_CHILD_CLEARTID)
+                        child->clear_child_tid = (uint64_t)ctid;
+                    if (ok && (clone_flags & POSIX_CLONE_PARENT_SETTID))
+                        ok = copy_to_user((void *)ptid, &tid, sizeof(tid)) >= 0;
+                    if (!ok) {
+                        // Nothing is scheduled yet: undo the child cleanly.
+                        // It never ran, so its live reference is dropped here
+                        // (the exit paths drop it for a task that did run).
+                        __atomic_sub_fetch(&child->mm->live, 1,
+                                           __ATOMIC_ACQ_REL);
+                        task_destroy(child);
+                        result = syscall_errno(POSIX_EFAULT);
+                    } else {
+                        sched_add(child);
+                        result = child->id;
+                    }
+                }
+            }
+        }
     } else {
         // ptid/tls/ctid only carry meaning together with CLONE_*SETTID/
-        // CLONE_SETTLS, all of which are rejected above, so a plain fork may
-        // leave them uninitialised (musl's __syscall(SYS_clone, SIGCHLD, 0)
+        // CLONE_SETTLS, all of which require CLONE_VM above, so a plain fork
+        // may leave them uninitialised (musl's __syscall(SYS_clone, SIGCHLD, 0)
         // passes just two arguments).
-        (void)ptid; (void)tls; (void)ctid;
+        (void)ptid; (void)tls; (void)ctid; (void)stack;
         int64_t child = fork_process(sp);
         result = child < 0 ? syscall_errno((int)-child) : (uint64_t)child;
     }
@@ -1941,7 +2019,7 @@ static uint64_t sys_wait(uint64_t sp, int pid) {
 
     if (cur) {
         uint64_t exit_code;
-        int wait_result = sched_wait_child(cur->id, pid, &exit_code);
+        int wait_result = sched_wait_child(cur->tgid, pid, &exit_code);
         if (wait_result > 0) result = exit_code;
         else if (wait_result == 0) result = (uint64_t)-2;
     }
@@ -1988,6 +2066,18 @@ static void build_exit_msg(char *out, uint64_t code, int *len) {
     *len = i;
 }
 
+// CLONE_CHILD_CLEARTID / set_tid_address: zero the user word and wake the
+// futex parked on it (pthread_join and musl's thread-list lock rely on it).
+static void exit_clear_child_tid(task_t *cur) {
+    if (!cur || !cur->clear_child_tid || !cur->mm) return;
+    uint32_t zero = 0;
+    if (copy_to_user((void *)(uintptr_t)cur->clear_child_tid, &zero,
+                     sizeof(zero)) >= 0)
+        (void)sched_futex_wake((uint64_t)(uintptr_t)cur->mm,
+                               cur->clear_child_tid, 0x7FFFFFFF,
+                               POSIX_FUTEX_BITSET_MATCH_ANY);
+}
+
 static uint64_t do_exit(uint64_t code, uint64_t sp) {
     task_t *cur = sched_current();
 
@@ -2002,12 +2092,32 @@ static uint64_t do_exit(uint64_t code, uint64_t sp) {
     if (cur && cur->to_window) {
         ksh_out_write(msg, (uint32_t)mlen);
         ksh_out_flush_partial();
-    } else if (cur && cur->ttbr0_pa == 0) {
+    } else if (cur && task_ttbr0(cur) == 0) {
         for (int i = 0; i < mlen; i++) uart_putc(msg[i]);
     }
 
-    if (cur) sched_mark_current_dead(code);
+    exit_clear_child_tid(cur);
+
+    // A thread exits only itself; the group leader parks itself until the last
+    // thread leaves. A single-threaded process keeps the historical path.
+    if (cur && (cur->is_thread ||
+                (cur->mm && __atomic_load_n(&cur->mm->live,
+                                            __ATOMIC_ACQUIRE) > 1))) {
+        sched_thread_exit(code);
+    } else if (cur) {
+        sched_mark_current_dead(code);
+    }
     return sched_yield_from_frame(sp);
+}
+
+// exit_group(2): every thread of the group dies. The caller takes the normal
+// exit path; the others are marked dead and their live references are dropped,
+// so the group is reported to the parent exactly once.
+static uint64_t do_exit_group(uint64_t code, uint64_t sp) {
+    task_t *cur = sched_current();
+    if (cur && cur->mm)
+        (void)sched_exit_group_threads(cur->tgid, cur->id, code);
+    return do_exit(code, sp);
 }
 
 // ------------------------------------------------------------------
@@ -2255,7 +2365,9 @@ static uint64_t sys_getegid(void) {
 static uint64_t sys_getpid(void) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    return cur->id;
+    // getpid() is the thread-group id: every thread of a process sees the same
+    // value, gettid() is the per-thread id.
+    return cur->tgid;
 }
 
 static uint64_t sys_getppid(void) {
@@ -2696,7 +2808,7 @@ static uint64_t sys_unlinkat(int dirfd, const char *user_path, int flags) {
 // rights gate in sys_read(): a task without a console receive capability has
 // no usable stdin.
 static int console_stdin_readable(task_t *cur) {
-    if (!cur || !cur->ttbr0_pa) return 0;
+    if (!cur || !task_ttbr0(cur)) return 0;
     if (!cur->console_server &&
         !task_has_console_right(cur, IPC_RIGHT_RECEIVE)) return 0;
     if (cur->console_server) return g_uart_pending_len != 0;
@@ -2945,7 +3057,7 @@ static uint64_t sys_wait4(int pid, int *user_status, int options,
     uint64_t exit_code = 0;
     int exit_signal = 0;
     uint64_t reaped_id = 0;
-    int r = sched_wait_child_status(cur->id, child_id, &exit_code,
+    int r = sched_wait_child_status(cur->tgid, child_id, &exit_code,
                                     &exit_signal, &reaped_id, 0);
     if (r < 0) return syscall_errno(POSIX_ECHILD);
     if (r == 0) {
@@ -3011,9 +3123,9 @@ static uint64_t sys_waitid(int idtype, int id, posix_siginfo_t *user_info,
     uint64_t reaped_id = 0;
     uint32_t child_uid = 0;
     int r = nowait
-        ? sched_peek_child_status(cur->id, child_id, &exit_code, &exit_signal,
+        ? sched_peek_child_status(cur->tgid, child_id, &exit_code, &exit_signal,
                                   &reaped_id, &child_uid)
-        : sched_wait_child_status(cur->id, child_id, &exit_code, &exit_signal,
+        : sched_wait_child_status(cur->tgid, child_id, &exit_code, &exit_signal,
                                   &reaped_id, &child_uid);
     if (r < 0) return syscall_errno(POSIX_ECHILD);
     if (r == 0) {
@@ -3076,8 +3188,8 @@ static uint64_t sys_gettid(void) {
 static uint64_t sys_getpgid(int pid) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_ESRCH);
-    return cur->id;
+    if (pid != 0 && (uint64_t)pid != cur->tgid) return syscall_errno(POSIX_ESRCH);
+    return cur->tgid;
 }
 
 static uint64_t sys_setpgid(int pid, int pgid) {
@@ -3085,22 +3197,22 @@ static uint64_t sys_setpgid(int pid, int pgid) {
     if (!cur) return syscall_errno(POSIX_ESRCH);
     if (pid < 0 || pgid < 0) return syscall_errno(POSIX_EINVAL);
     // Only the caller's own (non-existent) group can be named.
-    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_ESRCH);
-    if (pgid != 0 && (uint64_t)pgid != cur->id) return syscall_errno(POSIX_EPERM);
+    if (pid != 0 && (uint64_t)pid != cur->tgid) return syscall_errno(POSIX_ESRCH);
+    if (pgid != 0 && (uint64_t)pgid != cur->tgid) return syscall_errno(POSIX_EPERM);
     return 0;
 }
 
 static uint64_t sys_setsid(void) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    return cur->id;
+    return cur->tgid;
 }
 
 static uint64_t sys_getsid(int pid) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    if (pid != 0 && (uint64_t)pid != cur->id) return syscall_errno(POSIX_ESRCH);
-    return cur->id;
+    if (pid != 0 && (uint64_t)pid != cur->tgid) return syscall_errno(POSIX_ESRCH);
+    return cur->tgid;
 }
 
 static void rlimit_default(int resource, posix_rlimit_t *out) {
@@ -3162,8 +3274,8 @@ static uint64_t sys_prlimit64(int pid, int resource,
 static uint64_t sys_umask(int mask) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    uint32_t old = cur->umask;
-    cur->umask = (uint32_t)mask & 0777u;
+    uint32_t old = cur->fs->umask;
+    cur->fs->umask = (uint32_t)mask & 0777u;
     return old;
 }
 
@@ -3680,9 +3792,11 @@ static uint64_t sys_posix_close(int fd) {
 }
 
 static uint64_t sys_set_tid_address(void *user_tid) {
-    (void)user_tid;                        // no robust futex list yet
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
+    // Linux semantics: the word is cleared (and its futex woken) when this
+    // thread exits. The robust list is stored by SYS_SET_ROBUST_LIST.
+    cur->clear_child_tid = (uint64_t)(uintptr_t)user_tid;
     return cur->id;
 }
 
@@ -3718,19 +3832,110 @@ static uint64_t sys_tkill(int tid, int sig) {
     return sys_kill(tid, sig);
 }
 
-// futex(2): thread synchronisation is not implemented. Reporting ENOSYS keeps
-// single-threaded musl programs working (uncontended locks never reach the
-// kernel) while a program that really needs to block fails loudly.
+// futex(2): FUTEX_WAIT/WAIT_BITSET block the caller until a matching
+// FUTEX_WAKE/WAKE_BITSET, the timeout, or a signal. The wait is a retried
+// syscall: the value check and the waiter registration happen before the
+// dispatcher blocks, and FUTEX_WAKE bumps the wake generation even when it
+// finds no registered waiter, so a check-then-block race is retried instead of
+// losing the wakeup (docs/threads-futex-audit.md). All futexes are per-mm, so
+// the PRIVATE flag changes nothing. Priority-inheritance futexes are not
+// implemented (ENOSYS) and the robust list is not walked yet.
 static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
                           const posix_timespec_t *timeout, void *uaddr2,
                           uint32_t val3) {
-    (void)uaddr; (void)op; (void)val; (void)timeout; (void)uaddr2;
-    (void)val3;
-    return syscall_errno(POSIX_ENOSYS);
+    task_t *cur = sched_current();
+    if (!cur || !cur->mm) return syscall_errno(POSIX_ESRCH);
+    if (!uaddr || ((uintptr_t)uaddr & 3) != 0)
+        return syscall_errno(POSIX_EINVAL);
+
+    int cmd = op & POSIX_FUTEX_CMD_MASK;
+    uint64_t mm_key = (uint64_t)(uintptr_t)cur->mm;
+    uint64_t addr = (uint64_t)(uintptr_t)uaddr;
+    uint32_t word = 0;
+
+    // A stale registration from an interrupted attempt must not make a later
+    // wake hand this task a spurious wakeup.
+    __atomic_store_n(&cur->futex_waiting, 0, __ATOMIC_RELEASE);
+
+    switch (cmd) {
+    case POSIX_FUTEX_WAIT:
+    case POSIX_FUTEX_WAIT_BITSET: {
+        if (cmd == POSIX_FUTEX_WAIT_BITSET && val3 == 0)
+            return syscall_errno(POSIX_EINVAL);
+        if (copy_from_user(&word, uaddr, sizeof(word)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        if (word != val) return syscall_errno(POSIX_EAGAIN);
+
+        // A retry of this same call must not extend a relative timeout: the
+        // deadline stored on the first attempt wins.
+        uint64_t deadline = cur->futex_deadline_ns;
+        if (timeout) {
+            posix_timespec_t ts;
+            uint64_t rel = 0;
+            if (copy_from_user(&ts, timeout, sizeof(ts)) < 0) {
+                cur->futex_deadline_ns = 0;
+                return syscall_errno(POSIX_EFAULT);
+            }
+            if (posix_timespec_to_ns(&ts, &rel) < 0) {
+                cur->futex_deadline_ns = 0;
+                return syscall_errno(POSIX_EINVAL);
+            }
+            if (deadline == 0) {
+                // FUTEX_WAIT takes a relative timeout, FUTEX_WAIT_BITSET an
+                // absolute one (CLOCK_MONOTONIC unless CLOCK_REALTIME was
+                // requested; both share this monotonic counter here).
+                deadline = (cmd == POSIX_FUTEX_WAIT) ? now_ns() + rel : rel;
+            }
+        }
+        uint64_t now = now_ns();
+        if (deadline != 0 && now >= deadline) {
+            cur->futex_deadline_ns = 0;
+            return syscall_errno(POSIX_ETIMEDOUT);
+        }
+        cur->futex_deadline_ns = deadline;
+        uint32_t bits = (cmd == POSIX_FUTEX_WAIT)
+            ? POSIX_FUTEX_BITSET_MATCH_ANY : val3;
+        sched_futex_wait_begin(mm_key, addr, bits, deadline);
+        return SYSCALL_NANOSLEEP_PENDING;
+    }
+    case POSIX_FUTEX_WAKE:
+    case POSIX_FUTEX_WAKE_BITSET: {
+        if (cmd == POSIX_FUTEX_WAKE_BITSET && val3 == 0)
+            return syscall_errno(POSIX_EINVAL);
+        uint32_t bits = (cmd == POSIX_FUTEX_WAKE)
+            ? POSIX_FUTEX_BITSET_MATCH_ANY : val3;
+        return (uint64_t)sched_futex_wake(mm_key, addr, (int)val, bits);
+    }
+    case POSIX_FUTEX_REQUEUE:
+    case POSIX_FUTEX_CMP_REQUEUE:
+        // Condition variables use REQUEUE to move waiters between two words.
+        // There is no priority/requeue machinery, so the waiters on both
+        // words are woken instead; a spurious wakeup is allowed by futex.
+        if (!uaddr2) return syscall_errno(POSIX_EINVAL);
+        if (cmd == POSIX_FUTEX_CMP_REQUEUE) {
+            if (copy_from_user(&word, uaddr, sizeof(word)) < 0)
+                return syscall_errno(POSIX_EFAULT);
+            if (word != val3) return syscall_errno(POSIX_EAGAIN);
+        }
+        (void)sched_futex_wake(mm_key, addr, (int)val,
+                               POSIX_FUTEX_BITSET_MATCH_ANY);
+        return (uint64_t)sched_futex_wake(mm_key,
+                                          (uint64_t)(uintptr_t)uaddr2,
+                                          (int)val,
+                                          POSIX_FUTEX_BITSET_MATCH_ANY);
+    default:
+        // FUTEX_FD, the PI futexes and the requeue-PI pair.
+        return syscall_errno(POSIX_ENOSYS);
+    }
 }
 
 static uint64_t sys_set_robust_list(void *head, size_t len) {
-    (void)head; (void)len;                 // accepted and ignored
+    task_t *cur = sched_current();
+    if (!cur) return syscall_errno(POSIX_ESRCH);
+    // The pointer is stored for a future robust-futex walk; the list itself is
+    // not processed yet (documented limitation).
+    if (len != 24) return syscall_errno(POSIX_EINVAL);
+    cur->robust_list = (uint64_t)(uintptr_t)head;
     return 0;
 }
 
@@ -4303,10 +4508,10 @@ static int mmap_file_page(const task_fd_t *f, uint64_t file_offset,
     return -POSIX_ENODEV;
 }
 
-static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
-                         int fd, int64_t offset) {
+static uint64_t sys_mmap_locked(void *addr, uint64_t len, int prot,
+                               int flags, int fd, int64_t offset) {
     task_t *cur = sched_current();
-    if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
+    if (!cur || !task_ttbr0(cur)) return syscall_errno(POSIX_ESRCH);
     if (!posix_mmap_prot_valid(prot)) return syscall_errno(POSIX_EINVAL);
     if (addr && ((uintptr_t)addr & (PAGE_SIZE - 1)) != 0)
         return syscall_errno(POSIX_EINVAL);
@@ -4336,7 +4541,7 @@ static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
     if (rc < 0) return syscall_errno(-rc);
     if (rounded == 0) return syscall_errno(POSIX_EINVAL);
 
-    uint64_t va = cur->mmap_base ? cur->mmap_base : USER_MMAP_BASE;
+    uint64_t va = cur->mm->mmap_base ? cur->mm->mmap_base : USER_MMAP_BASE;
     va = (va + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     if (!mmap_region_ok(va, rounded)) return syscall_errno(POSIX_ENOMEM);
 
@@ -4352,29 +4557,42 @@ static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
             if (fill < 0) {
                 phys_free_page(pg);
                 for (uint64_t undo = va; undo < mapped; undo += PAGE_SIZE)
-                    (void)mmu_unmap_user_page(cur->ttbr0_pa, undo, cur->asid);
+                    (void)mmu_unmap_user_page(task_ttbr0(cur), undo, task_asid(cur));
                 return syscall_errno(-fill);
             }
         }
-        if (!mmu_map_user_page_prot(cur->ttbr0_pa, mapped, KVA_TO_PA(pg),
-                                    (uint32_t)prot, cur->asid)) {
+        if (!mmu_map_user_page_prot(task_ttbr0(cur), mapped, KVA_TO_PA(pg),
+                                    (uint32_t)prot, task_asid(cur))) {
             phys_free_page(pg);
             goto rollback;
         }
     }
-    cur->mmap_base = end;
+    cur->mm->mmap_base = end;
     return va;
 
 rollback:
     for (uint64_t undo = va; undo < mapped; undo += PAGE_SIZE)
-        (void)mmu_unmap_user_page(cur->ttbr0_pa, undo, cur->asid);
+        (void)mmu_unmap_user_page(task_ttbr0(cur), undo, task_asid(cur));
     return syscall_errno(POSIX_ENOMEM);
 }
 
-static uint64_t sys_munmap(void *addr, uint64_t len) {
+// Serialise mmap/munmap/mprotect between threads of one address space. The
+// lock covers only the page-table and VA-cursor mutations; the fd/capability
+// checks happen before it is taken.
+static uint64_t sys_mmap(void *addr, uint64_t len, int prot, int flags,
+                         int fd, int64_t offset) {
+    task_t *cur = sched_current();
+    if (!cur || !task_ttbr0(cur)) return syscall_errno(POSIX_ESRCH);
+    spinlock_irq_state_t irq = spinlock_lock_irqsave(&cur->mm->lock);
+    uint64_t result = sys_mmap_locked(addr, len, prot, flags, fd, offset);
+    spinlock_unlock_irqrestore(&cur->mm->lock, irq);
+    return result;
+}
+
+static uint64_t sys_munmap_locked(void *addr, uint64_t len) {
     task_t *cur = sched_current();
     uintptr_t start = (uintptr_t)addr;
-    if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
+    if (!cur || !task_ttbr0(cur)) return syscall_errno(POSIX_ESRCH);
     if (start == 0 || (start & (PAGE_SIZE - 1)) != 0)
         return syscall_errno(POSIX_EINVAL);
 
@@ -4386,14 +4604,23 @@ static uint64_t sys_munmap(void *addr, uint64_t len) {
 
     uint64_t end = (uint64_t)start + rounded;
     for (uint64_t va = (uint64_t)start; va < end; va += PAGE_SIZE)
-        (void)mmu_unmap_user_page(cur->ttbr0_pa, va, cur->asid);
+        (void)mmu_unmap_user_page(task_ttbr0(cur), va, task_asid(cur));
     return 0;
 }
 
-static uint64_t sys_mprotect(void *addr, uint64_t len, int prot) {
+static uint64_t sys_munmap(void *addr, uint64_t len) {
+    task_t *cur = sched_current();
+    if (!cur || !task_ttbr0(cur)) return syscall_errno(POSIX_ESRCH);
+    spinlock_irq_state_t irq = spinlock_lock_irqsave(&cur->mm->lock);
+    uint64_t result = sys_munmap_locked(addr, len);
+    spinlock_unlock_irqrestore(&cur->mm->lock, irq);
+    return result;
+}
+
+static uint64_t sys_mprotect_locked(void *addr, uint64_t len, int prot) {
     task_t *cur = sched_current();
     uintptr_t start = (uintptr_t)addr;
-    if (!cur || !cur->ttbr0_pa) return syscall_errno(POSIX_ESRCH);
+    if (!cur || !task_ttbr0(cur)) return syscall_errno(POSIX_ESRCH);
     if (start == 0 || (start & (PAGE_SIZE - 1)) != 0 ||
         !posix_mmap_prot_valid(prot))
         return syscall_errno(POSIX_EINVAL);
@@ -4409,12 +4636,21 @@ static uint64_t sys_mprotect(void *addr, uint64_t len, int prot) {
         // Break COW first when the new protection is writable; this is a
         // no-op for private (non-COW) pages.
         if (prot & POSIX_PROT_WRITE)
-            (void)mmu_cow_fault(cur->ttbr0_pa, cur->asid, va);
-        if (!mmu_protect_user_page(cur->ttbr0_pa, va, (uint32_t)prot,
-                                   cur->asid))
+            (void)mmu_cow_fault(task_ttbr0(cur), task_asid(cur), va);
+        if (!mmu_protect_user_page(task_ttbr0(cur), va, (uint32_t)prot,
+                                   task_asid(cur)))
             return syscall_errno(POSIX_ENOMEM);
     }
     return 0;
+}
+
+static uint64_t sys_mprotect(void *addr, uint64_t len, int prot) {
+    task_t *cur = sched_current();
+    if (!cur || !task_ttbr0(cur)) return syscall_errno(POSIX_ESRCH);
+    spinlock_irq_state_t irq = spinlock_lock_irqsave(&cur->mm->lock);
+    uint64_t result = sys_mprotect_locked(addr, len, prot);
+    spinlock_unlock_irqrestore(&cur->mm->lock, irq);
+    return result;
 }
 
 static int copy_user_path(char *dst, const char *user_path, size_t capacity) {
@@ -4714,10 +4950,10 @@ static uint64_t sys_sbuf_create(uint64_t len, uint64_t rights,
 static uint64_t sys_sbuf_map(uint64_t cap_idx, uint64_t va, uint64_t offset,
                              uint64_t len, uint64_t access_right) {
     task_t *cur = sched_current();
-    if (!cur || !cur->cspace || !cur->ttbr0_pa) return (uint64_t)-1;
+    if (!cur || !cur->cspace || !task_ttbr0(cur)) return (uint64_t)-1;
     uint64_t out_va = 0;
     int rc = sbuf_map(cur->cspace, (uint32_t)cap_idx, va, offset, len,
-                      (uint32_t)access_right, cur->ttbr0_pa, cur->asid,
+                      (uint32_t)access_right, task_ttbr0(cur), task_asid(cur),
                       &out_va);
     return rc == SBUF_OK ? 0 : (uint64_t)-1;
 }
@@ -4792,12 +5028,12 @@ static uint64_t sys_ipc_ring_create(uint64_t entries, uint64_t slot_size,
 
 static uint64_t sys_ipc_ring_map(uint64_t cap_idx, uint64_t va) {
     task_t *cur = sched_current();
-    if (!cur || !cur->cspace || !cur->ttbr0_pa ||
+    if (!cur || !cur->cspace || !task_ttbr0(cur) ||
         cap_idx >= CSPACE_SIZE)
         return (uint64_t)-1;
     uint64_t out_va = 0;
     int rc = ipc_ring_map(cur->cspace, (uint32_t)cap_idx, va,
-                          cur->ttbr0_pa, cur->asid, &out_va);
+                          task_ttbr0(cur), task_asid(cur), &out_va);
     return rc == IPC_RING_OK ? 0 : (uint64_t)-1;
 }
 
@@ -4870,7 +5106,7 @@ static uint64_t sys_getcpu(void) {
 static uint64_t sys_dev_map(uint64_t cap_idx, uint64_t va, uint64_t offset,
                             uint64_t len, uint64_t access_right) {
     task_t *cur = sched_current();
-    if (!cur || !cur->cspace || !cur->ttbr0_pa) return (uint64_t)-1;
+    if (!cur || !cur->cspace || !task_ttbr0(cur)) return (uint64_t)-1;
     if (!va || (va & 0xFFF) || (offset & 0xFFF) || (len & 0xFFF) || len == 0)
         return (uint64_t)-1;
     // Capability gate: live MMIO cap, required right, overflow-safe bounds;
@@ -4878,20 +5114,20 @@ static uint64_t sys_dev_map(uint64_t cap_idx, uint64_t va, uint64_t offset,
     uint64_t pa = cap_resource_access(cur->cspace, (uint32_t)cap_idx, offset,
                                       len, (uint32_t)access_right);
     if (pa == UINT64_MAX) return (uint64_t)-1;
-    if (!mmu_map_user_device(cur->ttbr0_pa, va, pa, len, cur->asid))
+    if (!mmu_map_user_device(task_ttbr0(cur), va, pa, len, task_asid(cur)))
         return (uint64_t)-1;
     return 0;
 }
 
 static uint64_t sys_dev_unmap(uint64_t va, uint64_t len) {
     task_t *cur = sched_current();
-    if (!cur || !cur->ttbr0_pa || !va || (va & 0xFFF) ||
+    if (!cur || !task_ttbr0(cur) || !va || (va & 0xFFF) ||
         len == 0 || (len & 0xFFF))
         return (uint64_t)-1;
     uint32_t pages = (uint32_t)(len >> 12);
     for (uint32_t i = 0; i < pages; i++) {
-        if (!mmu_unmap_user_page(cur->ttbr0_pa, va + (uint64_t)i * 0x1000,
-                                 cur->asid))
+        if (!mmu_unmap_user_page(task_ttbr0(cur), va + (uint64_t)i * 0x1000,
+                                 task_asid(cur)))
             return (uint64_t)-1;
     }
     return 0;
@@ -5048,7 +5284,7 @@ static uint64_t sys_gpu_present(uint64_t user_buf, uint64_t len) {
 // writes. Gated on CAP_TYPE_MMIO (the compositor's bounded BAR authority).
 static uint64_t sys_gpu_fb_map(uint64_t va, uint64_t len) {
     task_t *cur = sched_current();
-    if (!cur || !cur->cspace || !cur->ttbr0_pa) return (uint64_t)-1;
+    if (!cur || !cur->cspace || !task_ttbr0(cur)) return (uint64_t)-1;
     if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
     uint64_t fb_size = (uint64_t)g_gpud_ctrl.fb_pages * 4096;
     if (!g_gpud_ctrl.fb_pa || !g_gpud_ctrl.fb_pages || !fb_size)
@@ -5058,9 +5294,9 @@ static uint64_t sys_gpu_fb_map(uint64_t va, uint64_t len) {
     uint32_t pages = g_gpud_ctrl.fb_pages;
     uint64_t fb_pa = g_gpud_ctrl.fb_pa;
     for (uint32_t i = 0; i < pages; i++) {
-        if (!mmu_map_user_page_prot(cur->ttbr0_pa, va + (uint64_t)i * 4096,
+        if (!mmu_map_user_page_prot(task_ttbr0(cur), va + (uint64_t)i * 4096,
                                     fb_pa + (uint64_t)i * 4096,
-                                    VM_READ, cur->asid))
+                                    VM_READ, task_asid(cur)))
             return (uint64_t)-1;
     }
     return 0;
@@ -5194,7 +5430,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     task_t *cur = sched_current();
     if (syscall_take_interrupt(cur, f, nr)) return sp;
     if (nr == SYS_EXIT)    return do_exit(a0, sp);
-    if (nr == SYS_EXIT_GROUP) return do_exit(a0, sp);
+    if (nr == SYS_EXIT_GROUP) return do_exit_group(a0, sp);
     if (nr == SYS_YIELD) {
         // Unlike blocking syscalls, yield resumes after the SVC instruction.
         // Clear in_syscall now so the task is preemptible as soon as it
@@ -5488,7 +5724,16 @@ uint64_t syscall_dispatch(uint64_t sp) {
         uint64_t saved_elr = f[0x100 / 8];
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
         if (next_sp == sp && f[0x100 / 8] == saved_elr) {
-            if (syscall_take_interrupt(cur, f, nr)) return sp;
+            if (syscall_take_interrupt(cur, f, nr)) {
+                // An interrupted futex wait must not leave a deadline (or a
+                // registration) behind for a later, unrelated futex call.
+                if (nr == SYS_FUTEX && cur) {
+                    cur->futex_deadline_ns = 0;
+                    __atomic_store_n(&cur->futex_waiting, 0,
+                                     __ATOMIC_RELEASE);
+                }
+                return sp;
+            }
             if (nr == SYS_WAIT4 || nr == SYS_WAITID) {
                 // A child's exit raced the decision to block (it posted
                 // SIGCHLD, so the interrupt flag is set, but its default

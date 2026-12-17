@@ -9,6 +9,7 @@
 #include "ipc.h"
 #include "fp.h"
 #include "signal.h"
+#include "spinlock.h"
 
 #define TASK_NAME_MAX   16
 #define TASK_STACK_SIZE 8192
@@ -75,12 +76,55 @@ typedef struct {
     uint64_t cap_gen;   // token generation (stale-detection after slot reuse)
 } task_fd_t;
 
+// ------------------------------------------------------------------
+// Process-level resources shared by a thread group (docs/threads-futex-audit.md).
+// ------------------------------------------------------------------
+
+// The address space: page tables, the ASID that tags them, and the user-VA
+// cursors that live in it. `refs` counts task_t owners (fork makes a fresh mm
+// with refs == 1, a thread clone bumps it); `live` counts threads of the group
+// that have not exited yet, so the parent is told about the group, not a
+// thread. The ASID belongs to the mm: every thread of a group uses the same
+// TTBR0/ASID pair, so an ASID-wide TLB invalidate is valid for all of them.
+typedef struct task_mm {
+    uint32_t   refs;
+    uint32_t   live;
+    uint64_t   ttbr0_pa;
+    uint16_t   asid;
+    uint16_t   pad0;
+    uint32_t   pad1;
+    uint64_t   mmap_base;
+    uint64_t   heap_end;
+    // Serialises page-table and VA-cursor mutations between threads of the
+    // group (mmap/munmap/mprotect/brk and the COW fault path).
+    spinlock_t lock;
+} task_mm_t;
+
+// The descriptor table, refcounted so CLONE_FILES/CLONE_THREAD can share it
+// while fork keeps an independent copy.
+typedef struct task_fdtable {
+    uint32_t  refs;
+    uint32_t  pad;
+    task_fd_t fds[TASK_MAX_FDS];
+} task_fdtable_t;
+
+// CLONE_FS state. The namespace is flat, so the umask is the only mutable
+// piece; cwd is always "/".
+typedef struct task_fs {
+    uint32_t refs;
+    uint32_t umask;
+} task_fs_t;
+
 typedef enum {
     TASK_READY   = 0,
     TASK_RUNNING = 1,
     TASK_BLOCKED = 2,
     TASK_DEAD    = 3,
     TASK_REAPED  = 4,
+    // A group leader that has exited while its threads are still alive. It is
+    // never scheduled and never reported to the parent; the last thread turns
+    // it into TASK_DEAD.
+    TASK_EXITING = 5,
 } task_state_t;
 
 typedef struct task {
@@ -94,17 +138,31 @@ typedef struct task {
     int           console_server;
     int           vfs_backend;
     uint64_t      kstack_base;
-    uint64_t      ttbr0_pa;
-    uint16_t      asid;
-    uint64_t      heap_end;
+    // Process-level resources (shared by threads, copied by fork).
+    task_mm_t      *mm;
+    task_fdtable_t *fdtab;
+    task_fs_t      *fs;
     uint64_t      parent_id;
+    // Thread group. For a group leader tgid == id; every thread of the group
+    // carries the leader's id and never appears as a child to wait4/waitid.
+    uint64_t      tgid;
+    int           is_thread;
+    // CLONE_CHILD_CLEARTID / CLONE_CHILD_SETTID targets (user VAs).
+    uint64_t      clear_child_tid;
+    uint64_t      set_child_tid;
+    // Futex wait registration, protected by sched_lock. `futex_mm` is the
+    // task_mm pointer used as the (address space, uaddr) key.
+    uint64_t      futex_mm;
+    uint64_t      futex_addr;
+    uint32_t      futex_bits;
+    uint64_t      futex_deadline_ns;
+    volatile int  futex_waiting;
+    // Robust futex list head, stored by SYS_SET_ROBUST_LIST. Not walked yet.
+    uint64_t      robust_list;
     uint64_t      exit_code;
     // Non-zero when the task was terminated by a signal (the signal number).
     // Used for SIGCHLD si_code/si_status while exit_code stays 128+signo.
     int           exit_signal;
-    // File-creation mask set by umask(); inherited across fork/exec. BKFS
-    // permissions are fixed today, so it is reported but not applied.
-    uint32_t      umask;
     // Non-zero while the task is executing a syscall. Kept per task (not per
     // CPU) so blocking syscalls and per-CPU idle tasks cannot inherit it.
     volatile int  in_syscall;
@@ -119,11 +177,8 @@ typedef struct task {
     // Monotonic deadline (ns) for a blocked nanosleep, 0 when not sleeping.
     // The timer IRQ wakes only sleepers whose deadline has passed.
     uint64_t      sleep_deadline_ns;
-    // Next free user VA in the anonymous mmap arena; 0 means uninitialized.
-    uint64_t      mmap_base;
     // POSIX signal handlers, masks, and pending set (Roadmap 2.0 item 3).
     task_signal_t sig;
-    task_fd_t     fds[TASK_MAX_FDS];
     // Console (implicit fds 0-2) fcntl F_SETFL status bits and the geometry
     // reported by TIOCGWINSZ (there is no line discipline).
     uint8_t       console_status;
@@ -143,6 +198,43 @@ static inline void task_clear_service_roles(task_t *task) {
     if (!task) return;
     task->console_server = 0;
     task->vfs_backend = 0;
+}
+
+// Process-level resource accessors. Kernel/idle tasks and host-test tasks may
+// have no mm at all (ttbr0_pa == 0).
+static inline uint64_t task_ttbr0(const task_t *t) {
+    return (t && t->mm) ? t->mm->ttbr0_pa : 0;
+}
+static inline uint16_t task_asid(const task_t *t) {
+    return (t && t->mm) ? t->mm->asid : 0;
+}
+
+static inline void task_mm_ref(task_mm_t *mm) {
+    if (mm) __atomic_add_fetch(&mm->refs, 1, __ATOMIC_RELAXED);
+}
+static inline void task_fdtab_ref(task_fdtable_t *fdtab) {
+    if (fdtab) __atomic_add_fetch(&fdtab->refs, 1, __ATOMIC_RELAXED);
+}
+static inline void task_fs_ref(task_fs_t *fs) {
+    if (fs) __atomic_add_fetch(&fs->refs, 1, __ATOMIC_RELAXED);
+}
+static inline void cspace_ref(cspace_t *cs) {
+    if (cs) __atomic_add_fetch(&cs->refs, 1, __ATOMIC_RELAXED);
+}
+
+// Release a reference; returns 1 when the caller was the last owner and must
+// run the teardown. This is the exact predicate task_destroy() uses.
+static inline int task_mm_put(task_mm_t *mm) {
+    return mm && __atomic_sub_fetch(&mm->refs, 1, __ATOMIC_ACQ_REL) == 0;
+}
+static inline int task_fdtab_put(task_fdtable_t *fdtab) {
+    return fdtab && __atomic_sub_fetch(&fdtab->refs, 1, __ATOMIC_ACQ_REL) == 0;
+}
+static inline int task_fs_put(task_fs_t *fs) {
+    return fs && __atomic_sub_fetch(&fs->refs, 1, __ATOMIC_ACQ_REL) == 0;
+}
+static inline int cspace_put(cspace_t *cs) {
+    return cs && __atomic_sub_fetch(&cs->refs, 1, __ATOMIC_ACQ_REL) == 0;
 }
 
 task_t *task_create(const char *name, void (*fn)(void));
@@ -168,6 +260,14 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
 
 task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
                        uint64_t parent_frame_sp);
+
+// clone(CLONE_VM|CLONE_THREAD): a new thread in `parent`'s thread group. It
+// shares the address space, fd table, fs state and CSpace (each refcounted),
+// gets its own kernel stack, and starts on the caller-provided user stack with
+// the copied syscall frame returning 0. `tls` is stored in the child's saved
+// TPIDR_EL0 (CLONE_SETTLS). Returns NULL on failure.
+task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
+                          uint64_t parent_frame_sp);
 int task_fd_retain(task_fd_t *fd);
 // Map IPC descriptor rights to the capability rights a descriptor token grants.
 // SEND writes the channel, RECEIVE/MAP read it, DELEGATE transfers it. The

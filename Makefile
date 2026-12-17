@@ -305,6 +305,12 @@ $(BUILD_DIR)/bkfs_test: tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c \
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -iquote $(SRC_DIR) -Iinclude \
 	    tests/bkfs_test.c $(SRC_DIR)/bkfs.c $(SRC_DIR)/cred.c -o $@
 
+$(BUILD_DIR)/task_refcount_test: tests/task_refcount_test.c \
+                                 $(SRC_DIR)/task.h include/cap.h \
+                                 include/spinlock.h | $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -pthread -iquote $(SRC_DIR) -Iinclude \
+	    tests/task_refcount_test.c -o $@
+
 $(BUILD_DIR)/sched_test: tests/sched_test.c $(SRC_DIR)/sched.c \
                          $(SRC_DIR)/sched.h $(SRC_DIR)/task.h $(SRC_DIR)/mmu.h \
                          $(SRC_DIR)/smp.h $(SRC_DIR)/smp_defs.h \
@@ -516,6 +522,7 @@ $(BUILD_DIR)/image_decode_fuzz: tests/image_decode_fuzz.c $(SRC_DIR)/png.c \
 -include $(C_OBJS:.o=.d) $(GEN_OBJS:.o=.d)
 
 host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test \
+           $(BUILD_DIR)/task_refcount_test \
            $(BUILD_DIR)/mmu_cow_test $(BUILD_DIR)/ipc_test \
            $(BUILD_DIR)/tcp_recv_test $(BUILD_DIR)/pipe_recv_test \
            $(BUILD_DIR)/socket_rx_test $(BUILD_DIR)/physmem_test \
@@ -541,6 +548,7 @@ host-test: $(BUILD_DIR)/elf_test $(BUILD_DIR)/bkfs_test $(BUILD_DIR)/sched_test 
 	$(BUILD_DIR)/elf_test
 	$(BUILD_DIR)/bkfs_test
 	$(BUILD_DIR)/sched_test
+	$(BUILD_DIR)/task_refcount_test
 	$(BUILD_DIR)/mmu_cow_test
 	$(BUILD_DIR)/ipc_test
 	$(BUILD_DIR)/tcp_recv_test

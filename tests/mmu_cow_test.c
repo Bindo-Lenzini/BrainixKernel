@@ -385,8 +385,13 @@ int main(void) {
         if (asid == 0) break;
         allocated_asids[asid_count++] = asid;
     }
-    passed &= check(asid_count == ASID_MAX && mmu_alloc_asid() == 0,
-                    "ASID allocator rejects exhaustion without reusing live IDs");
+    passed &= check(asid_count == ASID_MAX,
+                    "ASID allocator hands out the whole 8-bit pool");
+    // The pool is exhausted: allocation rolls the generation (global TLBI)
+    // and reissues the lowest ASID instead of failing.
+    uint16_t rolled = mmu_alloc_asid();
+    passed &= check(rolled == ASID_USER_FIRST,
+                    "ASID allocator rolls over after exhaustion");
     mmu_release_asid(2);
     uint16_t reused_asid = mmu_alloc_asid();
     passed &= check(reused_asid == 2,
@@ -395,9 +400,22 @@ int main(void) {
         if (allocated_asids[i] != 2) mmu_release_asid(allocated_asids[i]);
     }
     mmu_release_asid(reused_asid);
+    mmu_release_asid(rolled);
     passed &= check(mmu_alloc_asid() == 1,
                     "ASID allocator returns to its initial state after release");
     mmu_release_asid(1);
+
+    // A small artificial pool makes the rollover path cheap to exercise.
+    mmu_test_reset_asids();
+    mmu_test_set_asid_limit(3);
+    uint16_t a1 = mmu_alloc_asid();
+    uint16_t a2 = mmu_alloc_asid();
+    uint16_t a3 = mmu_alloc_asid();
+    uint16_t a4 = mmu_alloc_asid();
+    passed &= check(a1 == 1 && a2 == 2 && a3 == 3 && a4 == 1,
+                    "ASID rollover reissues IDs after the global invalidate");
+    mmu_test_set_asid_limit(ASID_MAX);
+    mmu_test_reset_asids();
 
     pthread_t threads[ASID_TEST_THREAD_COUNT];
     asid_thread_result_t results[ASID_TEST_THREAD_COUNT] = {0};

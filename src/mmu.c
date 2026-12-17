@@ -348,16 +348,60 @@ uint64_t mmu_get_empty_l0_pa(void) {
 // ASID.
 // ============================================================
 
+#ifdef MMU_HOST_TEST
+// Test hook: shrink the ASID space so the rollover path is reachable, and
+// reset the allocator between iterations.
+static uint16_t g_asid_test_max = ASID_MAX;
+void mmu_test_set_asid_limit(uint16_t max) {
+    if (max < ASID_USER_FIRST) max = ASID_USER_FIRST;
+    if (max > ASID_MAX) max = ASID_MAX;
+    g_asid_test_max = max;
+}
+uint16_t mmu_test_asid_limit(void) { return g_asid_test_max; }
+void mmu_test_reset_asids(void) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_asid_lock);
+    for (int i = 0; i < (int)(sizeof(g_asid_bitmap) / sizeof(g_asid_bitmap[0])); i++)
+        g_asid_bitmap[i] = 0;
+    spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
+}
+#define ASID_LIMIT g_asid_test_max
+#else
+#define ASID_LIMIT ASID_MAX
+#endif
+
+static void asid_flush_everything(void) {
+#ifndef MMU_HOST_TEST
+    // Rollover: a global invalidate makes every previously handed-out ASID
+    // stale at once, so the whole bitmap can be reused. Order matters —
+    // TLBI, DSB ISH, ISB — so no CPU keeps a translation tagged with an ASID
+    // that is about to be reissued for a different address space.
+    dsb_sy();
+    __asm__ volatile("tlbi vmalle1is" ::: "memory");
+    dsb_sy();
+    isb();
+#endif
+}
+
 uint16_t mmu_alloc_asid(void) {
     spinlock_irq_state_t irq_state =
         spinlock_lock_irqsave(&g_asid_lock);
-    for (uint16_t asid = ASID_USER_FIRST; asid <= ASID_MAX; asid++) {
-        uint64_t mask = 1ull << (asid % 64);
-        uint64_t *word = &g_asid_bitmap[asid / 64];
-        if (!(*word & mask)) {
-            *word |= mask;
-            spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
-            return asid;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint16_t asid = ASID_USER_FIRST; asid <= ASID_LIMIT; asid++) {
+            uint64_t mask = 1ull << (asid % 64);
+            uint64_t *word = &g_asid_bitmap[asid / 64];
+            if (!(*word & mask)) {
+                *word |= mask;
+                spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
+                return asid;
+            }
+        }
+        if (pass == 0) {
+            // Exhausted: roll the generation by flushing every ASID.
+            asid_flush_everything();
+            for (int i = 0;
+                 i < (int)(sizeof(g_asid_bitmap) / sizeof(g_asid_bitmap[0]));
+                 i++)
+                g_asid_bitmap[i] = 0;
         }
     }
     spinlock_unlock_irqrestore(&g_asid_lock, irq_state);

@@ -183,6 +183,16 @@ void sched_mark_current_dead(uint64_t exit_code) {
     cpu_local_t *cpu = cpu_local();
     if (!cpu || cpu->id >= cpu_count()) return;
 
+    task_t *dying = cpu->current;
+    // A thread, or a leader that still has threads, follows group semantics:
+    // it drops only its own live reference and the group is reported once.
+    if (dying && (dying->is_thread ||
+                  (dying->mm &&
+                   __atomic_load_n(&dying->mm->live, __ATOMIC_ACQUIRE) > 1))) {
+        sched_thread_exit(exit_code);
+        return;
+    }
+
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
     task_t *current = cpu->current;
     uint64_t parent_id = 0;
@@ -190,6 +200,8 @@ void sched_mark_current_dead(uint64_t exit_code) {
         current->state != TASK_REAPED) {
         current->exit_code = exit_code;
         current->state = TASK_DEAD;
+        if (current->mm)
+            __atomic_sub_fetch(&current->mm->live, 1, __ATOMIC_ACQ_REL);
         parent_id = current->parent_id;
         sched_reparent_children_unlocked(current->id);
     }
@@ -220,6 +232,164 @@ void sched_mark_current_dead(uint64_t exit_code) {
 #endif
 }
 
+// Exit the calling thread. A thread is invisible to wait4/waitid; the group is
+// reported exactly once, when the last thread has exited. A group leader that
+// leaves while threads are still alive is parked in TASK_EXITING (never
+// scheduled) until the last thread turns it into TASK_DEAD.
+void sched_thread_exit(uint64_t exit_code) {
+    cpu_local_t *cpu = cpu_local();
+    if (!cpu || cpu->id >= cpu_count()) return;
+
+    task_t *notify = 0;
+    uint64_t parent_id = 0;
+    uint64_t child_id = 0;
+    uint32_t child_uid = 0;
+    int32_t status = 0;
+    int32_t code = 0;
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *current = cpu->current;
+    if (current && current->state != TASK_DEAD &&
+        current->state != TASK_REAPED && current->state != TASK_EXITING) {
+        current->exit_code = exit_code;
+        uint32_t live = current->mm
+            ? __atomic_sub_fetch(&current->mm->live, 1, __ATOMIC_ACQ_REL) : 0;
+
+        if (live == 0) {
+            current->state = TASK_DEAD;
+            task_t *leader = find_task_unlocked(current->tgid);
+            // The parent knows the group by the leader's id. The leader may
+            // already be parked (TASK_EXITING) or, after exit_group(), dead.
+            notify = (leader && leader != current) ? leader : current;
+            if (notify != current) {
+                notify->exit_code = exit_code;
+                notify->exit_signal = current->exit_signal;
+                notify->state = TASK_DEAD;
+            }
+            parent_id = notify->parent_id;
+            child_id = notify->id;
+            child_uid = notify->cred ? notify->cred->euid : 0;
+            status = notify->exit_signal
+                ? notify->exit_signal : (int32_t)notify->exit_code;
+            code = notify->exit_signal
+                ? POSIX_CLD_KILLED : POSIX_CLD_EXITED;
+            if (notify->state == TASK_DEAD)
+                sched_reparent_children_unlocked(notify->id);
+        } else if (current->is_thread) {
+            current->state = TASK_DEAD;
+        } else {
+            current->state = TASK_EXITING;
+        }
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    // POSIX: the parent of the group is told once, through the leader's id.
+    if (parent_id != 0 && notify) {
+        signal_notify_child_exit(parent_id, child_id, child_uid,
+                                 status, code);
+    }
+    // A managed service whose last thread died is restarted exactly once, on
+    // the same path as a single-threaded service exit.
+    if (notify && !notify->is_thread && notify->state == TASK_DEAD)
+        service_on_task_exit(notify, notify->exit_code);
+#else
+    (void)parent_id; (void)child_id; (void)child_uid; (void)status; (void)code;
+#endif
+}
+
+// exit_group(2): mark every other live task of the group dead and drop its
+// live reference, so the caller becomes the last thread of the group. A task
+// that is running on another CPU keeps executing until its next exception
+// boundary, where the scheduler retires it (there is no signal-style kill).
+// Returns the number of tasks marked dead.
+int sched_exit_group_threads(uint64_t tgid, uint64_t self_id,
+                             uint64_t exit_code) {
+    int killed = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *self = find_task_unlocked(self_id);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (p->id != self_id && p->tgid == tgid &&
+                (p->state == TASK_RUNNING || p->state == TASK_READY ||
+                 p->state == TASK_BLOCKED)) {
+                // A task that is not RUNNING is not executing on any CPU, so
+                // its kernel stack is already idle: it can be reaped without
+                // waiting for a context switch. A RUNNING task on another CPU
+                // publishes switched_out itself when it is next retired.
+                if (p->state != TASK_RUNNING) p->switched_out = 1;
+                p->exit_code = exit_code;
+                p->state = TASK_DEAD;
+                killed++;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    if (self && self->mm && killed > 0)
+        __atomic_sub_fetch(&self->mm->live, (uint32_t)killed, __ATOMIC_ACQ_REL);
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    if (killed) smp_reschedule_others();
+#endif
+    return killed;
+}
+
+// Register the calling task as a futex waiter. The task stays RUNNING here;
+// the dispatcher blocks it (or retries the syscall if a wake raced) through
+// sched_block_retry_gen().
+void sched_futex_wait_begin(uint64_t mm_key, uint64_t addr, uint32_t bits,
+                            uint64_t deadline_ns) {
+    cpu_local_t *cpu = cpu_local();
+    if (!cpu || cpu->id >= cpu_count()) return;
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *cur = cpu->current;
+    if (cur) {
+        cur->futex_mm = mm_key;
+        cur->futex_addr = addr;
+        cur->futex_bits = bits;
+        cur->futex_deadline_ns = deadline_ns;
+        __atomic_store_n(&cur->futex_waiting, 1, __ATOMIC_RELEASE);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+}
+
+// Wake up to `count` blocked futex waiters on (mm_key, addr) whose bit mask
+// intersects `bits`. The wake generation is bumped even when no waiter is
+// registered yet: a waiter that checked the word and registered just before
+// this call must observe the change and retry instead of sleeping through it.
+int sched_futex_wake(uint64_t mm_key, uint64_t addr, int count, uint32_t bits) {
+    if (count <= 0) return 0;
+
+    int woke = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    __atomic_add_fetch(&g_wake_generation, 1, __ATOMIC_RELEASE);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (woke >= count) break;
+            if (p->state == TASK_BLOCKED &&
+                __atomic_load_n(&p->futex_waiting, __ATOMIC_ACQUIRE) &&
+                p->futex_mm == mm_key && p->futex_addr == addr &&
+                (p->futex_bits & bits) != 0) {
+                __atomic_store_n(&p->futex_waiting, 0, __ATOMIC_RELEASE);
+                p->futex_deadline_ns = 0;
+                p->state = TASK_READY;
+                woke++;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    if (woke) smp_reschedule_others();
+#endif
+    return woke;
+}
+
 int sched_wait_child(uint64_t parent_id, int64_t child_id,
                      uint64_t *out_exit_code) {
     return sched_wait_child_status(parent_id, child_id, out_exit_code, 0, 0,
@@ -244,9 +414,17 @@ static int wait_child_common(uint64_t parent_id, int64_t child_id, int reap,
     if (g_head) {
         task_t *p = g_head;
         do {
-            if (p->parent_id == parent_id &&
+            // Threads are invisible to wait4/waitid: only the group leader
+            // (tgid == id) is reported, and only after the whole group died.
+            if (!p->is_thread && p->parent_id == parent_id &&
                 (child_id == -1 || (uint64_t)child_id == p->id)) {
+                // A group is reportable only once every thread has exited:
+                // exit_group() marks the leader dead early, but a thread may
+                // still be running on another CPU.
+                uint32_t group_live = p->mm
+                    ? __atomic_load_n(&p->mm->live, __ATOMIC_ACQUIRE) : 0;
                 if (p->state == TASK_DEAD && p->switched_out &&
+                    group_live == 0 &&
                     !task_is_current_unlocked(p) &&
                     (!reap || sched_remove_unlocked(p))) {
                     exit_code = p->exit_code;
@@ -266,7 +444,7 @@ static int wait_child_common(uint64_t parent_id, int64_t child_id, int reap,
                 // use), but the caller must not sleep through the exit:
                 // bump the wake generation so a blocking wait retries until
                 // switched_out is published at the next scheduler entry.
-                if (p->state == TASK_DEAD)
+                if (p->state == TASK_DEAD && group_live == 0)
                     __atomic_add_fetch(&g_wake_generation, 1,
                                        __ATOMIC_RELEASE);
                 // "any child" keeps scanning past live children so an exited
@@ -314,9 +492,12 @@ static task_t *reap_dead_orphans_unlocked(task_t *exclude) {
     task_t *p = g_head;
     for (uint64_t i = 0; i < count && g_head; i++) {
         task_t *next = p->next;
+        // Dead orphans and dead threads are reaped here. A thread keeps its
+        // group's parent id, so it is never reaped by wait4 and must not leak.
         if (p != exclude && p->switched_out &&
             !task_is_current_unlocked(p) &&
-            p->state == TASK_DEAD && p->parent_id == 0) {
+            p->state == TASK_DEAD &&
+            (p->parent_id == 0 || p->is_thread)) {
             sched_reparent_children_unlocked(p->id);
             if (sched_remove_unlocked(p)) {
                 p->state = TASK_REAPED;
@@ -425,7 +606,11 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
 
     task_t *retire = 0;
     if (prev) {
-        if (prev->state == TASK_DEAD || prev->state == TASK_REAPED) {
+        // A parked group leader (TASK_EXITING) is switched away like a dead
+        // task: the scheduler publishes switched_out so wait4 may later reap it
+        // once the last thread turns it into TASK_DEAD.
+        if (prev->state == TASK_DEAD || prev->state == TASK_REAPED ||
+            prev->state == TASK_EXITING) {
             retire = prev;
         } else {
             SCHED_CHECK_STACK("save", prev, sp);
@@ -445,8 +630,8 @@ uint64_t sched_yield_from_frame(uint64_t sp) {
 
     // Переключение TTBR0 с ASID. Без TLB flush: записи предыдущей
     // задачи остаются в TLB, помеченные её ASID.
-    if (next->ttbr0_pa) {
-        mmu_switch_ttbr0(next->ttbr0_pa, next->asid);
+    if (task_ttbr0(next)) {
+        mmu_switch_ttbr0(task_ttbr0(next), task_asid(next));
     } else {
         mmu_switch_ttbr0(mmu_get_empty_l0_pa(), 0);
     }
@@ -542,8 +727,15 @@ int sched_wake_sleepers(uint64_t now_ns) {
     if (g_head) {
         task_t *p = g_head;
         do {
-            if (p->state == TASK_BLOCKED && p->sleep_deadline_ns != 0 &&
-                now_ns >= p->sleep_deadline_ns) {
+            // The timer IRQ is also the futex timeout source: a waiter whose
+            // monotonic deadline elapsed is made runnable so the retried
+            // syscall can report ETIMEDOUT.
+            int sleep_due = p->sleep_deadline_ns != 0 &&
+                            now_ns >= p->sleep_deadline_ns;
+            int futex_due = p->futex_deadline_ns != 0 &&
+                            now_ns >= p->futex_deadline_ns;
+            if (p->state == TASK_BLOCKED && (sleep_due || futex_due)) {
+                if (futex_due) p->futex_waiting = 0;
                 p->state = TASK_READY;
                 woke = 1;
             }
@@ -602,8 +794,6 @@ int sched_init_idle_tasks(void) {
 
         task_t *idle = task_create("idle", sched_idle_main);
         if (!idle) return 0;
-        idle->ttbr0_pa = 0;
-        idle->asid = 0;
         cpu->idle = idle;
     }
     return 1;
@@ -631,8 +821,8 @@ void sched_start(void) {
     cpu->sched_active = 1;
     uint64_t next_sp = next->sp_saved;
     SCHED_CHECK_STACK("start", next, next_sp);
-    uint64_t ttbr0_pa = next->ttbr0_pa;
-    uint16_t asid = next->asid;
+    uint64_t ttbr0_pa = task_ttbr0(next);
+    uint16_t asid = task_asid(next);
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
 
     if (ttbr0_pa) mmu_switch_ttbr0(ttbr0_pa, asid);

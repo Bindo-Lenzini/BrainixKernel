@@ -1,0 +1,157 @@
+# Threads and futex — ownership audit and design invariants
+
+Date: 2026-12-17
+Scope: `src/task.c`, `src/task.h`, `src/sched.c`, `src/sched.h`,
+`src/syscall.c`, `src/exception.c`, `src/vma.c`, `src/mmu.c`, `src/mmu.h`,
+`include/cap.h`, `src/cap.c`, `tests/task_refcount_test.c`,
+`tests/thread_futex_test.c`, `user/test.c`, `user/posix.c`,
+`third_party/musl-brainix/*`.
+
+Roadmap 2.0 item 3 follow-up: real threads (`clone(CLONE_VM|CLONE_THREAD)`)
+and futex, sufficient for musl `pthread_create`/`pthread_join`, mutexes and
+condition variables. `FUTEX_LOCK_PI` and the robust-futex list are explicitly
+out of scope; the task keeps a `robust_list` field so the ABI can be added
+without another `task_t` refactor.
+
+## 1. What `task_t` owned before the split
+
+The monolithic task was the sole owner of every process-level resource:
+
+| Resource | Fields / sites | Process or thread scope |
+| --- | --- | --- |
+| Page tables | `ttbr0_pa` (`sched.c` switch, `exception.c` COW fault, `syscall.c` `mmap`/`munmap`/`mprotect`/`brk`/`exec`/device maps, `vma.c`, `sbuf.c`) | process |
+| ASID | `asid` (same sites plus `mmu_alloc_asid`/`mmu_release_asid`) | process |
+| Anonymous `mmap` arena | `mmap_base` (`sys_mmap`, `sys_exec`) | process |
+| Program break | `heap_end` (`sys_brk`, ELF loader) | process |
+| fd table | `fds[TASK_MAX_FDS]` (`fd_slot`, `task_fd_cap_ok`, `task_fd_*`, fork, destroy) | process (`CLONE_FILES`) |
+| umask / cwd / root | `umask`; cwd is implicit (`/`, the namespace is flat) | process (`CLONE_FS`) |
+| Signal dispositions/mask/pending | `sig` (`signal.c`, `syscall.c`) | thread (mask/pending), process (handlers) |
+| Credentials | `cred` (copied at fork) | process (copy is a safe approximation) |
+| Capability space | `cspace` (fd tokens, IPC endpoints, device caps) | process (`CLONE_FILES` shares it) |
+
+Everything else (kernel stack, saved frame, `TPIDR_EL0`, FP state, scheduler
+link, `in_syscall`, sleep/futex wait state) is genuinely per-thread and stays
+in `task_t`.
+
+## 2. New structures
+
+```c
+typedef struct task_mm {        // shared address space
+    uint32_t   refs;            // task_t owners (fork copies, thread shares)
+    uint32_t   live;            // threads of the group that have not exited
+    uint64_t   ttbr0_pa;        // L0 table PA (0 = kernel-only task)
+    uint16_t   asid;            // owned by the mm, never by a task
+    uint64_t   mmap_base;       // anonymous mmap arena cursor
+    uint64_t   heap_end;        // program break
+    spinlock_t lock;            // page-table/region mutations
+} task_mm_t;
+
+typedef struct task_fdtable {   // shared descriptor table
+    uint32_t   refs;
+    task_fd_t  fds[TASK_MAX_FDS];
+} task_fdtable_t;
+
+typedef struct task_fs {        // CLONE_FS state
+    uint32_t   refs;
+    uint32_t   umask;
+} task_fs_t;
+```
+
+`cspace_t` gains a `refs` counter: threads share one CSpace (fd capability
+tokens are per-fd-table, not per-thread), `fork` still copies it.
+
+### Invariants
+
+1. `mm->refs` is the number of `task_t` objects that reference the address
+   space. It is incremented by `task_fork_clone` (new mm, `refs = 1`) and by
+   `task_clone_thread` (`refs++`). Only the last `task_destroy` may destroy the
+   page tables and release the ASID.
+2. The ASID belongs to the mm. Every thread of a group runs on the same
+   `ttbr0_pa`/`asid` pair, so a TLB invalidate by ASID is valid for all of
+   them and a switch between two threads of one group does not need a flush.
+3. `fdtab->refs` counts tasks sharing the table. `fork` builds a fresh table
+   (refs 1) with retained descriptors; `CLONE_FILES`/`CLONE_THREAD` bumps the
+   counter. A descriptor is released (and its capability token revoked) only
+   when the last reference goes away.
+4. `fs->refs` behaves like `fdtab->refs` for `umask` (the only mutable
+   `CLONE_FS` state in a flat namespace).
+5. `cspace->refs` follows the fd table for threads. Teardown side effects
+   (`ipc_ring_purge_cspace`, `crypto_vault_purge_cspace`, `sbuf_purge_cspace`,
+   device IRQ unregistration, `cspace_destroy`) run only at the last reference,
+   while the page tables are still alive.
+6. `mm->live` is decremented exactly once per thread exit (including the
+   group leader). The group is reported to the parent only when it reaches
+   zero: `wait4`/`waitid` never observe a thread, only the group leader.
+7. A task with `tgid != id` is a thread. Threads never appear in
+   `wait_child_common`, and dead threads are reaped as orphans by
+   `reap_dead_orphans_unlocked`.
+8. `robust_list` is stored but not walked.
+
+### ASID allocator
+
+The 8-bit ASID space (TCR_EL1.AS = 0, ASIDs 1..255) is refcounted per mm.
+When the bitmap is exhausted, `mmu_alloc_asid` performs a full rollover:
+`tlbi vmalle1is` → `DSB ISH` → `ISB`, clears the bitmap and retries once. A
+global flush makes every old ASID stale, so the rollover is safe while other
+tasks are running. A host test drives the allocator with a small artificial
+limit to exercise the rollover path.
+
+## 3. Lock ordering
+
+Acyclic, outermost first:
+
+1. `mm->lock` — page tables, `mmap_base`, `heap_end`. Taken by `sys_mmap`,
+   `sys_munmap`, `sys_mprotect`, `sys_brk`, the COW fault path and `exec`.
+   Inside it the allocator (heap/physmem) locks are leaves.
+2. `sched_lock` — task lists, states, futex wait registration. Never taken
+   while holding `mm->lock`; `task_destroy` (which touches the mm) is always
+   called after the scheduler lock is dropped (`destroy_reaped_tasks`).
+3. `cspace->lock` — leaf for capability lookups; never taken with `sched_lock`.
+4. `g_asid_lock` — leaf for the allocator bitmap.
+
+Futex wait/wake use the wake-generation retry protocol instead of holding a
+bucket lock while sleeping, so no futex lock nests with the scheduler lock.
+
+## 4. Lost-wakeup protocol
+
+`FUTEX_WAIT` is a retried syscall:
+
+1. The dispatcher captures `g_wake_generation` before the syscall runs.
+2. `sys_futex` reads `*uaddr`; a value mismatch returns `EAGAIN`.
+3. It registers `(mm, uaddr, bits, deadline)` in the task and returns the
+   "pending" sentinel; `sched_block_retry_gen` blocks only if the generation
+   did not change and no signal is pending, otherwise it rewinds `ELR` and
+   re-runs the syscall.
+4. `FUTEX_WAKE` bumps the generation *unconditionally*, then marks up to N
+   registered, blocked tasks `READY`. The unconditional bump closes the
+   check-then-block window even when the waker saw no registered waiter.
+
+Timeouts reuse the timer IRQ: `sched_wake_sleepers` also wakes a futex waiter
+whose monotonic deadline elapsed; the retried syscall then returns `ETIMEDOUT`.
+
+`CLONE_CHILD_CLEARTID` is handled before the exiting thread is marked dead:
+the kernel stores 0 at the user address (the mm is still mapped) and wakes the
+futex at that address.
+
+## 5. Exit semantics
+
+* Thread exit (`SYS_exit` from `tgid != id`): clear-tid, `mm->live--`; the
+  thread is marked `TASK_DEAD` and reaped as an orphan. The parent is not
+  notified.
+* Group leader exit while other threads live: the leader's exit code is saved
+  and the leader moves to `TASK_EXITING`, a state the scheduler never picks.
+  The parent sees nothing yet.
+* Last thread exit: the leader is marked `TASK_DEAD` (or the exiting thread
+  itself if it is the leader) and `SIGCHLD`/`wait4` report the group with the
+  exit code of the last exiting thread.
+* `exit_group` exits every thread of the group: the caller takes the group
+  exit path and the remaining threads are marked dead.
+
+## 6. Deferred
+
+* `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, `FUTEX_CMP_REQUEUE_PI` → `ENOSYS`.
+* Robust futex list walk (the pointer is stored).
+* `CLONE_VM` without `CLONE_THREAD` (and `CLONE_VFORK`) → `EINVAL`/`ENOSYS`;
+  `posix_spawn` therefore keeps using the plain fork path.
+* Per-thread signal *handler* sharing (`CLONE_SIGHAND` is accepted, but each
+  thread keeps its own dispositions for now); the thread mask is per-thread.

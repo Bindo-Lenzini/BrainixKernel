@@ -194,6 +194,109 @@ static int run_posix_mmap_file_tests(void) {
     return 1;
 }
 
+// Real threads: clone(CLONE_VM|CLONE_THREAD) shares the address space, the
+// fd table and the CSpace, and futex provides the wait/wake pair the C library
+// builds mutexes and joins on. The stacks live in .bss, so the threads only
+// need the shared mm.
+#define THREAD_STACK_SIZE 16384
+static unsigned char g_thread_stacks[2][THREAD_STACK_SIZE]
+    __attribute__((aligned(16)));
+static volatile int g_thread_counter;
+static volatile int g_thread_futex_word;
+static volatile int g_thread_tid_words[2];
+static volatile int g_thread_ids[2];
+static volatile int g_thread_seen_pid[2];
+
+static void thread_main(void *arg) {
+    int idx = (int)(uintptr_t)arg;
+    g_thread_ids[idx] = (int)__bk_gettid();
+    g_thread_seen_pid[idx] = (int)__bk_getpid();
+    __atomic_add_fetch(&g_thread_counter, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_thread_futex_word, 1, __ATOMIC_SEQ_CST);
+    (void)__bk_futex((void *)&g_thread_futex_word, POSIX_FUTEX_WAKE, 1,
+                     0, 0, 0);
+    // SYS_exit (not exit_group): only this thread leaves the group.
+    exit(7 + idx);
+}
+
+static int run_posix_thread_tests(void) {
+    int bad = 0;
+    int pid = (int)__bk_getpid();
+    g_thread_counter = 0;
+    g_thread_futex_word = 0;
+
+    for (int i = 0; i < 2; i++) {
+        g_thread_tid_words[i] = 0;
+        g_thread_ids[i] = 0;
+        g_thread_seen_pid[i] = 0;
+        unsigned char *top = g_thread_stacks[i] + THREAD_STACK_SIZE;
+        long tid = __bk_thread_create(thread_main, (void *)(uintptr_t)i,
+                                      top, 0,
+                                      (int *)&g_thread_tid_words[i],
+                                      (int *)&g_thread_tid_words[i]);
+        if (tid <= 0) {
+            bad |= 1u << i;
+            break;
+        }
+        if (g_thread_tid_words[i] != (int)tid) bad |= 1u << (4 + i);
+    }
+
+    // Wait for both threads through the shared futex word. Every wakeup is
+    // re-checked, so a spurious wake or a timeout just retries.
+    for (int round = 0; round < 200 &&
+         __atomic_load_n(&g_thread_counter, __ATOMIC_SEQ_CST) < 2; round++) {
+        posix_timespec_t ts = {0, 5000000};
+        long r = __bk_futex((void *)&g_thread_futex_word, POSIX_FUTEX_WAIT, 0,
+                            &ts, 0, 0);
+        if (r != -POSIX_EAGAIN && r != -POSIX_ETIMEDOUT && r != -POSIX_EINTR)
+            break;
+    }
+    if (__atomic_load_n(&g_thread_counter, __ATOMIC_SEQ_CST) != 2)
+        bad |= 1u << 8;
+
+    // Join through CLONE_CHILD_CLEARTID: the exiting thread zeroes its tid
+    // word and wakes the futex parked on it.
+    for (int i = 0; i < 2; i++) {
+        for (int round = 0; round < 400 && g_thread_tid_words[i] != 0; round++) {
+            int tid = g_thread_tid_words[i];
+            posix_timespec_t ts = {0, 5000000};
+            long r = __bk_futex((void *)&g_thread_tid_words[i],
+                                POSIX_FUTEX_WAIT, (uint32_t)tid, &ts, 0, 0);
+            if (r != -POSIX_EAGAIN && r != -POSIX_ETIMEDOUT &&
+                r != -POSIX_EINTR)
+                break;
+        }
+        if (g_thread_tid_words[i] != 0) bad |= 1u << (12 + i);
+        if (g_thread_ids[i] <= 0 || g_thread_ids[i] == pid)
+            bad |= 1u << (16 + i);
+        if (g_thread_seen_pid[i] != pid) bad |= 1u << (18 + i);
+    }
+
+    // No waiters left: FUTEX_WAKE reports 0.
+    if (__bk_futex((void *)&g_thread_futex_word, POSIX_FUTEX_WAKE, 1, 0, 0, 0)
+        != 0)
+        bad |= 1u << 20;
+    // A value mismatch is EAGAIN; a short timeout is ETIMEDOUT.
+    if (__bk_futex((void *)&g_thread_futex_word, POSIX_FUTEX_WAIT, 0, 0, 0, 0)
+        != -POSIX_EAGAIN)
+        bad |= 1u << 21;
+    posix_timespec_t ts = {0, 1000000};
+    if (__bk_futex((void *)&g_thread_futex_word, POSIX_FUTEX_WAIT, 1, &ts,
+                   0, 0) != -POSIX_ETIMEDOUT)
+        bad |= 1u << 22;
+    // Bad alignment and an unknown operation are rejected.
+    if (__bk_futex((void *)((uintptr_t)&g_thread_futex_word + 1),
+                   POSIX_FUTEX_WAKE, 1, 0, 0, 0) != -POSIX_EINVAL)
+        bad |= 1u << 23;
+
+    if (bad == 0) {
+        puts("[posix] threads share the address space; futex wait/wake, CLEARTID join and timeouts work");
+        return 0;
+    }
+    printf("[posix] threads/futex failed: bad=0x%x\n", bad);
+    return 1;
+}
+
 // POSIX signals: handler install/invoke, masking, kill, SIGKILL termination and
 // SIGCHLD on child exit. Handlers only touch volatile counters.
 static volatile int g_sig_usr1;
@@ -1931,6 +2034,7 @@ int main(int argc, char **argv) {
     failures += run_posix_tests();
     failures += run_posix_mmap_tests();
     failures += run_posix_mmap_file_tests();
+    failures += run_posix_thread_tests();
     failures += run_posix_signal_tests();
 
     if (console_stdio_requires_capability()) {

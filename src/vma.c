@@ -65,7 +65,7 @@ int vm_clone(struct task *dst, const struct task *src) {
 }
 
 int vm_handle_fault(struct task *t, uint64_t va, int is_write, int is_exec) {
-    if (!t || !t->ttbr0_pa) return 0;
+    if (!t || !task_ttbr0(t)) return 0;
     if (va >= USER_VA_LIMIT) return 0;
 
     vm_area_t *v = vm_find(t, va);
@@ -88,8 +88,8 @@ int vm_handle_fault(struct task *t, uint64_t va, int is_write, int is_exec) {
         }
     }
 
-    if (!mmu_map_user_page_prot(t->ttbr0_pa, page_va, KVA_TO_PA(pg),
-                                v->prot, t->asid)) {
+    if (!mmu_map_user_page_prot(task_ttbr0(t), page_va, KVA_TO_PA(pg),
+                                v->prot, task_asid(t))) {
         phys_free_page(pg);
         return 0;
     }

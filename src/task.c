@@ -66,6 +66,7 @@ static task_t *alloc_task(const char *name,
                           uint64_t *frame_sp_out) {
     task_t *t = (task_t *)kmalloc(sizeof(task_t));
     if (!t) return 0;
+    for (uint64_t i = 0; i < sizeof(task_t); i++) ((uint8_t *)t)[i] = 0;
 
     t->cred = cred_alloc_unprivileged();
     if (!t->cred) { kfree(t); return 0; }
@@ -74,18 +75,53 @@ static task_t *alloc_task(const char *name,
     if (!t->cspace) { cred_free(t->cred); kfree(t); return 0; }
     cspace_init(t->cspace);
 
-    uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint8_t *kstack_kva = (uint8_t *)phys_alloc_pages(kpages);
-    if (!kstack_kva) {
+    // Process-level resources. A kernel task gets an mm too (ttbr0_pa == 0) so
+    // the refcounted fields exist uniformly.
+    t->mm = (task_mm_t *)kmalloc(sizeof(task_mm_t));
+    t->fdtab = (task_fdtable_t *)kmalloc(sizeof(task_fdtable_t));
+    t->fs = (task_fs_t *)kmalloc(sizeof(task_fs_t));
+    if (!t->mm || !t->fdtab || !t->fs) {
+        if (t->mm) kfree(t->mm);
+        if (t->fdtab) kfree(t->fdtab);
+        if (t->fs) kfree(t->fs);
         cred_free(t->cred);
         cspace_destroy(t->cspace);
         kfree(t->cspace);
         kfree(t);
         return 0;
     }
+    {
+        uint8_t *p = (uint8_t *)t->mm;
+        for (uint64_t i = 0; i < sizeof(task_mm_t); i++) p[i] = 0;
+        p = (uint8_t *)t->fdtab;
+        for (uint64_t i = 0; i < sizeof(task_fdtable_t); i++) p[i] = 0;
+        p = (uint8_t *)t->fs;
+        for (uint64_t i = 0; i < sizeof(task_fs_t); i++) p[i] = 0;
+    }
+    t->mm->refs = 1;
+    t->mm->live = 1;
+    spinlock_init(&t->mm->lock);
+    t->fdtab->refs = 1;
+    fds_init(t->fdtab->fds);
+    t->fs->refs = 1;
+    t->fs->umask = 022;
+
+    uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint8_t *kstack_kva = (uint8_t *)phys_alloc_pages(kpages);
+    if (!kstack_kva) {
+        cred_free(t->cred);
+        cspace_destroy(t->cspace);
+        kfree(t->cspace);
+        kfree(t->mm);
+        kfree(t->fdtab);
+        kfree(t->fs);
+        kfree(t);
+        return 0;
+    }
 
     copy_name(t, name);
     t->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
+    t->tgid       = t->id;
     // Bootstrap the CSpace with a root authority capability for this task (the
     // task itself). User tasks may only derive attenuated capabilities from it
     // or revoke their own; they cannot mint arbitrary capabilities.
@@ -103,24 +139,17 @@ static task_t *alloc_task(const char *name,
     t->console_server = 0;
     t->vfs_backend = 0;
     t->kstack_base = (uint64_t)kstack_kva;
-    t->ttbr0_pa   = 0;
-    t->asid       = 0;
-    t->heap_end   = 0;
     t->parent_id  = 0;
     t->exit_code  = 0;
     t->exit_signal = 0;
-    t->umask      = 022;
     t->in_syscall = 0;
     t->switched_out = 0;
     t->dev_irq_count = 0;
     t->sleep_deadline_ns = 0;
-    t->mmap_base = 0;
     t->console_status = 0;
     t->console_rows = 24;
     t->console_cols = 80;
     signal_task_init(&t->sig);
-    for (int fi = 0; fi < FP_STATE_WORDS; fi++) t->fp_state[fi] = 0;
-    fds_init(t->fds);
 
     uint64_t kstack_top = (uint64_t)(kstack_kva + kpages * PAGE_SIZE);
     uint64_t frame_sp   = (kstack_top - FRAME_SIZE) & ~0xFull;
@@ -168,7 +197,7 @@ static void task_set_ipc_descriptor(task_fd_t *descriptor, int ipc_idx,
 int task_fd_mint_token(task_t *task, int fd_idx) {
     if (!task || !task->cspace || fd_idx < 0 || fd_idx >= TASK_MAX_FDS)
         return -1;
-    task_fd_t *fd = &task->fds[fd_idx];
+    task_fd_t *fd = &task->fdtab->fds[fd_idx];
     if (!fd->used) return -1;
     // Revoke any existing token first: an fd that transitions from a plain IPC
     // endpoint to a VFS proxy (or whose rights are restricted) must not leave a
@@ -225,9 +254,9 @@ int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
     if (!task || endpoint > 1 || !ipc_shared_page(ipc_idx) ||
         rights == 0 || (rights & ~IPC_RIGHT_ALL) != 0) return -1;
     for (int fd = 3; fd < TASK_MAX_FDS; fd++) {
-        if (task->fds[fd].used) continue;
-        task_set_ipc_descriptor(&task->fds[fd], ipc_idx, endpoint);
-        task->fds[fd].ipc_rights = rights;
+        if (task->fdtab->fds[fd].used) continue;
+        task_set_ipc_descriptor(&task->fdtab->fds[fd], ipc_idx, endpoint);
+        task->fdtab->fds[fd].ipc_rights = rights;
         // Stage 5: bind the endpoint to a CSpace capability token. The token
         // grants exactly the mapped rights, so a live token is as permissive as
         // the fd rights; revoking it (service teardown / cascade) invalidates
@@ -242,10 +271,10 @@ int task_install_ipc_endpoint(task_t *task, int ipc_idx, uint8_t endpoint,
 int task_adopt_ipc_endpoint_at(task_t *task, int fd, int ipc_idx,
                                uint8_t endpoint, uint8_t rights) {
     if (!task || fd < 3 || fd >= TASK_MAX_FDS || endpoint > 1 ||
-        task->fds[fd].used || !ipc_shared_page(ipc_idx) ||
+        task->fdtab->fds[fd].used || !ipc_shared_page(ipc_idx) ||
         rights == 0 || (rights & ~IPC_RIGHT_ALL) != 0) return -1;
-    task_set_ipc_descriptor(&task->fds[fd], ipc_idx, endpoint);
-    task->fds[fd].ipc_rights = rights;
+    task_set_ipc_descriptor(&task->fdtab->fds[fd], ipc_idx, endpoint);
+    task->fdtab->fds[fd].ipc_rights = rights;
     // Stage 5: bind the endpoint to a CSpace capability token (see above).
     task_fd_mint_token(task, fd);
     return fd;
@@ -308,31 +337,59 @@ void task_fd_release(task_fd_t *fd, cspace_t *cs) {
 void task_destroy(task_t *t) {
     if (!t) return;
 
-    for (int i = 0; i < TASK_MAX_FDS; i++) task_fd_release(&t->fds[i], t->cspace);
-    // Close every zero-copy IPC ring endpoint this task owns and unmap its
-    // window while the task's page tables are still alive, then wake any peer
-    // blocked waiting on the ring (it observes EOF/closed).
-    if (t->cspace && ipc_ring_purge_cspace(t->cspace) > 0)
-        sched_wake_blocked();
-    if (t->ttbr0_pa) {
-        mmu_destroy_user_as(t->ttbr0_pa, t->asid);
-        mmu_release_asid(t->asid);
+    // Descriptors are shared by a thread group: close them (and revoke their
+    // capability tokens) only when the last reference to the table goes away.
+    task_fdtable_t *fdtab = t->fdtab;
+    t->fdtab = 0;
+    if (task_fdtab_put(fdtab)) {
+        for (int i = 0; i < TASK_MAX_FDS; i++)
+            task_fd_release(&fdtab->fds[i], t->cspace);
+        kfree(fdtab);
     }
-    cred_free(t->cred);
-    if (t->cspace) {
+
+    // CSpace teardown side effects (IPC rings, Crypto Vault keys, shared
+    // buffers, driver IRQ handlers) run while the page tables are still alive
+    // and exactly once per thread group.
+    cspace_t *cs = t->cspace;
+    t->cspace = 0;
+    if (cspace_put(cs)) {
+        // Close every zero-copy IPC ring endpoint this task owns and unmap its
+        // window, then wake any peer blocked waiting on the ring (it observes
+        // EOF/closed).
+        if (ipc_ring_purge_cspace(cs) > 0)
+            sched_wake_blocked();
         // Wipe any Crypto Vault keys this task owns before the CSpace is torn
         // down, so a dying task's key material never survives it.
-        crypto_vault_purge_cspace(t->cspace);
+        crypto_vault_purge_cspace(cs);
         // Tear down any shared zero-copy buffers this task owns (unmap its
         // mappings and drop refs), so no mapped buffer outlives its owner.
-        sbuf_purge_cspace(t->cspace);
+        sbuf_purge_cspace(cs);
         // If this task was a registered device driver, clear its IRQ handler so
         // the kernel never delivers an interrupt to a dying task.
         dev_irq_unregister_uart(t);
-        cspace_destroy(t->cspace);
-        kfree(t->cspace);
-        t->cspace = 0;
+        cspace_destroy(cs);
+        kfree(cs);
     }
+
+    // The address space (page tables + ASID) is destroyed by the last task
+    // that references it, never by a thread that merely shares it.
+    task_mm_t *mm = t->mm;
+    t->mm = 0;
+    if (task_mm_put(mm)) {
+        if (mm->ttbr0_pa) {
+            mmu_destroy_user_as(mm->ttbr0_pa, mm->asid);
+            mmu_release_asid(mm->asid);
+        }
+        kfree(mm);
+    }
+
+    cred_free(t->cred);
+
+    task_fs_t *fs = t->fs;
+    t->fs = 0;
+    if (task_fs_put(fs))
+        kfree(fs);
+
     if (t->kstack_base) {
         uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
         for (uint64_t i = 0; i < kpages; i++) {
@@ -387,7 +444,7 @@ task_t *task_create_user(const char *name, const void *code, unsigned long code_
         task_destroy(t);
         return 0;
     }
-    t->ttbr0_pa = l0_pa;
+    t->mm->ttbr0_pa = l0_pa;
 
     uint16_t asid = mmu_alloc_asid();
     if (asid == 0) {
@@ -396,7 +453,7 @@ task_t *task_create_user(const char *name, const void *code, unsigned long code_
         task_destroy(t);
         return 0;
     }
-    t->asid = asid;
+    t->mm->asid = asid;
 
     if (!mmu_map_user_page_prot(l0_pa, USER_CODE_BASE, code_pa,
                                 VM_READ | VM_EXEC, asid)) {
@@ -412,7 +469,7 @@ task_t *task_create_user(const char *name, const void *code, unsigned long code_
         return 0;
     }
 
-    t->heap_end = USER_HEAP_BASE;
+    t->mm->heap_end = USER_HEAP_BASE;
 
     uint64_t *f = (uint64_t *)frame_sp;
     f[0x100 / 8] = USER_CODE_BASE;
@@ -650,11 +707,11 @@ static task_t *create_from_elf_common(const char *name,
 
     uint64_t l0_pa = mmu_create_user_as();
     if (!l0_pa) { task_destroy(t); return 0; }
-    t->ttbr0_pa = l0_pa;
+    t->mm->ttbr0_pa = l0_pa;
 
     uint16_t asid = mmu_alloc_asid();
     if (asid == 0) { task_destroy(t); return 0; }
-    t->asid = asid;
+    t->mm->asid = asid;
 
     elf_info_t info;
     if (!task_load_elf_into(l0_pa, asid, elf, elf_size, &info)) {
@@ -670,7 +727,7 @@ static task_t *create_from_elf_common(const char *name,
         return 0;
     }
 
-    t->heap_end = USER_HEAP_BASE;
+    t->mm->heap_end = USER_HEAP_BASE;
 
     uint64_t *f = (uint64_t *)frame_sp;
     f[0x000 / 8] = (uint64_t)argc;
@@ -724,19 +781,53 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     }
     cspace_init(child->cspace);
 
+    // A fork gets fresh, unshared process-level resources: a private address
+    // space (refs 1), an independent descriptor table (refs 1) and a copied
+    // fs state (refs 1). Threads are created by task_clone_thread() instead.
+    child->mm = (task_mm_t *)kmalloc(sizeof(task_mm_t));
+    child->fdtab = (task_fdtable_t *)kmalloc(sizeof(task_fdtable_t));
+    child->fs = (task_fs_t *)kmalloc(sizeof(task_fs_t));
+    if (!child->mm || !child->fdtab || !child->fs) {
+        if (child->mm) kfree(child->mm);
+        if (child->fdtab) kfree(child->fdtab);
+        if (child->fs) kfree(child->fs);
+        child->mm = 0; child->fdtab = 0; child->fs = 0;
+        cspace_destroy(child->cspace);
+        kfree(child->cspace);
+        child->cspace = 0;
+        cred_free(child->cred);
+        for (uint64_t i = 0; i < kpages; i++) phys_free_page(kstack + i * PAGE_SIZE);
+        kfree(child);
+        return 0;
+    }
+    {
+        uint8_t *p = (uint8_t *)child->mm;
+        for (uint64_t i = 0; i < sizeof(task_mm_t); i++) p[i] = 0;
+        p = (uint8_t *)child->fdtab;
+        for (uint64_t i = 0; i < sizeof(task_fdtable_t); i++) p[i] = 0;
+        p = (uint8_t *)child->fs;
+        for (uint64_t i = 0; i < sizeof(task_fs_t); i++) p[i] = 0;
+    }
+    child->mm->refs = 1;
+    child->mm->live = 1;
+    spinlock_init(&child->mm->lock);
+    child->mm->ttbr0_pa = new_l0;
+    child->mm->asid = new_asid;
+    child->fdtab->refs = 1;
+    child->fs->refs = 1;
+
     // 2. Явное копирование только нужных полей
     child->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
+    child->tgid       = child->id;
     child->state      = TASK_READY;
     child->next       = 0;
     child->kstack_base = (uint64_t)kstack;
-    child->ttbr0_pa   = new_l0;
-    child->asid       = new_asid;
-    child->parent_id  = parent->id;
+    child->parent_id  = parent->tgid;
     child->exit_code  = 0;
     child->exit_signal = 0;
-    child->umask      = parent->umask;
-    child->heap_end   = parent->heap_end;
-    child->mmap_base  = parent->mmap_base;
+    child->fs->umask = parent->fs->umask;
+    child->mm->heap_end = parent->mm->heap_end;
+    child->mm->mmap_base = parent->mm->mmap_base;
     child->console_status = parent->console_status;
     child->console_rows = parent->console_rows;
     child->console_cols = parent->console_cols;
@@ -755,26 +846,29 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->name[nl]   = 0;
 
     // 3. Безопасный клон дескрипторов
-    fds_init(child->fds);
+    fds_init(child->fdtab->fds);
     for (int i = 0; i < TASK_MAX_FDS; i++) {
-        if (parent->fds[i].used) {
-            child->fds[i] = parent->fds[i];
+        if (parent->fdtab->fds[i].used) {
+            child->fdtab->fds[i] = parent->fdtab->fds[i];
             // The descriptor capability token is copied with the CSpace below
             // (cspace_copy preserves slot indices); clear it for now so the
             // retain-failure rollback cannot revoke a token the child does not
             // yet own.
-            child->fds[i].cap_idx = -1;
-            child->fds[i].cap_gen = 0;
-            if (!task_fd_retain(&child->fds[i])) {
+            child->fdtab->fds[i].cap_idx = -1;
+            child->fdtab->fds[i].cap_gen = 0;
+            if (!task_fd_retain(&child->fdtab->fds[i])) {
                 // Откат: освобождаем только то, что успели зарезервировать
                 for (int j = 0; j < i; j++) {
-                    if (child->fds[j].used) task_fd_release(&child->fds[j], child->cspace);
+                    if (child->fdtab->fds[j].used) task_fd_release(&child->fdtab->fds[j], child->cspace);
                 }
                 cred_free(child->cred);
                 if (child->cspace) {
                     cspace_destroy(child->cspace);
                     kfree(child->cspace);
                 }
+                kfree(child->mm);
+                kfree(child->fdtab);
+                kfree(child->fs);
                 for (uint64_t j = 0; j < kpages; j++) phys_free_page(kstack + j * PAGE_SIZE);
                 kfree(child);
                 return 0;
@@ -787,11 +881,14 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     if (parent->cspace &&
         cspace_copy(child->cspace, parent->cspace) != 0) {
         for (int j = 0; j < TASK_MAX_FDS; j++) {
-            if (child->fds[j].used) task_fd_release(&child->fds[j], child->cspace);
+            if (child->fdtab->fds[j].used) task_fd_release(&child->fdtab->fds[j], child->cspace);
         }
         cred_free(child->cred);
         cspace_destroy(child->cspace);
         kfree(child->cspace);
+        kfree(child->mm);
+        kfree(child->fdtab);
+        kfree(child->fs);
         for (uint64_t j = 0; j < kpages; j++) phys_free_page(kstack + j * PAGE_SIZE);
         kfree(child);
         return 0;
@@ -803,9 +900,9 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     //     токена на том же индексе, так что отзыв токена ребёнка не задевает
     //     родителя.
     for (int j = 0; j < TASK_MAX_FDS; j++) {
-        if (child->fds[j].used) {
-            child->fds[j].cap_idx = parent->fds[j].cap_idx;
-            child->fds[j].cap_gen = parent->fds[j].cap_gen;
+        if (child->fdtab->fds[j].used) {
+            child->fdtab->fds[j].cap_idx = parent->fdtab->fds[j].cap_idx;
+            child->fdtab->fds[j].cap_gen = parent->fdtab->fds[j].cap_gen;
         }
     }
 
@@ -821,5 +918,77 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     cf[0x000 / 8] = 0;
     child->sp_saved = frame_sp;
     
+    return child;
+}
+
+task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
+                          uint64_t parent_frame_sp)
+{
+    if (!parent || !parent->mm || !parent->mm->ttbr0_pa) return 0;
+
+    task_t *child = (task_t *)kmalloc(sizeof(task_t));
+    if (!child) return 0;
+    for (uint64_t i = 0; i < sizeof(task_t); i++) ((uint8_t *)child)[i] = 0;
+
+    uint64_t kpages = (TASK_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint8_t *kstack = (uint8_t *)phys_alloc_pages(kpages);
+    if (!kstack) { kfree(child); return 0; }
+
+    child->cred = cred_copy(parent->cred);
+    if (!child->cred) {
+        for (uint64_t i = 0; i < kpages; i++) phys_free_page(kstack + i * PAGE_SIZE);
+        kfree(child);
+        return 0;
+    }
+
+    // Share the process-level resources. Every reference is released by
+    // task_destroy() and only the last holder runs the teardown.
+    child->mm = parent->mm;
+    child->fdtab = parent->fdtab;
+    child->fs = parent->fs;
+    child->cspace = parent->cspace;
+    task_mm_ref(child->mm);
+    task_fdtab_ref(child->fdtab);
+    task_fs_ref(child->fs);
+    cspace_ref(child->cspace);
+    __atomic_add_fetch(&child->mm->live, 1, __ATOMIC_RELAXED);
+
+    child->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
+    child->tgid       = parent->tgid;
+    child->is_thread  = 1;
+    child->state      = TASK_READY;
+    child->next       = 0;
+    child->kstack_base = (uint64_t)kstack;
+    child->parent_id  = parent->parent_id;
+    child->exit_code  = 0;
+    child->exit_signal = 0;
+    child->console_status = parent->console_status;
+    child->console_rows = parent->console_rows;
+    child->console_cols = parent->console_cols;
+    signal_task_fork(&child->sig, &parent->sig);
+    child->to_window  = parent->to_window;
+    child->console_server = 0;
+    child->vfs_backend = 0;
+
+    int nl = 0;
+    while (parent->name[nl] && nl < TASK_NAME_MAX - 2) {
+        child->name[nl] = parent->name[nl];
+        nl++;
+    }
+    child->name[nl++] = 't';
+    child->name[nl]   = 0;
+
+    // The child resumes at the instruction after the parent's SVC with x0 = 0,
+    // on the caller-provided stack, with its own TPIDR_EL0.
+    uint64_t kstack_top = (uint64_t)(kstack + kpages * PAGE_SIZE);
+    uint64_t frame_sp   = (kstack_top - FRAME_SIZE) & ~0xFull;
+
+    uint64_t *cf = (uint64_t *)frame_sp;
+    uint64_t *pf = (uint64_t *)parent_frame_sp;
+    for (int i = 0; i < (int)(FRAME_SIZE / 8); i++) cf[i] = pf[i];
+    cf[0x000 / 8] = 0;
+    cf[0x110 / 8] = user_sp;
+    cf[0x118 / 8] = tls;
+    child->sp_saved = frame_sp;
     return child;
 }

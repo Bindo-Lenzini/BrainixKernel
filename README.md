@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–180, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, `mmap`/`munmap`/`mprotect` (anonymous and file-backed `MAP_PRIVATE`), frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, the flat root as a directory descriptor with `getdents64`/`unlinkat`, `poll`/`ppoll`, `wait4`/`waitid` child-exit reporting, `clone(SIGCHLD)` as a POSIX-shaped `fork`, the identity/process-group/rlimit/`umask` calls a libc queries early, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (exact BKFS resize with zero-filled growth, and the same surface through the VFS broker) plus flat-root `renameat`/`renameat2`, `fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` metadata calls, `statfs`/`fstatfs` capacity reporting, the `mkdirat`/`linkat`/`symlinkat`/`readlinkat`/`chdir`/`fchdir` calls that make the flat root's limits explicit (a stock musl `realpath()` now resolves absolute paths), file-backed `MAP_PRIVATE` `mmap` of BKFS/initrd files, and the small `getrusage`/`times`/`getgroups`/`sigaltstack`/`getpriority`/`setpriority`/`sched_getaffinity`/`sched_setaffinity` surface (rusage is zero, priorities are accepted but not scheduled on, affinity reports the online CPUs), per-task `TPIDR_EL0` context, and a stock musl 1.2.5 static binary that lists the root, unlinks a file, polls a pipe, forks and reaps children, checks its identity and limits, resizes and syncs a file, and renames a file it chmods in QEMU; host + QEMU tests); threads (`CLONE_VM`/`futex`), file-backed mappings and the broader libc surface next |
+| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) ABI foundation landed (syscalls 89–180, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, `mmap`/`munmap`/`mprotect` (anonymous and file-backed `MAP_PRIVATE`), frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, the flat root as a directory descriptor with `getdents64`/`unlinkat`, `poll`/`ppoll`, `wait4`/`waitid` child-exit reporting, `clone(SIGCHLD)` as a POSIX-shaped `fork`, the identity/process-group/rlimit/`umask` calls a libc queries early, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (exact BKFS resize with zero-filled growth, and the same surface through the VFS broker) plus flat-root `renameat`/`renameat2`, `fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` metadata calls, `statfs`/`fstatfs` capacity reporting, the `mkdirat`/`linkat`/`symlinkat`/`readlinkat`/`chdir`/`fchdir` calls that make the flat root's limits explicit (a stock musl `realpath()` now resolves absolute paths), file-backed `MAP_PRIVATE` `mmap` of BKFS/initrd files, and the small `getrusage`/`times`/`getgroups`/`sigaltstack`/`getpriority`/`setpriority`/`sched_getaffinity`/`sched_setaffinity` surface (rusage is zero, priorities are accepted but not scheduled on, affinity reports the online CPUs), per-task `TPIDR_EL0` context, real threads (`clone(CLONE_VM|CLONE_THREAD)`) with refcounted address spaces, fd tables, fs state and CSpaces, `futex` wait/wake/bitset/requeue with timeouts, thread-group exit and `CLONE_CHILD_CLEARTID` joins, ASID rollover, and a stock musl 1.2.5 static binary that lists the root, unlinks a file, polls a pipe, forks and reaps children, checks its identity and limits, resizes and syncs a file, renames a file it chmods, and runs joinable and detached pthreads in QEMU; host + QEMU tests); the remaining libc surface (priority-inheritance/robust futexes, `posix_spawn`, process groups) next |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -286,6 +286,61 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-17 — real threads and futex: pthreads on a stock musl (Roadmap 2.0 item 3)
+
+- **Process resources are refcounted** (`docs/threads-futex-audit.md`): a task
+  now points at a `task_mm_t` (page tables, ASID, `mmap` cursor, heap end,
+  `refs` and the live-thread count), a `task_fdtable_t` (descriptor array) and
+  a `task_fs_t` (`umask`); the CSpace also carries `refs`. `fork` allocates
+  fresh copies, threads share them, and `task_destroy` runs the teardown
+  exactly once, for the last holder. `mm->lock` serialises `brk`/`mmap`/
+  `munmap`/`mprotect` and the COW fault path between threads, and the lock
+  ordering (`mm->lock` → `sched_lock` → CSpace/ASID locks) is documented.
+- **Threads**: `clone` with `CLONE_VM|CLONE_THREAD` (plus `FS`, `FILES`,
+  `SIGHAND`, `SYSVSEM`, `SETTLS`, `PARENT_SETTID`, `CHILD_SETTID`,
+  `CHILD_CLEARTID`, `DETACHED`) creates a thread on the caller's stack with
+  its own `TPIDR_EL0`; the child returns 0 while the parent receives the tid.
+  `CLONE_VM` without `CLONE_THREAD`/`CLONE_SIGHAND` is `EINVAL`, and
+  `CLONE_VFORK`/`CLONE_PTRACE`/`CLONE_NEWNS`/`CLONE_PARENT` remain `ENOSYS`
+  (so `posix_spawn` still falls back).
+- **Thread groups and exit**: tasks carry `tgid`/`is_thread`; `getpid` returns
+  the group id while `gettid` is the per-thread id, and `wait4`/`waitid` see
+  only the leader, once `mm->live` reaches zero. `SYS_exit` ends one thread; a
+  leader that leaves first parks in `TASK_EXITING`; `exit_group` marks the
+  other threads dead (reaping them at their next exception boundary or
+  immediately if they are not running) and the group is reported once.
+  `CLONE_CHILD_CLEARTID`/`set_tid_address` zero the user word and wake its
+  futex at exit, which is how `pthread_join` and musl's thread-list lock
+  work. `exec` is refused while `mm->live > 1`.
+- **Futex**: `WAIT`/`WAIT_BITSET` re-check the word, register
+  `(mm, uaddr, bits, deadline)` and block through the retried-syscall path;
+  `WAKE`/`WAKE_BITSET` wake up to `val` matching waiters and always bump the
+  scheduler wake generation, so a check-then-block race is retried instead of
+  losing the wakeup. Timeouts are driven by the timer IRQ; `REQUEUE`/
+  `CMP_REQUEUE` wake both words. Priority-inheritance futexes stay `ENOSYS`
+  and the robust list is stored but not walked.
+- **ASID rollover**: when the 8-bit pool is exhausted the allocator issues
+  `tlbi vmalle1is` → `DSB ISH` → `ISB`, clears the bitmap and reuses the
+  lowest ASID instead of failing.
+- **Tests**: a new host `tests/task_refcount_test.c` covers last-owner
+  refcounts, thread-group live counting and concurrent holders; the ASID
+  host test now exercises both full-pool rollover and a small artificial
+  limit. The guest `[posix]` suite creates two threads, waits on a shared
+  futex, joins through CLEARTID and checks `gettid`/`getpid`, `EAGAIN`,
+  `ETIMEDOUT` and alignment errors. The musl smoke program now runs two
+  joinable pthreads plus a detached one (mutex, condvar, join, `__unmapself`)
+  and reports `pthread=1`.
+- **musl overlay**: a few aarch64 assembly files hard-code Linux syscall
+  numbers; the build script rewrites `clone` 220→139, `exit` 93→1,
+  `munmap` 215→100 and `rt_sigreturn` 139→105 to match Brainix's table.
+- **Validation**: `make host-test` green (including the new refcount test);
+  QEMU smoke `SMOKE_OK` with the guest thread/futex line; the musl binary
+  prints `BRAINIX_MUSL_OK ... pthread=1` and exits 0.
+- **Limits**: `CLONE_SIGHAND` copies the signal state instead of sharing it,
+  so a handler installed after `pthread_create` is not seen by existing
+  threads; `vfork`/`posix_spawn` and multithreaded `exec` are unsupported;
+  PI futexes and robust-list walking are future work.
 
 ### 2026-12-17 — rusage, times, groups, sigaltstack, priorities and affinity (Roadmap 2.0 item 3)
 

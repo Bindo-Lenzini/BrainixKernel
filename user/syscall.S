@@ -148,6 +148,8 @@
 .global __bk_sched_getaffinity
 .global __bk_sched_setaffinity
 .global __bk_clone
+.global __bk_thread_create
+.global __bk_futex
 .global __bk_wait4
 .global __bk_waitid
 .global __bk_mmap
@@ -915,6 +917,40 @@ __bk_sched_setaffinity:
 
 __bk_clone:
     mov x8, #139
+    svc #0
+    ret
+
+// Create a thread: __bk_thread_create(fn, arg, stack_top, tls, ptid, ctid).
+// The child resumes here with x0 == 0, pops fn/arg from its new stack and
+// calls fn(arg); a normal return of fn() exits the thread.
+__bk_thread_create:
+    // x0=fn, x1=arg, x2=stack_top, x3=tls, x4=ptid, x5=ctid
+    stp x0, x1, [x2, #-16]!
+    mov x6, x2
+    // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID
+    movz x0, #0x0F00
+    movk x0, #0x35, lsl #16
+    mov x1, x6
+    mov x2, x4
+    mov x4, x5
+    mov x5, #0
+    mov x6, #0
+    mov x8, #139
+    svc #0
+    cbz x0, 1f
+    ret
+1:
+    mov x29, #0
+    mov x30, #0
+    ldp x9, x0, [sp], #16
+    blr x9
+    mov x0, #0
+    mov x8, #1
+    svc #0
+    b .
+
+__bk_futex:
+    mov x8, #124
     svc #0
     ret
 

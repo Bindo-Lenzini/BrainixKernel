@@ -3,8 +3,9 @@
 A stock [musl](https://musl.libc.org/) 1.2.5 built for `aarch64-linux-musl`
 runs on BrainixKernel with this overlay. The kernel already provides the Linux
 process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
-(89–132), and per-task `TPIDR_EL0` context, so musl's startup, TLS, stdio,
-`malloc` and `errno` work unchanged.
+(89–180), refcounted thread-shared process state and per-task `TPIDR_EL0`
+context, so musl's startup, TLS, stdio, `malloc`, `errno` and pthreads work
+unchanged.
 
 ## Files
 
@@ -18,8 +19,9 @@ process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
   file, polls a pipe, forks children to exercise `waitpid`/`waitid`, checks
   its identity, process group and resource limits, resizes, stats and syncs a
   file, chmods and renames a file, reports filesystem capacity, resolves a
-  path with `realpath()`, maps a file privately, and checks its
-  rusage/times/groups/sigaltstack/priority/affinity surface.
+  path with `realpath()`, maps a file privately, checks its
+  rusage/times/groups/sigaltstack/priority/affinity surface, and runs two
+  joinable pthreads plus a detached one through a mutex/condvar (`pthread=1`).
 
 ## Build
 
@@ -39,12 +41,14 @@ shell (`hello`). The kernel loads it like any other ELF.
 
 ## Current limits
 
-- No threads: `futex` is `ENOSYS` and `clone` only implements a plain
-  process fork (`CLONE_VM`/`CLONE_THREAD` are `ENOSYS`). `fork()`,
-  `waitpid()` and `waitid()` work; `posix_spawn` (`CLONE_VFORK`) does not.
-  Single-threaded programs work because uncontended musl locks never reach
-  the kernel.
-- No file-backed mappings (`mmap` is anonymous-only).
+- Threads work through `clone(CLONE_VM|CLONE_THREAD)` and `futex`
+  (`WAIT`/`WAKE`/`*_BITSET`/`REQUEUE`): `pthread_create`, mutexes, condvars,
+  `pthread_join` and detached threads are supported. `CLONE_SIGHAND` copies
+  the signal state instead of sharing it, so a handler installed after a
+  thread is created is not seen by that thread; priority-inheritance futexes
+  and robust-list walking are not implemented. `fork()`, `waitpid()` and
+  `waitid()` work; `posix_spawn` (`CLONE_VFORK`) does not, and `exec` is
+  refused while the process has more than one thread.
 - No `getdents` (only `getdents64`) and no socket syscalls yet.
   `wait4`/`waitid` have no process groups and never report stopped children.
 - Process groups and sessions do not exist (`getpgid`/`getsid` return the

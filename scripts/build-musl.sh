@@ -37,6 +37,20 @@ fi
 cp "$root/third_party/musl-brainix/bits/syscall.h.in" \
    "$src/arch/aarch64/bits/syscall.h.in"
 
+# A few aarch64 assembly files hard-code Linux's syscall numbers instead of
+# using __NR_*. Brainix reuses the x86_64-style numbers for clone/exit/munmap
+# and rt_sigreturn, so rewrite them to match the kernel's table. The sed
+# patterns only match the stock constants, so re-running is a no-op.
+sed -i 's/mov x8,#220 \/\/ SYS_clone/mov x8,#139 \/\/ SYS_clone/' \
+    "$src/src/thread/aarch64/clone.s"
+sed -i 's/mov x8,#93 \/\/ SYS_exit/mov x8,#1 \/\/ SYS_exit/' \
+    "$src/src/thread/aarch64/clone.s" \
+    "$src/src/thread/aarch64/__unmapself.s"
+sed -i 's/mov x8,#215 \/\/ SYS_munmap/mov x8,#100 \/\/ SYS_munmap/' \
+    "$src/src/thread/aarch64/__unmapself.s"
+sed -i 's/mov x8,#139 \/\/ SYS_rt_sigreturn/mov x8,#105 \/\/ SYS_rt_sigreturn/' \
+    "$src/src/signal/aarch64/restore.s"
+
 if [ ! -f "$src/config.mak" ]; then
     (cd "$src" && CC="$cc $target" ./configure \
         --target=aarch64-linux-musl --prefix="$install" \

@@ -68,6 +68,10 @@ typedef struct {
     spinlock_t lock;
     cap_t caps[CSPACE_SIZE];
     uint32_t used;          // number of live (non-free) capabilities
+    // Reference count: threads of one group share a CSpace (descriptor tokens
+    // are per-fd-table), while fork() gets an independent copy (refs == 1).
+    // The last holder runs the teardown side effects and frees the CSpace.
+    uint32_t refs;
 } cspace_t;
 
 // A capability reference that survives slot reuse: index plus the generation

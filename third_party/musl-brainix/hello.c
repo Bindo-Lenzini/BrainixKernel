@@ -18,10 +18,40 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+// pthreads: clone(CLONE_VM|CLONE_THREAD), mutexes/condvars over futex, and
+// CLONE_CHILD_CLEARTID for join. The detached thread exits through
+// __unmapself(), which unmaps its own stack before SYS_exit.
+static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+static volatile int g_counter;
+static volatile int g_ids[3];
+static volatile int g_detached_done;
+
+static void *thread_worker(void *arg) {
+    int idx = (int)(long)arg;
+    pthread_mutex_lock(&g_mutex);
+    g_ids[idx] = (int)gettid();
+    g_counter++;
+    pthread_cond_signal(&g_cond);
+    pthread_mutex_unlock(&g_mutex);
+    return (void *)(long)(100 + idx);
+}
+
+static void *detached_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_mutex);
+    g_detached_done = 1;
+    g_counter++;
+    pthread_cond_signal(&g_cond);
+    pthread_mutex_unlock(&g_mutex);
+    return 0;
+}
 
 int main(int argc, char **argv) {
     (void)argc;
@@ -230,16 +260,61 @@ int main(int argc, char **argv) {
                 umask(077) == 022 && umask(022) == 077;
     }
 
+    // Real threads through musl's pthread_create: the workers run in the same
+    // address space, mutex/condvar are futex-based, join reaps the CLEARTID
+    // word, and a detached thread unmaps its own stack on exit.
+    int pthread_ok = 0;
+    pthread_t th[2];
+    pthread_t dth;
+    pthread_attr_t dattr;
+    int created = 0;
+    int pid = (int)getpid();
+    if (pthread_create(&th[0], 0, thread_worker, (void *)0L) == 0) {
+        created++;
+        if (pthread_create(&th[1], 0, thread_worker, (void *)1L) == 0)
+            created++;
+    }
+    if (created == 2 && pthread_attr_init(&dattr) == 0) {
+        if (pthread_attr_setdetachstate(&dattr, PTHREAD_CREATE_DETACHED) == 0 &&
+            pthread_create(&dth, &dattr, detached_worker, 0) == 0)
+            created++;
+        pthread_attr_destroy(&dattr);
+    }
+    if (created == 3) {
+        pthread_mutex_lock(&g_mutex);
+        while (g_counter < 3) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 2;
+            if (pthread_cond_timedwait(&g_cond, &g_mutex, &ts) == ETIMEDOUT)
+                break;
+        }
+        pthread_mutex_unlock(&g_mutex);
+
+        void *r0 = 0, *r1 = 0;
+        int j0 = pthread_join(th[0], &r0);
+        int j1 = pthread_join(th[1], &r1);
+        // Give the detached thread time to reach __unmapself()/SYS_exit.
+        for (int i = 0; i < 200 && g_counter < 3; i++)
+            sched_yield();
+        pthread_ok = g_counter == 3 && g_detached_done &&
+                     j0 == 0 && j1 == 0 &&
+                     (long)r0 == 100 && (long)r1 == 101 &&
+                     g_ids[0] > 0 && g_ids[1] > 0 &&
+                     g_ids[0] != g_ids[1] && g_ids[0] != pid &&
+                     g_ids[1] != pid;
+    }
+
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
            "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
-           "meta=%d fs=%d map=%d sys=%d\n",
+           "meta=%d fs=%d map=%d sys=%d pthread=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok);
+           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok, pthread_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
             wait_ok && id_ok && trunc_ok && meta_ok && fs_ok && map_ok &&
-            sys_ok)
+            sys_ok && pthread_ok)
         ? 0 : 2;
 }

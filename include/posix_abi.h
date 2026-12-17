@@ -1157,6 +1157,54 @@ static inline int posix_mmap_prot_valid(int prot) {
     return !((prot & POSIX_PROT_WRITE) && (prot & POSIX_PROT_EXEC));
 }
 
+// ------------------------------------------------------------------
+// clone(2) flags (Linux AArch64 values).
+// ------------------------------------------------------------------
+#define POSIX_CLONE_VM              0x00000100
+#define POSIX_CLONE_FS              0x00000200
+#define POSIX_CLONE_FILES           0x00000400
+#define POSIX_CLONE_SIGHAND         0x00000800
+#define POSIX_CLONE_PTRACE          0x00002000
+#define POSIX_CLONE_VFORK           0x00004000
+#define POSIX_CLONE_PARENT          0x00008000
+#define POSIX_CLONE_THREAD          0x00010000
+#define POSIX_CLONE_NEWNS           0x00020000
+#define POSIX_CLONE_SYSVSEM         0x00040000
+#define POSIX_CLONE_SETTLS          0x00080000
+#define POSIX_CLONE_PARENT_SETTID   0x00100000
+#define POSIX_CLONE_CHILD_CLEARTID  0x00200000
+#define POSIX_CLONE_DETACHED        0x00400000
+#define POSIX_CLONE_UNTRACED        0x00800000
+#define POSIX_CLONE_CHILD_SETTID    0x01000000
+
+// The thread flags this kernel implements (musl's pthread_create passes all of
+// them except CLONE_CHILD_SETTID, which is accepted too).
+#define POSIX_CLONE_THREAD_FLAGS                                            \
+    (POSIX_CLONE_VM | POSIX_CLONE_FS | POSIX_CLONE_FILES |                  \
+     POSIX_CLONE_SIGHAND | POSIX_CLONE_THREAD | POSIX_CLONE_SYSVSEM |       \
+     POSIX_CLONE_SETTLS | POSIX_CLONE_PARENT_SETTID |                       \
+     POSIX_CLONE_CHILD_SETTID | POSIX_CLONE_CHILD_CLEARTID |                \
+     POSIX_CLONE_DETACHED)
+
+// ------------------------------------------------------------------
+// futex(2) operations.
+// ------------------------------------------------------------------
+#define POSIX_FUTEX_WAIT            0
+#define POSIX_FUTEX_WAKE            1
+#define POSIX_FUTEX_FD              2
+#define POSIX_FUTEX_REQUEUE         3
+#define POSIX_FUTEX_CMP_REQUEUE     4
+#define POSIX_FUTEX_WAKE_OP         5
+#define POSIX_FUTEX_LOCK_PI         6
+#define POSIX_FUTEX_UNLOCK_PI       7
+#define POSIX_FUTEX_TRYLOCK_PI      8
+#define POSIX_FUTEX_WAIT_BITSET     9
+#define POSIX_FUTEX_WAKE_BITSET     10
+#define POSIX_FUTEX_PRIVATE_FLAG    128
+#define POSIX_FUTEX_CLOCK_REALTIME  256
+#define POSIX_FUTEX_CMD_MASK        127
+#define POSIX_FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFu
+
 static inline int posix_page_round_up(uint64_t len, uint64_t page_size,
                                       uint64_t *out) {
     if (!out || page_size == 0 || (page_size & (page_size - 1)) != 0)

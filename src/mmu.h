@@ -73,6 +73,12 @@
 
 // Выдать новый ASID. Возвращает 0, если исчерпаны.
 uint16_t mmu_alloc_asid(void);
+#ifdef MMU_HOST_TEST
+// Test hooks: shrink the ASID space to force a rollover and reset the pool.
+void mmu_test_set_asid_limit(uint16_t max);
+uint16_t mmu_test_asid_limit(void);
+void mmu_test_reset_asids(void);
+#endif
 // После освобождения адресного пространства инвалидирует его TLB-записи
 // и возвращает ASID в пул.
 void mmu_release_asid(uint16_t asid);

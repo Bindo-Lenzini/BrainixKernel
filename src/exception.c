@@ -15,6 +15,16 @@
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
 
+// Break a copy-on-write page under the address space's lock, so two threads of
+// one mm cannot allocate and install a private copy for the same VA at once.
+static int user_cow_fault(task_t *cur, uint64_t far) {
+    if (!cur || !cur->mm || !task_ttbr0(cur)) return 0;
+    spinlock_irq_state_t irq = spinlock_lock_irqsave(&cur->mm->lock);
+    int ok = mmu_cow_fault(task_ttbr0(cur), task_asid(cur), far);
+    spinlock_unlock_irqrestore(&cur->mm->lock, irq);
+    return ok;
+}
+
 // ============================================================
 // Форматирование диагностики.
 // ============================================================
@@ -180,10 +190,8 @@ uint64_t exception_sync_handler(uint64_t sp) {
         if (far >= us->start && far < us->end) {
             if ((esr & 0x3F) == 0x0F && ((esr >> 6) & 1)) {
                 task_t *cur = sched_current();
-                if (cur && cur->ttbr0_pa &&
-                    mmu_cow_fault(cur->ttbr0_pa, cur->asid, far)) {
+                if (cur && task_ttbr0(cur) && user_cow_fault(cur, far))
                     return sp;
-                }
             }
             us->active = 0;
             uint64_t *f = (uint64_t *)sp;
@@ -202,9 +210,8 @@ uint64_t exception_sync_handler(uint64_t sp) {
         // без реального изменения PTE, и мы уйдём в бесконечный retry.
         if (is_write && fsc == 0x0F) {
             task_t *cur = sched_current();
-            if (cur && mmu_cow_fault(cur->ttbr0_pa, cur->asid, far)) {
+            if (cur && user_cow_fault(cur, far))
                 return sp;   // retry инструкции
-            }
         }
 
         fault_report("Data", is_write, esr, far, elr);

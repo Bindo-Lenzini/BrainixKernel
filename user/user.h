@@ -256,6 +256,12 @@ long __bk_ppoll(void *fds, unsigned long nfds, const void *ts,
                 const void *mask);
 long __bk_clone(int flags, void *stack, int *ptid, void *tls,
                 int *ctid);
+// Thread creation helper: the child calls fn(arg) on stack_top and exits with
+// SYS_exit when fn returns. Returns the child tid to the parent, 0 in the child.
+long __bk_thread_create(void (*fn)(void *), void *arg, void *stack_top,
+                        void *tls, int *ptid, int *ctid);
+long __bk_futex(void *uaddr, int op, uint32_t val,
+                const posix_timespec_t *timeout, void *uaddr2, uint32_t val3);
 long __bk_getuid(void);
 long __bk_geteuid(void);
 long __bk_getgid(void);
