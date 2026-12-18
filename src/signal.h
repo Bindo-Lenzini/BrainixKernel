@@ -65,8 +65,13 @@ void signal_post_info(task_signal_t *sig, int signo,
 int signal_next_deliverable(const task_signal_t *sig);
 // kill(2): resolve the target, check credentials, post.
 int signal_send(uint64_t target_id, int signo);
+// kill(-pgid) / kill(0) / kill(-1): post to every process-group leader whose
+// pgid matches (`pgid` 0 = all tasks). `skip_self` excludes the caller, which
+// kill(-1) requires. Returns 0 when at least one signal was posted.
+int signal_send_group(uint64_t pgid, int signo, int skip_self);
 // Permission-only check for kill(pid, 0); returns 0 or -errno.
 int signal_probe(uint64_t target_id);
+int signal_probe_group(uint64_t pgid, int skip_self);
 // SIGCHLD to a parent when one of its children exits. `status` is the exit
 // code (CLD_EXITED) or terminating signal (CLD_KILLED), `code` the si_code.
 void signal_notify_child_exit(uint64_t parent_id, uint64_t child_id,

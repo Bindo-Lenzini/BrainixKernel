@@ -141,7 +141,15 @@ static uint64_t l3_hi_tables[L3_COUNT][512] __attribute__((aligned(4096)));
 static uint64_t l0_empty[512] __attribute__((aligned(4096)));
 
 // ---------- ASID allocation ----------
-static uint64_t g_asid_bitmap[4];
+// One bit per ASID. 16-bit ASIDs (TCR_EL1.AS=1) need 65536 bits; the 8-bit
+// fallback only ever sets the low 256. A 16-bit pool makes it practically
+// impossible to run out while every live address space keeps its own tag.
+static uint64_t g_asid_bitmap[1024];
+static uint16_t g_asid_limit = 255;      // current pool size
+static uint16_t g_asid_hard_max = 255;   // raised to 0xFFFF when AS=1 works
+#ifndef MMU_HOST_TEST
+static uint64_t g_tcr_value = TCR_VALUE;
+#endif
 static spinlock_t g_asid_lock = SPINLOCK_INIT;
 
 extern char __text_start,   __text_end;
@@ -238,7 +246,20 @@ void mmu_init(void) {
 
     __asm__ volatile("msr mair_el1, %0" :: "r"(MAIR_VALUE));
     isb();
-    __asm__ volatile("msr tcr_el1, %0" :: "r"(TCR_VALUE));
+
+    // ID_AA64MMFR0_EL1.ASIDBits[7:4]: 2 means the PE supports 16-bit ASIDs.
+    // Use them when available: an 8-bit pool (255 live address spaces) is
+    // small enough that a fork-heavy workload exhausts it, and stealing an
+    // ASID from a live address space would serve stale TLB translations.
+    uint64_t mmfr0;
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    if (((mmfr0 >> 4) & 0xF) == 2) {
+        g_asid_hard_max = 0xFFFF;
+        g_asid_limit = g_asid_hard_max;
+        g_tcr_value |= (1ull << 36);   // TCR_EL1.AS = 1
+    }
+
+    __asm__ volatile("msr tcr_el1, %0" :: "r"(g_tcr_value));
     isb();
 
     __asm__ volatile("msr ttbr0_el1, %0" :: "r"(tbl_pa(l0_empty)));
@@ -279,7 +300,10 @@ void mmu_init_secondary(void) {
 
     __asm__ volatile("msr mair_el1, %0" :: "r"(MAIR_VALUE));
     isb();
-    __asm__ volatile("msr tcr_el1, %0" :: "r"(TCR_VALUE));
+
+    // mmu_init() detected the ASID width on the boot CPU; every CPU just
+    // programs the same TCR value (the ID register is identical cluster-wide).
+    __asm__ volatile("msr tcr_el1, %0" :: "r"(g_tcr_value));
     isb();
 
     __asm__ volatile("msr ttbr0_el1, %0" :: "r"(tbl_pa(l0_empty)));
@@ -349,67 +373,47 @@ uint64_t mmu_get_empty_l0_pa(void) {
 // ============================================================
 
 #ifdef MMU_HOST_TEST
-// Test hook: shrink the ASID space so the rollover path is reachable, and
+// Test hook: shrink the ASID space so exhaustion is cheap to exercise, and
 // reset the allocator between iterations.
-static uint16_t g_asid_test_max = ASID_MAX;
 void mmu_test_set_asid_limit(uint16_t max) {
     if (max < ASID_USER_FIRST) max = ASID_USER_FIRST;
-    if (max > ASID_MAX) max = ASID_MAX;
-    g_asid_test_max = max;
+    if (max > g_asid_hard_max) max = g_asid_hard_max;
+    g_asid_limit = max;
 }
-uint16_t mmu_test_asid_limit(void) { return g_asid_test_max; }
+uint16_t mmu_test_asid_limit(void) { return g_asid_limit; }
 void mmu_test_reset_asids(void) {
     spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&g_asid_lock);
     for (int i = 0; i < (int)(sizeof(g_asid_bitmap) / sizeof(g_asid_bitmap[0])); i++)
         g_asid_bitmap[i] = 0;
     spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
 }
-#define ASID_LIMIT g_asid_test_max
 #else
-#define ASID_LIMIT ASID_MAX
 #endif
-
-static void asid_flush_everything(void) {
-#ifndef MMU_HOST_TEST
-    // Rollover: a global invalidate makes every previously handed-out ASID
-    // stale at once, so the whole bitmap can be reused. Order matters —
-    // TLBI, DSB ISH, ISB — so no CPU keeps a translation tagged with an ASID
-    // that is about to be reissued for a different address space.
-    dsb_sy();
-    __asm__ volatile("tlbi vmalle1is" ::: "memory");
-    dsb_sy();
-    isb();
-#endif
-}
 
 uint16_t mmu_alloc_asid(void) {
     spinlock_irq_state_t irq_state =
         spinlock_lock_irqsave(&g_asid_lock);
-    for (int pass = 0; pass < 2; pass++) {
-        for (uint16_t asid = ASID_USER_FIRST; asid <= ASID_LIMIT; asid++) {
-            uint64_t mask = 1ull << (asid % 64);
-            uint64_t *word = &g_asid_bitmap[asid / 64];
-            if (!(*word & mask)) {
-                *word |= mask;
-                spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
-                return asid;
-            }
-        }
-        if (pass == 0) {
-            // Exhausted: roll the generation by flushing every ASID.
-            asid_flush_everything();
-            for (int i = 0;
-                 i < (int)(sizeof(g_asid_bitmap) / sizeof(g_asid_bitmap[0]));
-                 i++)
-                g_asid_bitmap[i] = 0;
+    for (uint32_t asid = ASID_USER_FIRST; asid <= g_asid_limit; asid++) {
+        uint64_t mask = 1ull << (asid % 64);
+        uint64_t *word = &g_asid_bitmap[asid / 64];
+        if (!(*word & mask)) {
+            *word |= mask;
+            spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
+            return (uint16_t)asid;
         }
     }
     spinlock_unlock_irqrestore(&g_asid_lock, irq_state);
+    // Exhausted: never reissue an ASID that a live address space may still
+    // have translations cached under. A rollover used to flush the TLB and
+    // hand the same tags to new address spaces, which lets a CPU that was
+    // still running the previous owner refill a tag and serve one process's
+    // instruction with another process's page (seen as a spurious permission
+    // fault right after ASID reuse). Callers treat 0 as ENOMEM/EAGAIN.
     return 0;
 }
 
 void mmu_release_asid(uint16_t asid) {
-    if (asid < ASID_USER_FIRST || asid > ASID_MAX) return;
+    if (asid < ASID_USER_FIRST) return;
 
     spinlock_irq_state_t irq_state =
         spinlock_lock_irqsave(&g_asid_lock);
@@ -1021,6 +1025,31 @@ int mmu_clone_user_as_cow(uint64_t src_l0_pa, uint16_t src_asid,
 // ============================================================
 // COW fault.
 // ============================================================
+
+// True when `va` is mapped in the user address space and writable. COW pages
+// are still reported read-only; callers that want to write first run
+// mmu_cow_fault(). Used by kernel-side atomics (futex PI) that cannot rely on
+// the user-mode fault handler to break COW.
+int mmu_user_page_writable(uint64_t ttbr0_pa, uint64_t va) {
+    if (!ttbr0_pa || va >= USER_VA_LIMIT) return 0;
+
+    uint64_t *l0 = (uint64_t *)PA_TO_KVA(ttbr0_pa);
+    uint64_t e0 = l0[idx_l0(va)];
+    if (!(e0 & PTE_VALID)) return 0;
+
+    uint64_t *l1 = (uint64_t *)PA_TO_KVA(e0 & PTE_LEAF_PA_MASK);
+    uint64_t e1 = l1[idx_l1(va)];
+    if (!(e1 & PTE_VALID)) return 0;
+
+    uint64_t *l2 = (uint64_t *)PA_TO_KVA(e1 & PTE_LEAF_PA_MASK);
+    uint64_t e2 = l2[idx_l2(va)];
+    if (!(e2 & PTE_VALID)) return 0;
+
+    uint64_t *l3 = (uint64_t *)PA_TO_KVA(e2 & PTE_LEAF_PA_MASK);
+    uint64_t entry = l3[idx_l3(va)];
+    return (entry & PTE_VALID) && (entry & PTE_AP_USER_RW) &&
+           !(entry & PTE_AP_RDONLY);
+}
 
 int mmu_cow_fault(uint64_t ttbr0_pa, uint16_t asid, uint64_t va) {
     if (!ttbr0_pa || va >= USER_VA_LIMIT) return 0;

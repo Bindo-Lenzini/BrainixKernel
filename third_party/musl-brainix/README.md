@@ -3,7 +3,7 @@
 A stock [musl](https://musl.libc.org/) 1.2.5 built for `aarch64-linux-musl`
 runs on BrainixKernel with this overlay. The kernel already provides the Linux
 process-entry stack (argc/argv/envp/auxv), a POSIX-shaped syscall block
-(89–180), refcounted thread-shared process state and per-task `TPIDR_EL0`
+(89–181), refcounted thread-shared process state and per-task `TPIDR_EL0`
 context, so musl's startup, TLS, stdio, `malloc`, `errno` and pthreads work
 unchanged.
 
@@ -22,7 +22,10 @@ unchanged.
   path with `realpath()`, maps a file privately, checks its
   rusage/times/groups/sigaltstack/priority/affinity surface, runs two
   joinable pthreads plus a detached one through a mutex/condvar (`pthread=1`),
-  and recovers a `PTHREAD_MUTEX_ROBUST` mutex whose owner died (`robust=1`).
+  recovers a `PTHREAD_MUTEX_ROBUST` mutex whose owner died (`robust=1`),
+  exercises a `PTHREAD_PRIO_INHERIT` mutex (`pi=1`), and checks
+  `execve()` (`exec=1`), `posix_spawn()` (`spawn=1`) and a raw `vfork()`
+  (`vfork=1`) end to end.
 
 ## Build
 
@@ -44,18 +47,26 @@ shell (`hello`). The kernel loads it like any other ELF.
 
 - Threads work through `clone(CLONE_VM|CLONE_THREAD)` and `futex`
   (`WAIT`/`WAKE`/`*_BITSET`/`REQUEUE`): `pthread_create`, mutexes, condvars,
-  `pthread_join`, detached threads and `PTHREAD_MUTEX_ROBUST` (the kernel
-  walks the owner's robust list on exit and reports `EOWNERDEAD`) are
-  supported. `CLONE_SIGHAND` copies the signal state instead of sharing it, so
-  a handler installed after a thread is created is not seen by that thread;
-  priority-inheritance futexes are not implemented. `fork()`, `waitpid()` and
-  `waitid()` work; `posix_spawn` (`CLONE_VFORK`) does not, and `exec` is
-  refused while the process has more than one thread.
+  `pthread_join`, detached threads, `PTHREAD_MUTEX_ROBUST` (the kernel walks
+  the owner's robust list on exit and reports `EOWNERDEAD`) and
+  `PTHREAD_PRIO_INHERIT` (the Linux owner-tid `LOCK_PI`/`UNLOCK_PI`/
+  `TRYLOCK_PI` protocol; there is no priority boost because the scheduler does
+  not use priorities). `CLONE_SIGHAND` copies the signal state instead of
+  sharing it, so a handler installed after a thread is created is not seen by
+  that thread. `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI` are `ENOSYS`. `fork()`,
+  `waitpid()`, `waitid()`, `execve()` and `posix_spawn()` (via
+  `CLONE_VM|CLONE_VFORK`) work; `exec` is still refused while the process has
+  more than one thread.
 - No `getdents` (only `getdents64`) and no socket syscalls yet.
-  `wait4`/`waitid` have no process groups and never report stopped children.
-- Process groups and sessions do not exist (`getpgid`/`getsid` return the
-  task's own id, `setpgid`/`setsid` are no-ops) and resource limits are
-  reported but not enforced; `umask` does not change BKFS modes.
+- Process groups and sessions are real: fork/thread inherit `pgid`/`sid`,
+  `setpgid` moves a process inside its session, `setsid` starts a new one
+  (`EPERM` for a group leader, as on Linux), and `kill`/`wait4`/`waitid`
+  accept group ids. Stopped/continued children are never reported (no job
+  control), and resource limits are reported but not enforced; `umask` does
+  not change BKFS modes.
+- A blocking read on an empty pipe sleeps until data arrives or the writer
+  closes its end (the kernel retries the syscall after a wake); `O_NONBLOCK`
+  still returns `EAGAIN`.
 - `ftruncate`/`truncate` resize BKFS files to an exact length (growth reads
   as zeros) and `fsync`/`fdatasync` validate the descriptor. `rename` moves a
   file within the flat root (replacing an existing target), and

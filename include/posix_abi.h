@@ -1200,6 +1200,8 @@ static inline int posix_mmap_prot_valid(int prot) {
 #define POSIX_FUTEX_TRYLOCK_PI      8
 #define POSIX_FUTEX_WAIT_BITSET     9
 #define POSIX_FUTEX_WAKE_BITSET     10
+#define POSIX_FUTEX_WAIT_REQUEUE_PI 11
+#define POSIX_FUTEX_CMP_REQUEUE_PI  12
 #define POSIX_FUTEX_PRIVATE_FLAG    128
 #define POSIX_FUTEX_CLOCK_REALTIME  256
 #define POSIX_FUTEX_CMD_MASK        127

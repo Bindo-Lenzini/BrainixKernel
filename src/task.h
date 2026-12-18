@@ -147,6 +147,24 @@ typedef struct task {
     // carries the leader's id and never appears as a child to wait4/waitid.
     uint64_t      tgid;
     int           is_thread;
+    // POSIX process group and session. Both are inherited by fork and thread
+    // clone; setpgid()/setsid() update every task of the group.
+    uint64_t      pgid;
+    uint64_t      sid;
+    // CLONE_VM|CLONE_VFORK child: a separate process that shares the parent's
+    // address space until it execs (or exits). The parent is suspended in
+    // clone() until then. `vfork_parent_id` names the blocked parent and
+    // `vfork_done` is set by exec so the parent can resume.
+    int           is_vfork;
+    uint64_t      vfork_parent_id;
+    int           vfork_done;
+    // Set by a successful exec; used by setpgid() to reject changing the
+    // group of a child that has already exec'd.
+    int           did_exec;
+    // A parent suspended in clone(CLONE_VFORK): the child's id and the value
+    // clone() must return once the child execs or exits.
+    uint64_t      vfork_child_id;
+    uint64_t      vfork_result;
     // CLONE_CHILD_CLEARTID / CLONE_CHILD_SETTID targets (user VAs).
     uint64_t      clear_child_tid;
     uint64_t      set_child_tid;
@@ -252,6 +270,7 @@ int task_load_elf_into(uint64_t l0_pa, uint16_t asid,
 // legacy x0/x1 registers still carry argc/argv for Brainix's own crt0.
 int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
                           int argc, const char *const *argv,
+                          int envc, const char *const *envp,
                           const uint8_t *elf, uint32_t elf_size,
                           const elf_info_t *info,
                           uint32_t uid, uint32_t euid,
@@ -268,6 +287,13 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
 // TPIDR_EL0 (CLONE_SETTLS). Returns NULL on failure.
 task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
                           uint64_t parent_frame_sp);
+// clone(CLONE_VM|CLONE_VFORK): a separate process (own tgid, reported to its
+// parent) that shares `parent`'s address space until it execs. The fd table,
+// fs state and CSpace are copied like fork. `user_sp` is the child's user
+// stack (0 keeps the parent's), `tls` its TPIDR_EL0. The parent is expected to
+// suspend itself until the child execs or exits. Returns NULL on failure.
+task_t *task_clone_vfork(task_t *parent, uint64_t user_sp, uint64_t tls,
+                         uint64_t parent_frame_sp);
 int task_fd_retain(task_fd_t *fd);
 // Map IPC descriptor rights to the capability rights a descriptor token grants.
 // SEND writes the channel, RECEIVE/MAP read it, DELEGATE transfers it. The

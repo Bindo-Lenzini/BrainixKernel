@@ -1690,22 +1690,74 @@ static uint64_t sys_brk(uint64_t new_end) {
 // ------------------------------------------------------------------
 // exec
 // ------------------------------------------------------------------
-static uint64_t sys_exec(uint64_t sp, const char *user_path,
-                         const char *const *user_argv)
+// Copy a NULL-terminated user string vector into kernel buffers. The caller
+// provides `bufs` with `max` slots of 128 bytes each and `ptrs[max]`.
+// Returns 0 or -EFAULT.
+static int copy_user_string_vector(const char *const *user_vec,
+                                   char *bufs, const char *ptrs[],
+                                   int max, int *out_count) {
+    int count = 0;
+    if (user_vec) {
+        uintptr_t vec = (uintptr_t)user_vec;
+        int valid = 1;
+        int terminated = 0;
+        for (; count < max; count++) {
+            uint64_t uptr = 0;
+            uintptr_t offset = (uintptr_t)count * sizeof(uptr);
+            if (vec > UINTPTR_MAX - offset ||
+                copy_from_user(&uptr, (const void *)(vec + offset),
+                               sizeof(uptr)) < 0) {
+                valid = 0;
+                break;
+            }
+            if (uptr == 0) {
+                terminated = 1;
+                break;
+            }
+            char *slot = bufs + (uintptr_t)count * 128;
+            if (!copy_user_string(slot, (const char *)(uintptr_t)uptr, 128)) {
+                valid = 0;
+                break;
+            }
+            ptrs[count] = slot;
+        }
+        if (valid && !terminated) {
+            uintptr_t offset = (uintptr_t)max * sizeof(uint64_t);
+            uint64_t terminator = 1;
+            if (vec > UINTPTR_MAX - offset ||
+                copy_from_user(&terminator, (const void *)(vec + offset),
+                               sizeof(terminator)) < 0 ||
+                terminator != 0)
+                valid = 0;
+        }
+        if (!valid) return -POSIX_EFAULT;
+    }
+    *out_count = count;
+    return 0;
+}
+
+// Replace the calling process image. `envc`/`envp` may be 0/NULL. Returns 0
+// on success (the saved frame now enters the new image) or a negative -errno.
+// A vfork child detaches from the parent's shared mm instead of rejecting the
+// exec the way a multithreaded group does.
+static int64_t exec_common(task_t *cur, uint64_t sp, const char *user_path,
+                           const char *const *user_argv,
+                           const char *const *user_envp)
 {
-    task_t *cur = sched_current();
     if (!cur || !cur->cred || !task_ttbr0(cur) || !user_path)
-        return (uint64_t)-1;
+        return -POSIX_EFAULT;
 
     // exec() replaces the whole address space, so it is only meaningful for a
     // single-threaded group. A multithreaded exec (which Linux implements by
-    // killing the other threads) is rejected rather than half-done.
-    if (cur->mm && __atomic_load_n(&cur->mm->live, __ATOMIC_ACQUIRE) > 1)
-        return (uint64_t)-1;
+    // killing the other threads) is rejected rather than half-done. A vfork
+    // child is a group of one sharing the parent's mm, so it may exec.
+    if (!cur->is_vfork && cur->mm &&
+        __atomic_load_n(&cur->mm->live, __ATOMIC_ACQUIRE) > 1)
+        return -POSIX_EINVAL;
 
     char kpath[128];
     if (!copy_user_string(kpath, user_path, sizeof(kpath)) || kpath[0] == 0)
-        return (uint64_t)-1;
+        return -POSIX_EFAULT;
 
     const uint8_t *image_data = 0;
     uint32_t image_size = 0;
@@ -1725,134 +1777,138 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
         mode_t initrd_mode = is_elf_name ? 0555u : 0444u;
         if (!cred_may_access(cur->cred, initrd_mode, ROOT_UID, ROOT_GID,
                              CRED_X)) {
-            return (uint64_t)-1;
+            return -POSIX_EACCES;
         }
         image_data = file->data;
         image_size = file->size;
     } else {
         int inode = bkfs_open_retain(kpath);
-        if (inode < 0 || !bkfs_access_allowed(cur, inode, CRED_X)) {
-            if (inode >= 0) bkfs_inode_release(inode);
-            return (uint64_t)-1;
+        if (inode < 0) return -POSIX_ENOENT;
+        if (!bkfs_access_allowed(cur, inode, CRED_X)) {
+            bkfs_inode_release(inode);
+            return -POSIX_EACCES;
         }
         int file_size = bkfs_size(inode);
         if (file_size <= 0 || (uint32_t)file_size > BKFS_MAX_FILE_SIZE) {
             bkfs_inode_release(inode);
-            return (uint64_t)-1;
+            return -POSIX_ENOEXEC;
         }
         uint32_t size = (uint32_t)file_size;
         allocated_image = (uint8_t *)kmalloc(size);
         if (!allocated_image) {
             bkfs_inode_release(inode);
-            return (uint64_t)-1;
+            return -POSIX_ENOMEM;
         }
         int loaded = bkfs_read_at(inode, 0, allocated_image, size);
         bkfs_inode_release(inode);
         if (loaded < 0 || (uint32_t)loaded != size) {
             kfree(allocated_image);
-            return (uint64_t)-1;
+            return -POSIX_ENOEXEC;
         }
         image_data = allocated_image;
         image_size = size;
     }
 
     #define MAX_ARGC 16
-    char argv_bufs[MAX_ARGC][128];
+    #define VEC_SLOT_SIZE 128
+    // The kernel stack is only 8 KB, so the copied vectors live on the heap
+    // (argv and envp slots side by side) instead of in this frame.
+    char *vec_storage = (char *)kmalloc(2 * MAX_ARGC * VEC_SLOT_SIZE);
+    if (!vec_storage) {
+        if (allocated_image) kfree(allocated_image);
+        return -POSIX_ENOMEM;
+    }
+    char *argv_bufs = vec_storage;
+    char *env_bufs = vec_storage + MAX_ARGC * VEC_SLOT_SIZE;
     const char *argv_ptrs[MAX_ARGC];
+    const char *env_ptrs[MAX_ARGC];
     int argc = 0;
+    int envc = 0;
 
-    if (user_argv) {
-        uintptr_t argv_address = (uintptr_t)user_argv;
-        int argv_valid = 1;
-        int argv_terminated = 0;
-        for (; argc < MAX_ARGC; argc++) {
-            uint64_t uptr = 0;
-            uintptr_t offset = (uintptr_t)argc * sizeof(uptr);
-            if (argv_address > UINTPTR_MAX - offset ||
-                copy_from_user(&uptr,
-                               (const void *)(argv_address + offset),
-                               sizeof(uptr)) < 0) {
-                argv_valid = 0;
-                break;
-            }
-            if (uptr == 0) {
-                argv_terminated = 1;
-                break;
-            }
-            if (!copy_user_string(argv_bufs[argc],
-                                  (const char *)(uintptr_t)uptr,
-                                  sizeof(argv_bufs[argc]))) {
-                argv_valid = 0;
-                break;
-            }
-            argv_ptrs[argc] = argv_bufs[argc];
-        }
-        if (argv_valid && !argv_terminated) {
-            uintptr_t offset = (uintptr_t)MAX_ARGC * sizeof(uint64_t);
-            uint64_t terminator = 1;
-            if (argv_address > UINTPTR_MAX - offset ||
-                copy_from_user(&terminator,
-                               (const void *)(argv_address + offset),
-                               sizeof(terminator)) < 0 ||
-                terminator != 0) {
-                argv_valid = 0;
-            } else {
-                argv_terminated = 1;
-            }
-        }
-        if (!argv_valid || !argv_terminated) {
-            if (allocated_image) kfree(allocated_image);
-            return (uint64_t)-1;
-        }
+    if (copy_user_string_vector(user_argv, argv_bufs, argv_ptrs,
+                                MAX_ARGC, &argc) < 0 ||
+        copy_user_string_vector(user_envp, env_bufs, env_ptrs,
+                                MAX_ARGC, &envc) < 0) {
+        kfree(vec_storage);
+        if (allocated_image) kfree(allocated_image);
+        return -POSIX_EFAULT;
     }
 
     if (argc == 0) {
         int i = 0;
-        while (kpath[i] && i < 127) { argv_bufs[0][i] = kpath[i]; i++; }
-        argv_bufs[0][i] = 0;
-        argv_ptrs[0] = argv_bufs[0];
+        while (kpath[i] && i < 127) { argv_bufs[i] = kpath[i]; i++; }
+        argv_bufs[i] = 0;
+        argv_ptrs[0] = argv_bufs;
         argc = 1;
     }
 
+    task_mm_t *new_mm = (task_mm_t *)kmalloc(sizeof(task_mm_t));
+    if (!new_mm) {
+        kfree(vec_storage);
+        if (allocated_image) kfree(allocated_image);
+        return -POSIX_ENOMEM;
+    }
+    {
+        uint8_t *p = (uint8_t *)new_mm;
+        for (uint64_t i = 0; i < sizeof(task_mm_t); i++) p[i] = 0;
+    }
+    new_mm->refs = 1;
+    new_mm->live = 1;
+    spinlock_init(&new_mm->lock);
+
     uint64_t new_l0 = mmu_create_user_as();
     if (!new_l0) {
+        kfree(new_mm);
+        kfree(vec_storage);
         if (allocated_image) kfree(allocated_image);
-        return (uint64_t)-1;
+        return -POSIX_ENOMEM;
     }
     uint16_t new_asid = mmu_alloc_asid();
     if (new_asid == 0) {
         mmu_destroy_user_as(new_l0, 0);
+        kfree(new_mm);
+        kfree(vec_storage);
         if (allocated_image) kfree(allocated_image);
-        return (uint64_t)-1;
+        return -POSIX_EAGAIN;
     }
 
     elf_info_t info;
     if (!task_load_elf_into(new_l0, new_asid, image_data, image_size, &info)) {
         mmu_destroy_user_as(new_l0, new_asid);
         mmu_release_asid(new_asid);
+        kfree(new_mm);
+        kfree(vec_storage);
         if (allocated_image) kfree(allocated_image);
-        return (uint64_t)-1;
+        return -POSIX_ENOEXEC;
     }
-
-    uint64_t new_sp, new_argv;
-    if (!task_setup_user_stack(new_l0, new_asid, argc, argv_ptrs,
+    uint64_t new_sp = 0, new_argv = 0;
+    int setup_ok = task_setup_user_stack(new_l0, new_asid, argc, argv_ptrs,
+                               envc, env_ptrs,
                                image_data, image_size, &info,
                                cur->cred->uid, cur->cred->euid,
                                cur->cred->gid, cur->cred->egid,
-                               &new_sp, &new_argv)) {
+                               &new_sp, &new_argv);
+    if (!setup_ok) {
         mmu_destroy_user_as(new_l0, new_asid);
         mmu_release_asid(new_asid);
+        kfree(new_mm);
+        kfree(vec_storage);
         if (allocated_image) kfree(allocated_image);
-        return (uint64_t)-1;
+        return -POSIX_ENOMEM;
     }
+    kfree(vec_storage);
     if (allocated_image) kfree(allocated_image);
 
-    uint64_t old_l0 = task_ttbr0(cur);
-    uint16_t old_asid = task_asid(cur);
-    cur->mm->ttbr0_pa = new_l0;
-    cur->mm->asid     = new_asid;
-    cur->mm->heap_end = USER_HEAP_BASE;
-    cur->mm->mmap_base = 0;
+    new_mm->ttbr0_pa = new_l0;
+    new_mm->asid = new_asid;
+    new_mm->heap_end = USER_HEAP_BASE;
+    new_mm->mmap_base = 0;
+
+    task_mm_t *old_mm = cur->mm;
+    uint64_t old_l0 = old_mm ? old_mm->ttbr0_pa : 0;
+    uint16_t old_asid = old_mm ? old_mm->asid : 0;
+    cur->mm = new_mm;
+
     // POSIX: descriptors marked FD_CLOEXEC (via open or fcntl) close on exec.
     for (int i = FD_BASE; i < TASK_MAX_FDS; i++) {
         if (cur->fdtab->fds[i].used && (cur->fdtab->fds[i].fd_flags & FD_FLAG_CLOEXEC))
@@ -1860,6 +1916,7 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     }
     signal_task_exec(&cur->sig);
     task_clear_service_roles(cur);
+    cur->did_exec = 1;
 
     mmu_switch_ttbr0(new_l0, new_asid);
 
@@ -1870,8 +1927,42 @@ static uint64_t sys_exec(uint64_t sp, const char *user_path,
     frame[0x108 / 8] = SPSR_EL0T_UNMASKED;
     frame[0x110 / 8] = new_sp;
 
-    mmu_destroy_user_as(old_l0, old_asid);
-    mmu_release_asid(old_asid);
+    // A vfork child leaves the parent's address space: drop its live
+    // reference and wake the suspended parent. The parent keeps its mm.
+    int was_vfork = cur->is_vfork;
+    if (was_vfork) {
+        cur->is_vfork = 0;
+        cur->vfork_parent_id = 0;
+        if (old_mm)
+            __atomic_sub_fetch(&old_mm->live, 1, __ATOMIC_ACQ_REL);
+        sched_vfork_complete(cur);
+    }
+
+    if (old_mm && task_mm_put(old_mm)) {
+        if (old_l0) {
+            mmu_destroy_user_as(old_l0, old_asid);
+            mmu_release_asid(old_asid);
+        }
+        kfree(old_mm);
+    }
+    return 0;
+}
+
+// Legacy SYS_EXEC: historical -1 on failure and the frame on success.
+static uint64_t sys_exec(uint64_t sp, const char *user_path,
+                         const char *const *user_argv) {
+    int64_t r = exec_common(sched_current(), sp, user_path, user_argv, 0);
+    return r < 0 ? (uint64_t)-1 : sp;
+}
+
+// execve(2): POSIX -errno on failure; on success the saved frame enters the
+// new image (returning sp, so the dispatcher must not overwrite x0).
+static uint64_t sys_execve(uint64_t sp, const char *user_path,
+                           const char *const *user_argv,
+                           const char *const *user_envp) {
+    int64_t r = exec_common(sched_current(), sp, user_path, user_argv,
+                            user_envp);
+    if (r < 0) return syscall_errno((int)-r);
     return sp;
 }
 
@@ -1921,9 +2012,9 @@ static uint64_t sys_fork(uint64_t sp) {
 // the child exits. Without CLONE_VM this is a plain process fork (COW address
 // space, copied descriptors). CLONE_VM|CLONE_THREAD creates a thread that
 // shares the address space, fd table, fs state and CSpace with its group.
-// CLONE_VM without CLONE_THREAD and CLONE_VFORK are rejected (documented):
-// the kernel has no vfork/posix_spawn path, and an ungrouped shared mm would
-// have no owner for wait4.
+// CLONE_VM|CLONE_VFORK creates a separate process sharing the address space
+// until it execs; the parent is suspended in this syscall until then, which is
+// what posix_spawn() and vfork() need.
 static uint64_t sys_clone(int flags, void *stack, int *ptid, void *tls,
                           int *ctid, uint64_t sp) {
     uint64_t result;
@@ -1932,15 +2023,70 @@ static uint64_t sys_clone(int flags, void *stack, int *ptid, void *tls,
 
     // Reject flags whose semantics are not implemented (ENOSYS tells a libc
     // to fall back) versus flags that are invalid in combination (EINVAL).
-    const int rejected = POSIX_CLONE_PTRACE | POSIX_CLONE_VFORK |
+    const int rejected = POSIX_CLONE_PTRACE |
                          POSIX_CLONE_PARENT | POSIX_CLONE_NEWNS |
                          POSIX_CLONE_UNTRACED;
     if (clone_flags & rejected) {
         result = syscall_errno(POSIX_ENOSYS);
-    } else if ((clone_flags & ~POSIX_CLONE_THREAD_FLAGS) != 0) {
+    } else if ((clone_flags & ~(POSIX_CLONE_THREAD_FLAGS |
+                                POSIX_CLONE_VFORK)) != 0) {
         result = syscall_errno(POSIX_EINVAL);
     } else if (exit_signal != 0 && exit_signal != POSIX_SIGCHLD) {
         result = syscall_errno(POSIX_EINVAL);
+    } else if (clone_flags & POSIX_CLONE_VFORK) {
+        task_t *cur = sched_current();
+        if (!cur || !cur->mm || !task_ttbr0(cur)) {
+            result = syscall_errno(POSIX_ESRCH);
+        } else if (!(clone_flags & POSIX_CLONE_VM)) {
+            // vfork is defined as sharing the address space.
+            result = syscall_errno(POSIX_EINVAL);
+        } else if (cur->vfork_child_id) {
+            // Re-entered after blocking (the dispatcher rewound ELR): the
+            // parent only resumes once the child has exec'd or died, and the
+            // value it reports is the id captured when the child was created.
+            if (sched_vfork_done(cur->vfork_child_id)) {
+                result = cur->vfork_result;
+                cur->vfork_child_id = 0;
+            } else {
+                return SYSCALL_NANOSLEEP_PENDING;
+            }
+        } else if (stack && ((uintptr_t)stack & 0xF) != 0) {
+            result = syscall_errno(POSIX_EINVAL);
+        } else {
+            uint64_t child_tls = (clone_flags & POSIX_CLONE_SETTLS)
+                ? (uint64_t)tls : ((const uint64_t *)sp)[0x118 / 8];
+            task_t *child = task_clone_vfork(cur, (uint64_t)stack, child_tls,
+                                             sp);
+            if (!child) {
+                result = syscall_errno(POSIX_ENOMEM);
+            } else {
+                uint32_t tid = (uint32_t)child->id;
+                int ok = 1;
+                if (clone_flags & POSIX_CLONE_CHILD_SETTID) {
+                    child->set_child_tid = (uint64_t)ctid;
+                    ok = copy_to_user((void *)ctid, &tid, sizeof(tid)) >= 0;
+                }
+                if (clone_flags & POSIX_CLONE_CHILD_CLEARTID)
+                    child->clear_child_tid = (uint64_t)ctid;
+                if (ok && (clone_flags & POSIX_CLONE_PARENT_SETTID))
+                    ok = copy_to_user((void *)ptid, &tid, sizeof(tid)) >= 0;
+                if (!ok) {
+                    __atomic_sub_fetch(&child->mm->live, 1,
+                                       __ATOMIC_ACQ_REL);
+                    task_destroy(child);
+                    result = syscall_errno(POSIX_EFAULT);
+                } else {
+                    cur->vfork_child_id = child->id;
+                    cur->vfork_result = child->id;
+                    sched_add(child);
+                    // The parent is suspended inside clone() until the child
+                    // execs or dies. Blocking is done by the dispatcher's
+                    // retry path, which rewinds ELR so clone() runs again and
+                    // reports the id once sched_vfork_done() turns true.
+                    return SYSCALL_NANOSLEEP_PENDING;
+                }
+            }
+        }
     } else if (clone_flags & POSIX_CLONE_VM) {
         task_t *cur = sched_current();
         if (!(clone_flags & POSIX_CLONE_THREAD)) {
@@ -2155,10 +2301,12 @@ static uint64_t do_exit(uint64_t code, uint64_t sp) {
     exit_clear_child_tid(cur);
 
     // A thread exits only itself; the group leader parks itself until the last
-    // thread leaves. A single-threaded process keeps the historical path.
+    // thread leaves. A single-threaded process keeps the historical path. A
+    // vfork child shares its parent's mm but is its own process, so it must
+    // not be mistaken for a thread of that mm.
     if (cur && (cur->is_thread ||
-                (cur->mm && __atomic_load_n(&cur->mm->live,
-                                            __ATOMIC_ACQUIRE) > 1))) {
+                (!cur->is_vfork && cur->mm &&
+                 __atomic_load_n(&cur->mm->live, __ATOMIC_ACQUIRE) > 1))) {
         sched_thread_exit(code);
     } else if (cur) {
         sched_mark_current_dead(code);
@@ -3075,15 +3223,23 @@ static uint64_t sys_ppoll(posix_pollfd_t *user_fds, unsigned long nfds,
 // ------------------------------------------------------------------
 // Child-exit reporting: wait4 / waitid
 // ------------------------------------------------------------------
-// Brainix has no process groups or session leaders, so pid 0 (the caller's
-// process group) and pid -1 both mean "any child"; pid < -1 names a group
-// that cannot exist (ECHILD). Stopped/continued children are never reported:
-// job control is not implemented yet, so WUNTRACED/WCONTINUED only widen the
-// accepted option set.
+// wait4/waitid filter by pid: a positive pid names one child, 0 means any
+// child in the caller's process group, -1 any child, and pid < -1 any child in
+// process group -pid. wait_target_pgid() supplies the group filter below.
+// Stopped/continued children are never reported: job control is not
+// implemented yet, so WUNTRACED/WCONTINUED only widen the accepted options.
 static int64_t wait_target_child(int pid) {
     if (pid > 0) return pid;
     if (pid == 0 || pid == -1) return -1;
-    return -2;
+    // pid < -1 waits for any child in process group -pid.
+    return -1;
+}
+
+static int64_t wait_target_pgid(task_t *cur, int pid) {
+    if (pid < -1) return (int64_t)(-(int64_t)pid);
+    // wait4(0) waits for any child in the caller's process group.
+    if (pid == 0 && cur) return (int64_t)cur->pgid;
+    return 0;
 }
 
 // wait4() packs the exit status the way <sys/wait.h> macros unpack it: the
@@ -3108,13 +3264,16 @@ static uint64_t sys_wait4(int pid, int *user_status, int options,
         return syscall_errno(POSIX_EFAULT);
 
     int64_t child_id = wait_target_child(pid);
-    if (child_id == -2) return syscall_errno(POSIX_ECHILD);
+    int64_t pgid = wait_target_pgid(cur, pid);
 
     uint64_t exit_code = 0;
     int exit_signal = 0;
     uint64_t reaped_id = 0;
-    int r = sched_wait_child_status(cur->tgid, child_id, &exit_code,
-                                    &exit_signal, &reaped_id, 0);
+    int r = pgid
+        ? sched_wait_child_status_pgid(cur->tgid, (uint64_t)pgid, &exit_code,
+                                       &exit_signal, &reaped_id, 0)
+        : sched_wait_child_status(cur->tgid, child_id, &exit_code,
+                                  &exit_signal, &reaped_id, 0);
     if (r < 0) return syscall_errno(POSIX_ECHILD);
     if (r == 0) {
         if (options & POSIX_WNOHANG) {
@@ -3159,18 +3318,21 @@ static uint64_t sys_waitid(int idtype, int id, posix_siginfo_t *user_info,
                              sizeof(posix_rusage_t)))
         return syscall_errno(POSIX_EFAULT);
 
-    int64_t child_id;
+    int64_t child_id = -1;
+    int64_t pgid = 0;
     if (idtype == POSIX_P_ALL) {
         child_id = -1;
     } else if (idtype == POSIX_P_PID) {
-        child_id = id > 0 ? id : -2;
-    } else if (idtype == POSIX_P_PGID || idtype == POSIX_P_PIDFD) {
-        // No process groups and no pidfds; the only group is the caller's own.
-        child_id = id <= 0 ? -1 : -2;
+        if (id <= 0) return syscall_errno(POSIX_ECHILD);
+        child_id = id;
+    } else if (idtype == POSIX_P_PGID) {
+        if (id < 0) return syscall_errno(POSIX_EINVAL);
+        pgid = id == 0 ? (int64_t)cur->pgid : (int64_t)id;
+    } else if (idtype == POSIX_P_PIDFD) {
+        return syscall_errno(POSIX_ECHILD);
     } else {
         return syscall_errno(POSIX_EINVAL);
     }
-    if (child_id == -2) return syscall_errno(POSIX_ECHILD);
 
     int nohang = (options & POSIX_WNOHANG) != 0;
     int nowait = (options & POSIX_WNOWAIT) != 0;
@@ -3178,11 +3340,22 @@ static uint64_t sys_waitid(int idtype, int id, posix_siginfo_t *user_info,
     int exit_signal = 0;
     uint64_t reaped_id = 0;
     uint32_t child_uid = 0;
-    int r = nowait
-        ? sched_peek_child_status(cur->tgid, child_id, &exit_code, &exit_signal,
-                                  &reaped_id, &child_uid)
-        : sched_wait_child_status(cur->tgid, child_id, &exit_code, &exit_signal,
-                                  &reaped_id, &child_uid);
+    int r;
+    if (pgid) {
+        r = nowait
+            ? sched_peek_child_status_pgid(cur->tgid, (uint64_t)pgid,
+                                           &exit_code, &exit_signal,
+                                           &reaped_id, &child_uid)
+            : sched_wait_child_status_pgid(cur->tgid, (uint64_t)pgid,
+                                           &exit_code, &exit_signal,
+                                           &reaped_id, &child_uid);
+    } else {
+        r = nowait
+            ? sched_peek_child_status(cur->tgid, child_id, &exit_code,
+                                      &exit_signal, &reaped_id, &child_uid)
+            : sched_wait_child_status(cur->tgid, child_id, &exit_code,
+                                      &exit_signal, &reaped_id, &child_uid);
+    }
     if (r < 0) return syscall_errno(POSIX_ECHILD);
     if (r == 0) {
         if (nohang) {
@@ -3222,10 +3395,11 @@ static uint64_t sys_waitid(int idtype, int id, posix_siginfo_t *user_info,
 // ------------------------------------------------------------------
 // Identity, process groups and resource limits
 // ------------------------------------------------------------------
-// Brainix has no process groups or sessions: a task is its own group and
-// session leader, so getpgid/getsid return its id and setpgid/setsid are
-// accepted as no-ops. Resource limits are reported but not enforced (there is
-// no per-process accounting yet); RLIMIT_NOFILE matches the descriptor table.
+// Process groups and sessions are real per-process ids shared by every thread
+// of the group: fork and thread creation inherit them, setpgid moves a process
+// within its session, and setsid starts a new one (a group leader is EPERM).
+// Resource limits are reported but not enforced (there is no per-process
+// accounting yet); RLIMIT_NOFILE matches the descriptor table.
 static uint64_t sys_posix_getid(int which) {
     task_t *cur = sched_current();
     if (!cur || !cur->cred) return syscall_errno(POSIX_ESRCH);
@@ -3241,34 +3415,67 @@ static uint64_t sys_gettid(void) {
     return cur->id;
 }
 
+// Process groups and sessions. The ids live on every task of a thread group
+// and are updated together, so a thread always observes its process's state.
 static uint64_t sys_getpgid(int pid) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    if (pid != 0 && (uint64_t)pid != cur->tgid) return syscall_errno(POSIX_ESRCH);
-    return cur->tgid;
+    if (pid < 0) return syscall_errno(POSIX_EINVAL);
+    uint64_t pgid = 0;
+    if (!sched_task_group_info(pid ? (uint64_t)pid : cur->id,
+                               &pgid, 0, 0, 0, 0))
+        return syscall_errno(POSIX_ESRCH);
+    return pgid;
 }
 
 static uint64_t sys_setpgid(int pid, int pgid) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
     if (pid < 0 || pgid < 0) return syscall_errno(POSIX_EINVAL);
-    // Only the caller's own (non-existent) group can be named.
-    if (pid != 0 && (uint64_t)pid != cur->tgid) return syscall_errno(POSIX_ESRCH);
-    if (pgid != 0 && (uint64_t)pgid != cur->tgid) return syscall_errno(POSIX_EPERM);
+
+    uint64_t t_pgid = 0, t_sid = 0, t_tgid = 0, t_parent = 0;
+    int did_exec = 0;
+    if (!sched_task_group_info(pid ? (uint64_t)pid : cur->id,
+                               &t_pgid, &t_sid, &t_tgid, &t_parent,
+                               &did_exec))
+        return syscall_errno(POSIX_ESRCH);
+
+    int is_self = (t_tgid == cur->tgid);
+    // POSIX allows a parent to move its own child before the child execs.
+    if (!is_self && t_parent != cur->tgid)
+        return syscall_errno(POSIX_EPERM);
+    if (!is_self && did_exec) return syscall_errno(POSIX_EACCES);
+    // A session leader cannot change its process group.
+    if (t_sid == t_tgid && t_pgid == t_tgid)
+        return syscall_errno(POSIX_EPERM);
+    if (t_sid != cur->sid) return syscall_errno(POSIX_EPERM);
+
+    uint64_t new_pgid = pgid == 0 ? t_tgid : (uint64_t)pgid;
+    if (new_pgid == t_pgid) return 0;
+    // Joining another group is only possible within the same session.
+    if (new_pgid != t_tgid && !sched_group_exists(new_pgid, t_sid))
+        return syscall_errno(POSIX_EPERM);
+    sched_set_group_ids(t_tgid, new_pgid, 0);
     return 0;
 }
 
 static uint64_t sys_setsid(void) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
+    if (cur->pgid == cur->tgid) return syscall_errno(POSIX_EPERM);
+    sched_set_group_ids(cur->tgid, cur->tgid, cur->tgid);
     return cur->tgid;
 }
 
 static uint64_t sys_getsid(int pid) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    if (pid != 0 && (uint64_t)pid != cur->tgid) return syscall_errno(POSIX_ESRCH);
-    return cur->tgid;
+    if (pid < 0) return syscall_errno(POSIX_EINVAL);
+    uint64_t sid = 0;
+    if (!sched_task_group_info(pid ? (uint64_t)pid : cur->id,
+                               0, &sid, 0, 0, 0))
+        return syscall_errno(POSIX_ESRCH);
+    return sid;
 }
 
 static void rlimit_default(int resource, posix_rlimit_t *out) {
@@ -3888,15 +4095,101 @@ static uint64_t sys_tkill(int tid, int sig) {
     return sys_kill(tid, sig);
 }
 
+// The PI lock word is updated with a kernel-side CAS, which bypasses the
+// user-mode fault handler. Break COW first (fork marks pages read-only) and
+// reject genuinely read-only mappings instead of taking a kernel data abort.
+static int futex_prepare_write(task_t *cur, uint64_t addr) {
+    if (mmu_cow_fault(task_ttbr0(cur), task_asid(cur), addr)) return 1;
+    return mmu_user_page_writable(task_ttbr0(cur), addr);
+}
+
+// Priority-inheritance futexes. The kernel does not schedule by priority, so
+// there is no actual inheritance; what is implemented is the Linux lock-word
+// protocol musl's PTHREAD_PRIO_INHERIT mutexes rely on: 0 = free, the owner's
+// tid in FUTEX_TID_MASK, FUTEX_WAITERS while contended, FUTEX_OWNER_DIED after
+// a robust owner's death. LOCK_PI returns 0 after acquiring (keeping
+// OWNER_DIED, which musl's follow-up trylock reports as EOWNERDEAD); the
+// requeue-PI pair's waiter-moving semantics are still ENOSYS.
+static int futex_pi_acquire(uint32_t *uaddr, uint32_t tid, int try_only) {
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint32_t word = 0;
+        if (copy_from_user(&word, uaddr, sizeof(word)) < 0)
+            return -POSIX_EFAULT;
+        uint32_t own = word & POSIX_FUTEX_TID_MASK;
+        if (own == tid) return -POSIX_EDEADLK;
+        if (own == 0) {
+            // A free word is acquirable even when a waiter published
+            // FUTEX_WAITERS; the bit only describes contention, not ownership.
+            uint32_t new_word = tid | (word & POSIX_FUTEX_OWNER_DIED);
+            uint32_t expected = word;
+            if (__atomic_compare_exchange_n(uaddr, &expected, new_word, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE))
+                return 0;
+            continue;
+        }
+        if (try_only) return -POSIX_EBUSY;
+        // Contended: publish the waiters bit, then let the caller block.
+        uint32_t expected = word;
+        (void)__atomic_compare_exchange_n(uaddr, &expected,
+                                          word | POSIX_FUTEX_WAITERS, 0,
+                                          __ATOMIC_ACQ_REL,
+                                          __ATOMIC_ACQUIRE);
+        break;
+    }
+    // Publish the waiters bit one last time so an owner that is about to
+    // unlock sees us (a free word is safe: the unlock bumped the wake
+    // generation, so the dispatcher retries this syscall).
+    uint32_t final_word = 0;
+    if (copy_from_user(&final_word, uaddr, sizeof(final_word)) == 0 &&
+        (final_word & POSIX_FUTEX_TID_MASK)) {
+        uint32_t expected = final_word;
+        (void)__atomic_compare_exchange_n(uaddr, &expected,
+                                          final_word | POSIX_FUTEX_WAITERS,
+                                          0, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_ACQUIRE);
+    }
+    return 1;
+}
+
+// FUTEX_UNLOCK_PI: clear the owner but leave FUTEX_WAITERS in place when a
+// waiter published it, then wake one. The CAS loop makes the read of the
+// waiters bit and the store atomic with respect to a waiter setting it, so the
+// wakeup cannot be lost.
+static uint64_t futex_pi_unlock(task_t *cur, uint32_t *uaddr) {
+    uint32_t tid = (uint32_t)cur->id;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint32_t word = 0;
+        if (copy_from_user(&word, uaddr, sizeof(word)) < 0)
+            return syscall_errno(POSIX_EFAULT);
+        if ((word & POSIX_FUTEX_TID_MASK) != tid)
+            return syscall_errno(POSIX_EPERM);
+        uint32_t new_word = word & POSIX_FUTEX_WAITERS;
+        uint32_t expected = word;
+        if (!__atomic_compare_exchange_n(uaddr, &expected, new_word, 0,
+                                         __ATOMIC_ACQ_REL,
+                                         __ATOMIC_ACQUIRE))
+            continue;
+        // Wake unconditionally: sched_futex_wake() also bumps the wake
+        // generation, which is what makes a locker that lost a CAS race and
+        // decided to block retry instead of sleeping on a now-free word.
+        (void)sched_futex_wake((uint64_t)(uintptr_t)cur->mm,
+                               (uint64_t)(uintptr_t)uaddr, 1,
+                               POSIX_FUTEX_BITSET_MATCH_ANY);
+        return 0;
+    }
+    return syscall_errno(POSIX_EAGAIN);
+}
+
 // futex(2): FUTEX_WAIT/WAIT_BITSET block the caller until a matching
 // FUTEX_WAKE/WAKE_BITSET, the timeout, or a signal. The wait is a retried
 // syscall: the value check and the waiter registration happen before the
 // dispatcher blocks, and FUTEX_WAKE bumps the wake generation even when it
 // finds no registered waiter, so a check-then-block race is retried instead of
 // losing the wakeup (docs/threads-futex-audit.md). All futexes are per-mm, so
-// the PRIVATE flag changes nothing. Priority-inheritance futexes are not
-// implemented (ENOSYS); a robust mutex is plain futex plus the list walked by
-// exit_robust_list() when its owner dies.
+// the PRIVATE flag changes nothing. Priority-inheritance locks use the Linux
+// owner-tid protocol without a priority boost; a robust mutex is plain futex
+// plus the list walked by exit_robust_list() when its owner dies.
 static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
                           const posix_timespec_t *timeout, void *uaddr2,
                           uint32_t val3) {
@@ -3909,6 +4202,11 @@ static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
     uint64_t mm_key = (uint64_t)(uintptr_t)cur->mm;
     uint64_t addr = (uint64_t)(uintptr_t)uaddr;
     uint32_t word = 0;
+
+    if ((cmd == POSIX_FUTEX_LOCK_PI || cmd == POSIX_FUTEX_TRYLOCK_PI ||
+         cmd == POSIX_FUTEX_UNLOCK_PI) &&
+        !futex_prepare_write(cur, addr))
+        return syscall_errno(POSIX_EFAULT);
 
     // A stale registration from an interrupted attempt must not make a later
     // wake hand this task a spurious wakeup.
@@ -3963,6 +4261,57 @@ static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
             ? POSIX_FUTEX_BITSET_MATCH_ANY : val3;
         return (uint64_t)sched_futex_wake(mm_key, addr, (int)val, bits);
     }
+    case POSIX_FUTEX_LOCK_PI:
+    case POSIX_FUTEX_TRYLOCK_PI: {
+        int rc = futex_pi_acquire((uint32_t *)uaddr, (uint32_t)cur->id,
+                                  cmd == POSIX_FUTEX_TRYLOCK_PI);
+        if (rc <= 0) {
+            cur->futex_deadline_ns = 0;
+            return rc == 0 ? 0 : syscall_errno(-rc);
+        }
+        // Contended LOCK_PI: the timeout is an absolute CLOCK_REALTIME
+        // timespec. Convert it once to a monotonic deadline so a retried
+        // syscall does not restart it.
+        uint64_t deadline = cur->futex_deadline_ns;
+        if (timeout) {
+            posix_timespec_t ts;
+            uint64_t abs = 0;
+            if (copy_from_user(&ts, timeout, sizeof(ts)) < 0) {
+                cur->futex_deadline_ns = 0;
+                return syscall_errno(POSIX_EFAULT);
+            }
+            if (posix_timespec_to_ns(&ts, &abs) < 0) {
+                cur->futex_deadline_ns = 0;
+                return syscall_errno(POSIX_EINVAL);
+            }
+            if (deadline == 0) {
+                uint64_t realtime =
+                    (uint64_t)rtc_epoch_seconds() * 1000000000ULL;
+                if (abs <= realtime) {
+                    cur->futex_deadline_ns = 0;
+                    return syscall_errno(POSIX_ETIMEDOUT);
+                }
+                uint64_t delta = abs - realtime;
+                uint64_t now = now_ns();
+                if (now > UINT64_MAX - delta) {
+                    cur->futex_deadline_ns = 0;
+                    return syscall_errno(POSIX_EOVERFLOW);
+                }
+                deadline = now + delta;
+            }
+        }
+        if (deadline != 0 && now_ns() >= deadline) {
+            cur->futex_deadline_ns = 0;
+            return syscall_errno(POSIX_ETIMEDOUT);
+        }
+        cur->futex_deadline_ns = deadline;
+        sched_futex_wait_begin(mm_key, addr, POSIX_FUTEX_BITSET_MATCH_ANY,
+                               deadline);
+        return SYSCALL_NANOSLEEP_PENDING;
+    }
+    case POSIX_FUTEX_UNLOCK_PI:
+        cur->futex_deadline_ns = 0;
+        return futex_pi_unlock(cur, (uint32_t *)uaddr);
     case POSIX_FUTEX_REQUEUE:
     case POSIX_FUTEX_CMP_REQUEUE:
         // Condition variables use REQUEUE to move waiters between two words.
@@ -3981,7 +4330,7 @@ static uint64_t sys_futex(void *uaddr, int op, uint32_t val,
                                           (int)val,
                                           POSIX_FUTEX_BITSET_MATCH_ANY);
     default:
-        // FUTEX_FD, the PI futexes and the requeue-PI pair.
+        // FUTEX_FD and the requeue-PI pair (WAIT_REQUEUE_PI/CMP_REQUEUE_PI).
         return syscall_errno(POSIX_ENOSYS);
     }
 }
@@ -4417,17 +4766,27 @@ static uint64_t sys_rt_sigprocmask(int how,
 static uint64_t sys_kill(int64_t pid, int signo) {
     task_t *cur = sched_current();
     if (!cur) return syscall_errno(POSIX_ESRCH);
-    // No process groups or broadcast targets yet.
-    if (pid <= 0) return syscall_errno(POSIX_EINVAL);
+    if (signo != 0 && !posix_signal_valid(signo))
+        return syscall_errno(POSIX_EINVAL);
 
-    if (signo == 0) {
-        int rc = signal_probe((uint64_t)pid);
+    // pid > 0 names one process; 0 is the caller's process group, -1 every
+    // process the caller may signal, and < -1 the process group -pid.
+    if (pid > 0) {
+        if (signo == 0) {
+            int rc = signal_probe((uint64_t)pid);
+            if (rc < 0) return syscall_errno(-rc);
+            return 0;
+        }
+        int rc = signal_send((uint64_t)pid, signo);
         if (rc < 0) return syscall_errno(-rc);
         return 0;
     }
-    if (!posix_signal_valid(signo)) return syscall_errno(POSIX_EINVAL);
 
-    int rc = signal_send((uint64_t)pid, signo);
+    int skip_self = (pid == -1);
+    uint64_t pgid = (pid == -1) ? 0 : (pid == 0 ? cur->pgid : (uint64_t)(-pid));
+    int rc = (signo == 0)
+        ? signal_probe_group(pgid, skip_self)
+        : signal_send_group(pgid, signo, skip_self);
     if (rc < 0) return syscall_errno(-rc);
     return 0;
 }
@@ -5495,6 +5854,21 @@ static uint64_t sys_drv_crash_poll(void) {
     return g_drvcrash_done;
 }
 
+// Suspend a vfork parent inside clone(): block until the child execs or exits
+// and rewind ELR so the SVC is retried, which is where clone() then reports
+// the child id. Linux never interrupts a vfork parent, so a pending signal is
+// left queued (its request flag is dropped) and the wait continues.
+static uint64_t syscall_vfork_block(uint64_t sp, uint64_t *f, task_t *cur,
+                                    uint64_t wait_generation) {
+    uint64_t saved_elr = f[0x100 / 8];
+    uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
+    if (next_sp == sp && f[0x100 / 8] == saved_elr) {
+        if (cur) __atomic_store_n(&cur->sig.interrupt, 0, __ATOMIC_RELEASE);
+        f[0x100 / 8] -= 4;
+    }
+    return next_sp;
+}
+
 uint64_t syscall_dispatch(uint64_t sp) {
     uint64_t *f  = (uint64_t *)sp;
     uint64_t nr  = f[8];
@@ -5519,12 +5893,29 @@ uint64_t syscall_dispatch(uint64_t sp) {
         return sched_yield_from_frame(sp);
     }
     if (nr == SYS_FORK)    return sys_fork(sp);
-    if (nr == SYS_CLONE)   return sys_clone((int)a0, (void *)a1, (int *)a2,
-                                            (void *)a3, (int *)a4, sp);
+    if (nr == SYS_CLONE) {
+        uint64_t clone_sp = sys_clone((int)a0, (void *)a1, (int *)a2,
+                                      (void *)a3, (int *)a4, sp);
+        if (clone_sp == SYSCALL_NANOSLEEP_PENDING)
+            return syscall_vfork_block(sp, f, cur, wait_generation);
+        return clone_sp;
+    }
     if (nr == SYS_EXEC) {
         uint64_t exec_result = sys_exec(sp, (const char *)a0,
                                         (const char *const *)a1);
         if (exec_result == (uint64_t)-1) {
+            f[0] = exec_result;
+            return sp;
+        }
+        return exec_result;
+    }
+    if (nr == SYS_EXECVE) {
+        uint64_t exec_result = sys_execve(sp, (const char *)a0,
+                                          (const char *const *)a1,
+                                          (const char *const *)a2);
+        // Success returns the saved frame pointer itself, which has the top
+        // bit set on AArch64; compare against sp instead of testing the sign.
+        if (exec_result != sp) {
             f[0] = exec_result;
             return sp;
         }
@@ -5784,6 +6175,16 @@ uint64_t syscall_dispatch(uint64_t sp) {
         ret = sys_futex((void *)a0, (int)a1, (uint32_t)a2,
                         (const posix_timespec_t *)a3, (void *)a4,
                         (uint32_t)a5);
+    // Only a blocking futex call keeps its deadline: the dispatcher retries the
+    // SVC and must reuse it so a spurious wakeup cannot extend the timeout.
+    // Every other return completes the call, so the deadline (and any waiter
+    // registration) must be dropped. A stale deadline made the next futex call
+    // on the same task believe its own timeout had already expired, which
+    // turned a fresh 1 s FUTEX_WAIT into an immediate ETIMEDOUT.
+    if (nr == SYS_FUTEX && ret != SYSCALL_NANOSLEEP_PENDING && cur) {
+        cur->futex_deadline_ns = 0;
+        __atomic_store_n(&cur->futex_waiting, 0, __ATOMIC_RELEASE);
+    }
     if (nr == SYS_SET_ROBUST_LIST) ret = sys_set_robust_list((void *)a0, a1);
     if (nr == SYS_GET_ROBUST_LIST)
         ret = sys_get_robust_list((int)a0, (uint64_t *)a1, (size_t *)a2);
@@ -5829,6 +6230,19 @@ uint64_t syscall_dispatch(uint64_t sp) {
         return next_sp;
     }
 
+    // A blocking read of an empty pipe must sleep until a writer appends data
+    // or closes its end. sys_read reports the empty state as EAGAIN; without
+    // this the retry never happens and a stock libc (which treats EAGAIN as a
+    // hard error) sees EOF/exec handshakes fail spuriously.
+    int block_pipe_read = 0;
+    if (cur && (int)a0 >= 0 &&
+        ((nr == SYS_READ && (int64_t)ret == IPC_EAGAIN) ||
+         ((nr == SYS_READV || nr == SYS_POSIX_READ) &&
+          (int64_t)ret == -POSIX_EAGAIN))) {
+        task_fd_t *pf = fd_used((int)a0);
+        block_pipe_read = pf && pf->src == TFD_PIPE_READ &&
+                          !fd_nonblocking((int)a0);
+    }
     int block_ipc = (nr == SYS_IPC_SEND_WAIT ||
                      nr == SYS_IPC_RECV_WAIT) &&
                     (int64_t)ret == IPC_EAGAIN;
@@ -5862,7 +6276,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     int block_ring_wait = nr == SYS_IPC_RING_WAIT &&
                           (int64_t)ret == IPC_RING_AGAIN;
     if (block_ipc || block_console_read || block_console_write ||
-        block_console_uart_read || block_ring_wait) {
+        block_console_uart_read || block_ring_wait || block_pipe_read) {
         uint64_t saved_elr = f[0x100 / 8];
         uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
         // A signal may have arrived after the syscall returned EAGAIN but

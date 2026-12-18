@@ -211,6 +211,23 @@ static volatile int g_thread_tid_words[2];
 static volatile int g_thread_ids[2];
 static volatile int g_thread_seen_pid[2];
 
+// Regression helper: wakes a futex word after a short delay so the waiter's
+// blocking FUTEX_WAIT ends in EAGAIN while its deadline is still in the future.
+static unsigned char g_thread_late_stack[THREAD_STACK_SIZE]
+    __attribute__((aligned(16)));
+static volatile int g_thread_late_word;
+static volatile int g_thread_late_word2;
+
+static void late_waker_thread(void *arg) {
+    (void)arg;
+    posix_timespec_t ts = {0, 20000000};
+    (void)__bk_nanosleep(&ts, 0);
+    __atomic_store_n(&g_thread_late_word, 1, __ATOMIC_SEQ_CST);
+    (void)__bk_futex((void *)&g_thread_late_word, POSIX_FUTEX_WAKE, 1,
+                     0, 0, 0);
+    exit(0);
+}
+
 static void thread_main(void *arg) {
     int idx = (int)(uintptr_t)arg;
     g_thread_ids[idx] = (int)__bk_gettid();
@@ -293,6 +310,36 @@ static int run_posix_thread_tests(void) {
     if (__bk_futex((void *)((uintptr_t)&g_thread_futex_word + 1),
                    POSIX_FUTEX_WAKE, 1, 0, 0, 0) != -POSIX_EINVAL)
         bad |= 1u << 23;
+
+    // Regression: a futex call that ends without blocking must drop its
+    // deadline. Here a 100 ms wait is woken after 20 ms and retries into
+    // EAGAIN; the following 500 ms wait on another word must sleep its full
+    // timeout instead of inheriting the first call's (now past) deadline and
+    // returning ETIMEDOUT after a few milliseconds.
+    g_thread_late_word = 0;
+    g_thread_late_word2 = 1;
+    int late_tid_word = 0;
+    long late_tid = __bk_thread_create(late_waker_thread, 0,
+                                       g_thread_late_stack + THREAD_STACK_SIZE,
+                                       0, &late_tid_word, &late_tid_word);
+    if (late_tid <= 0) {
+        bad |= 1u << 24;
+    } else {
+        posix_timespec_t first_ts = {0, 100000000};
+        (void)__bk_futex((void *)&g_thread_late_word, POSIX_FUTEX_WAIT, 0,
+                         &first_ts, 0, 0);
+        posix_timespec_t start, end;
+        (void)clock_gettime(CLOCK_MONOTONIC, &start);
+        posix_timespec_t second_ts = {0, 500000000};
+        long r2 = __bk_futex((void *)&g_thread_late_word2, POSIX_FUTEX_WAIT, 1,
+                             &second_ts, 0, 0);
+        (void)clock_gettime(CLOCK_MONOTONIC, &end);
+        uint64_t elapsed = (uint64_t)(end.tv_sec - start.tv_sec) *
+                               1000000000ull +
+                           (uint64_t)(end.tv_nsec - start.tv_nsec);
+        if (r2 != -POSIX_ETIMEDOUT || elapsed < 300000000ull)
+            bad |= 1u << 25;
+    }
 
     if (bad == 0) {
         puts("[posix] threads share the address space; futex wait/wake, CLEARTID join and timeouts work");
@@ -497,11 +544,14 @@ static int run_posix_signal_tests(void) {
     int bad_sig = kill(getpid(), 99);
     int bad_sig_errno = errno;
     errno = 0;
-    int bad_pid = kill(0, SIGUSR1);
+    int bad_pid = kill(0x7fffffff, SIGUSR1);
     int bad_pid_errno = errno;
+    // A zero target probes the caller's own process group, which exists.
+    int group_probe = kill(0, 0);
     if (ok && !(kill_action == -1 && kill_errno == EINVAL &&
                 bad_sig == -1 && bad_sig_errno == EINVAL &&
-                bad_pid == -1 && bad_pid_errno == EINVAL))
+                bad_pid == -1 && bad_pid_errno == ESRCH &&
+                group_probe == 0))
         ok = 0;
 
     step = 4;
@@ -796,6 +846,166 @@ static int run_startup_tests(void) {
 static int name_equals(const char *name, const char *literal) {
     while (*name && *literal && *name == *literal) { name++; literal++; }
     return *name == 0 && *literal == 0;
+}
+
+// execve/vfork: the POSIX-shaped image replacement and the suspended-parent
+// clone that posix_spawn() builds on.
+static int run_posix_exec_tests(void) {
+    int bad = 0;
+
+    int c = fork();
+    if (c == 0) {
+        char *av[] = {"test.elf", "--execve-child", 0};
+        char *ev[] = {"BK=1", 0};
+        long r = __bk_execve("test.elf", av, ev);
+        exit(r == -POSIX_ENOENT ? 50 : 51);
+    } else if (c > 0) {
+        int st = 0;
+        if (wait4(c, &st, 0, 0) != c || ((st >> 8) & 0xff) != 7)
+            bad |= 1u;
+    } else {
+        bad |= 1u;
+    }
+
+    // Failure reports -errno and leaves the caller running.
+    char *av[] = {"test.elf", 0};
+    if (__bk_execve("no-such-exec.elf", av, 0) != -POSIX_ENOENT)
+        bad |= 1u << 1;
+    if (__bk_execve(0, av, 0) != -POSIX_EFAULT)
+        bad |= 1u << 2;
+
+    // vfork: the child shares the address space, execs immediately, and the
+    // parent only resumes after that exec. The child must not touch the shared
+    // stack (that is the parent's live frame), so its argv lives in static
+    // storage and the child does nothing but call execve.
+    static char *const vfork_av[] = {"test.elf", "--vfork-child", 0};
+    long vp = __bk_clone(POSIX_CLONE_VFORK | POSIX_CLONE_VM | SIGCHLD,
+                         0, 0, 0, 0);
+    if (vp == 0) {
+        __bk_execve("test.elf", (char *const *)vfork_av, 0);
+        exit(41);
+    } else if (vp > 0) {
+        int st = 0;
+        int wr = wait4((int)vp, &st, 0, 0);
+        if (wr != (int)vp || ((st >> 8) & 0xff) != 9) {
+            printf("[posix] vfork wait failed: vp=%d wr=%d st=0x%x errno=%d\n",
+                   (int)vp, wr, st, errno);
+            bad |= 1u << 3;
+        }
+    } else {
+        bad |= 1u << 3;
+    }
+
+    if (bad == 0) {
+        puts("[posix] execve replaces the image; vfork suspends the parent until exec");
+        return 0;
+    }
+    printf("[posix] execve/vfork failed: bad=0x%x\n", bad);
+    return 1;
+}
+
+// Priority-inheritance futexes: the kernel implements the Linux lock-word
+// protocol (no real priority boost), which is what musl's PRIO_INHERIT mutexes
+// drive through FUTEX_LOCK_PI/UNLOCK_PI/TRYLOCK_PI.
+#define PI_THREADS 2
+static unsigned char g_pi_stacks[PI_THREADS][THREAD_STACK_SIZE]
+    __attribute__((aligned(16)));
+static volatile int g_pi_settids[PI_THREADS];
+static volatile int g_pi_tid_words[PI_THREADS];
+static volatile uint32_t g_pi_word;
+static volatile uint32_t g_pi_word2;
+static volatile int g_pi_counter;
+static volatile int g_pi_err[PI_THREADS];
+static volatile int g_pi_iter[PI_THREADS];
+
+static void pi_thread_main(void *arg) {
+    int idx = (int)(long)arg;
+    for (int i = 0; i < 500; i++) {
+        long r;
+        do {
+            r = __bk_futex((void *)&g_pi_word, POSIX_FUTEX_LOCK_PI,
+                           0, 0, 0, 0);
+        } while (r == -POSIX_EINTR);
+        if (r != 0) { g_pi_err[idx] = (int)r; return; }
+        __atomic_add_fetch(&g_pi_counter, 1, __ATOMIC_SEQ_CST);
+        g_pi_iter[idx]++;
+        r = __bk_futex((void *)&g_pi_word, POSIX_FUTEX_UNLOCK_PI,
+                       0, 0, 0, 0);
+        if (r != 0) { g_pi_err[idx] = (int)r; return; }
+    }
+}
+
+static int run_posix_pi_futex_tests(void) {
+    int bad = 0;
+
+    // Deterministic owner-protocol checks first, on a private word: the stress
+    // threads below would otherwise race these writes. Non-owner unlock is
+    // EPERM, a foreign owner makes TRYLOCK_PI EBUSY and self-locking EDEADLK.
+    uint32_t self = (uint32_t)__bk_gettid();
+    g_pi_word2 = self + 1;
+    if (__bk_futex((void *)&g_pi_word2, POSIX_FUTEX_UNLOCK_PI, 0, 0, 0, 0)
+        != -POSIX_EPERM)
+        bad |= 1u << 7;
+    g_pi_word2 = self;
+    if (__bk_futex((void *)&g_pi_word2, POSIX_FUTEX_TRYLOCK_PI, 0, 0, 0, 0)
+        != -POSIX_EDEADLK)
+        bad |= 1u << 8;
+    g_pi_word2 = 0x1234;
+    if (__bk_futex((void *)&g_pi_word2, POSIX_FUTEX_TRYLOCK_PI, 0, 0, 0, 0)
+        != -POSIX_EBUSY)
+        bad |= 1u << 9;
+    // A free word is acquirable even with FUTEX_WAITERS published, and the
+    // unlock leaves that bit behind (a waiter may be about to retry).
+    g_pi_word2 = POSIX_FUTEX_WAITERS;
+    if (__bk_futex((void *)&g_pi_word2, POSIX_FUTEX_TRYLOCK_PI, 0, 0, 0, 0)
+        != 0 ||
+        (g_pi_word2 & POSIX_FUTEX_TID_MASK) != self ||
+        __bk_futex((void *)&g_pi_word2, POSIX_FUTEX_UNLOCK_PI, 0, 0, 0, 0)
+        != 0 ||
+        (g_pi_word2 & ~(uint32_t)POSIX_FUTEX_WAITERS) != 0)
+        bad |= 1u << 10;
+    // The requeue-PI pair stays ENOSYS (documented; musl does not use it).
+    g_pi_word2 = 0;
+    if (__bk_futex((void *)&g_pi_word2, POSIX_FUTEX_CMP_REQUEUE_PI, 0, 0,
+                   (void *)&g_pi_word, 0) != -POSIX_ENOSYS)
+        bad |= 1u << 11;
+
+    // Contended stress: two threads hammer one PI lock and must see exactly
+    // 500 acquisitions each.
+    g_pi_word = 0;
+    g_pi_counter = 0;
+    for (int i = 0; i < PI_THREADS; i++) {
+        g_pi_settids[i] = 0;
+        g_pi_tid_words[i] = 0;
+        g_pi_err[i] = 0;
+        g_pi_iter[i] = 0;
+        unsigned char *top = g_pi_stacks[i] + THREAD_STACK_SIZE;
+        long tid = __bk_thread_create(pi_thread_main, (void *)(long)i, top, 0,
+                                      (int *)&g_pi_settids[i],
+                                      (int *)&g_pi_tid_words[i]);
+        if (tid <= 0) bad |= 1u << i;
+    }
+    for (int round = 0; round < 4000; round++) {
+        int finished = 1;
+        for (int i = 0; i < PI_THREADS; i++) {
+            if (g_pi_iter[i] < 500 && g_pi_err[i] == 0) finished = 0;
+        }
+        if (finished) break;
+        yield();
+    }
+    for (int i = 0; i < PI_THREADS; i++) {
+        if (g_pi_iter[i] < 500) bad |= 1u << (4 + i);
+    }
+    if (g_pi_counter != PI_THREADS * 500) bad |= 1u << 6;
+
+    if (bad == 0) {
+        puts("[posix] PI futexes: LOCK_PI/UNLOCK_PI/TRYLOCK_PI and owner checks work");
+        return 0;
+    }
+    printf("[posix] PI futex failed: bad=0x%x word=0x%x counter=%d e0=%d/%d e1=%d/%d\n",
+           bad, (unsigned)g_pi_word, g_pi_counter,
+           g_pi_err[0], g_pi_iter[0], g_pi_err[1], g_pi_iter[1]);
+    return 1;
 }
 
 static int run_posix_tests(void) {
@@ -1546,6 +1756,10 @@ static int run_posix_tests(void) {
             memcmp(seg_a, "scatter-", 8) != 0 ||
             memcmp(seg_b, "gather", 6) != 0)
             rw_bad |= 1u << 2;
+        // The pipe is blocking by default, so an empty read must sleep rather
+        // than fail. Make the descriptor non-blocking for the EAGAIN check.
+        int rfl = fcntl(rw_pipe[0], F_GETFL);
+        (void)fcntl(rw_pipe[0], F_SETFL, rfl | POSIX_O_NONBLOCK);
         errno = 0;
         if (readv(rw_pipe[0], rv, 1) != -1 || errno != EAGAIN)
             rw_bad |= 1u << 3;
@@ -1995,6 +2209,43 @@ static int run_posix_tests(void) {
         }
     }
 
+    // A blocking read on an empty pipe sleeps until the writer sends data or
+    // closes its end. The kernel reports the empty state as EAGAIN and the
+    // dispatcher retries the SVC after a wake, so a stock libc never sees a
+    // spurious error on a normal read() handshake.
+    {
+        int bp[2] = { -1, -1 };
+        if (pipe2(bp, 0) != 0) {
+            wt_bad |= 1u << 16;
+        } else {
+            int bpc = fork();
+            if (bpc == 0) {
+                close(bp[0]);
+                posix_timespec_t nap = { 0, 50000000 };
+                nanosleep(&nap, 0);
+                char c = 'z';
+                if (write(bp[1], &c, 1) != 1) exit(1);
+                close(bp[1]);
+                exit(0);
+            }
+            if (bpc < 0) {
+                wt_bad |= 1u << 16;
+                close(bp[0]);
+                close(bp[1]);
+            } else {
+                close(bp[1]);
+                char c = 0;
+                long r1 = read(bp[0], &c, 1);
+                char d = 0;
+                long r2 = read(bp[0], &d, 1);
+                close(bp[0]);
+                int bst = 0;
+                if (wait4(bpc, &bst, 0, 0) != bpc) wt_bad |= 1u << 16;
+                if (r1 != 1 || c != 'z' || r2 != 0) wt_bad |= 1u << 16;
+            }
+        }
+    }
+
     // A killed child is reported as WIFSIGNALED: the signal is in the low 7
     // bits of the wait4() status.
     int wc4 = fork();
@@ -2030,11 +2281,40 @@ static int run_posix_tests(void) {
     if (__bk_getgid() != (long)getgid()) id_bad |= 1u << 2;
     if (__bk_getegid() != (long)getegid()) id_bad |= 1u << 3;
     if (__bk_gettid() != (long)getpid()) id_bad |= 1u << 4;
-    if (__bk_getpgid(0) != (long)getpid()) id_bad |= 1u << 5;
-    if (__bk_getpgid(1) != -ESRCH) id_bad |= 1u << 6;
-    if (__bk_setpgid(0, 0) != 0) id_bad |= 1u << 7;
-    if (__bk_setsid() != (long)getpid()) id_bad |= 1u << 8;
-    if (__bk_getsid(0) != (long)getpid()) id_bad |= 1u << 9;
+    if (__bk_getpgid(0) <= 0) id_bad |= 1u << 5;
+    if (__bk_getpgid(0x7fffffff) != -ESRCH) id_bad |= 1u << 6;
+    // Process groups: a child inherits its parent's group, setsid() makes it a
+    // session leader, and setpgid(0,0) is then a no-op.
+    int pgc = fork();
+    if (pgc == 0) {
+        long sid = __bk_setsid();
+        int ok = sid == (long)getpid() &&
+                 __bk_getsid(0) == (long)getpid() &&
+                 __bk_getpgid(0) == (long)getpid() &&
+                 // A session leader cannot change (or re-affirm) its group.
+                 __bk_setpgid(0, 0) == -EPERM;
+        exit(ok ? 0 : 1);
+    } else if (pgc > 0) {
+        int st = IPC_EAGAIN;
+        while (st == IPC_EAGAIN) { st = wait(pgc); if (st == IPC_EAGAIN) yield(); }
+        if (st != 0) id_bad |= 1u << 7;
+    } else {
+        id_bad |= 1u << 7;
+    }
+    // A parent may move its own child into a new group before it execs.
+    int pgc2 = fork();
+    if (pgc2 == 0) {
+        for (int i = 0; i < 100000; i++) yield();
+        exit(0);
+    } else if (pgc2 > 0) {
+        if (__bk_setpgid(pgc2, pgc2) != 0 ||
+            __bk_getpgid(pgc2) != (long)pgc2)
+            id_bad |= 1u << 8;
+        int st = IPC_EAGAIN;
+        while (st == IPC_EAGAIN) { st = wait(pgc2); if (st == IPC_EAGAIN) yield(); }
+    } else {
+        id_bad |= 1u << 8;
+    }
 
     posix_rlimit_t rl;
     memset(&rl, 0, sizeof(rl));
@@ -2119,6 +2399,10 @@ int main(int argc, char **argv) {
         return exec("test.elf", next_argv) == -1 ? 1 : 2;
     }
 
+    // Children of the execve/vfork checks in run_posix_exec_tests().
+    if (argc == 2 && strcmp(argv[1], "--execve-child") == 0) return 7;
+    if (argc == 2 && strcmp(argv[1], "--vfork-child") == 0) return 9;
+
     printf("=== security and COW tests ===\n");
     int failures = 0;
 
@@ -2134,6 +2418,8 @@ int main(int argc, char **argv) {
     failures += run_posix_mmap_file_tests();
     failures += run_posix_thread_tests();
     failures += run_posix_robust_futex_tests();
+    failures += run_posix_exec_tests();
+    failures += run_posix_pi_futex_tests();
     failures += run_posix_signal_tests();
 
     if (console_stdio_requires_capability()) {

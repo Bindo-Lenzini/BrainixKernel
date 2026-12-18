@@ -148,6 +148,7 @@
 .global __bk_sched_getaffinity
 .global __bk_sched_setaffinity
 .global __bk_clone
+.global __bk_execve
 .global __bk_thread_create
 .global __bk_futex
 .global __bk_set_robust_list
@@ -921,6 +922,12 @@ __bk_clone:
     svc #0
     ret
 
+// execve(path, argv, envp): POSIX -errno on failure.
+__bk_execve:
+    mov x8, #181
+    svc #0
+    ret
+
 // Create a thread: __bk_thread_create(fn, arg, stack_top, tls, ptid, ctid).
 // The child resumes here with x0 == 0, pops fn/arg from its new stack and
 // calls fn(arg); a normal return of fn() exits the thread.
@@ -928,9 +935,10 @@ __bk_thread_create:
     // x0=fn, x1=arg, x2=stack_top, x3=tls, x4=ptid, x5=ctid
     stp x0, x1, [x2, #-16]!
     mov x6, x2
-    // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID
+    // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_SETTID|PARENT_SETTID|
+    // CHILD_CLEARTID
     movz x0, #0x0F00
-    movk x0, #0x35, lsl #16
+    movk x0, #0x135, lsl #16
     mov x1, x6
     mov x2, x4
     mov x4, x5

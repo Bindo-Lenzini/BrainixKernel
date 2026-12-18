@@ -31,10 +31,35 @@ int sched_wait_child(uint64_t parent_id, int64_t child_id,
 int sched_wait_child_status(uint64_t parent_id, int64_t child_id,
                             uint64_t *out_exit_code, int *out_exit_signal,
                             uint64_t *out_child_id, uint32_t *out_uid);
+// wait4(-pgid)/waitid(P_PGID): any child whose process group is `pgid`.
+int sched_wait_child_status_pgid(uint64_t parent_id, uint64_t pgid,
+                                 uint64_t *out_exit_code,
+                                 int *out_exit_signal,
+                                 uint64_t *out_child_id, uint32_t *out_uid);
 // Same, but leaves the dead child reapable (waitid() with WNOWAIT).
 int sched_peek_child_status(uint64_t parent_id, int64_t child_id,
                             uint64_t *out_exit_code, int *out_exit_signal,
                             uint64_t *out_child_id, uint32_t *out_uid);
+int sched_peek_child_status_pgid(uint64_t parent_id, uint64_t pgid,
+                                 uint64_t *out_exit_code,
+                                 int *out_exit_signal,
+                                 uint64_t *out_child_id, uint32_t *out_uid);
+// vfork: set by a successful exec (or by the child's death) and observed by
+// the suspended parent. The parent blocks inside clone() itself, so the
+// completion hands it the child id and makes it runnable again.
+void sched_vfork_complete(task_t *child);
+int sched_vfork_done(uint64_t child_id);
+// Process groups: update every task of `tgid` (0 leaves a field unchanged),
+// test whether a group exists in a session, and read one task's ids.
+void sched_set_group_ids(uint64_t tgid, uint64_t pgid, uint64_t sid);
+int sched_group_exists(uint64_t pgid, uint64_t sid);
+int sched_task_group_info(uint64_t id, uint64_t *out_pgid, uint64_t *out_sid,
+                          uint64_t *out_tgid, uint64_t *out_parent_id,
+                          int *out_did_exec);
+// Run fn(task, ctx) for every process-group leader with `pgid` (0 = all
+// tasks). fn must not take sched_lock; returning 1 stops the walk.
+int sched_with_task_group(uint64_t pgid, int (*fn)(task_t *, void *),
+                          void *ctx);
 void sched_start(void);
 int sched_init_idle_tasks(void);
 uint64_t sched_wait_generation(void);

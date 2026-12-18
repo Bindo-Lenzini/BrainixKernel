@@ -18,6 +18,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <spawn.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,20 @@ static volatile int g_counter;
 static volatile int g_ids[3];
 static volatile int g_detached_done;
 static pthread_mutex_t g_robust;
+// Priority-inheritance mutex: musl drives it through FUTEX_LOCK_PI and
+// FUTEX_UNLOCK_PI, so contention exercises the kernel's PI lock-word protocol.
+static pthread_mutex_t g_pi;
+static volatile int g_pi_counter;
+
+static void *pi_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2000; i++) {
+        if (pthread_mutex_lock(&g_pi) != 0) return (void *)1L;
+        g_pi_counter++;
+        if (pthread_mutex_unlock(&g_pi) != 0) return (void *)2L;
+    }
+    return 0;
+}
 
 // Dies while holding a robust mutex: the kernel's robust-list walk must mark
 // the word with FUTEX_OWNER_DIED so the next lock() returns EOWNERDEAD.
@@ -64,7 +79,20 @@ static void *detached_worker(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    (void)argc;
+    // Small child modes used by the execve/posix_spawn/vfork checks below.
+    // They let one binary act as both the parent and the freshly exec'd image.
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--exec-child") == 0) {
+            const char *e = getenv("BK_TEST");
+            return e && strcmp(e, "exec") == 0 ? 7 : 70;
+        }
+        if (strcmp(argv[i], "--spawn-child") == 0) {
+            const char *e = getenv("BK_SPAWN");
+            return e && strcmp(e, "spawn") == 0 ? 8 : 80;
+        }
+        if (strcmp(argv[i], "--vfork-child") == 0)
+            return 9;
+    }
     char *heap = malloc(64);
     if (!heap) {
         puts("BRAINIX_MUSL_FAIL malloc");
@@ -256,13 +284,19 @@ int main(int argc, char **argv) {
         sys_ok = 1;
     }
 
-    // Identity, process groups, umask and resource limits through musl.
+    // Identity, process groups, umask and resource limits through musl. The
+    // process starts in its parent's group, then setsid() makes it a session
+    // and group leader (the test binary is launched by the shell, so it is not
+    // already a leader).
     int id_ok = 0;
     struct rlimit rl;
     if (getuid() == geteuid() && getgid() == getegid() &&
-        gettid() == getpid() && getpgid(0) == getpid() &&
-        getsid(0) == getpid() && setsid() == getpid() &&
-        setpgid(0, 0) == 0 &&
+        gettid() == getpid() && getpgid(0) > 0 && getsid(0) > 0 &&
+        setsid() == getpid() &&
+        getpgid(0) == getpid() && getsid(0) == getpid() &&
+        // POSIX/Linux: a session leader cannot move itself into another
+        // group, so this must fail with EPERM.
+        setpgid(0, 0) == -1 && errno == EPERM &&
         getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur >= 3 &&
         setrlimit(RLIMIT_NOFILE, &rl) == 0) {
         errno = 0;
@@ -340,16 +374,97 @@ int main(int argc, char **argv) {
         pthread_mutexattr_destroy(&rattr);
     }
 
+    // execve through musl: the child's CLOEXEC pipe write end disappears on a
+    // successful exec, and the new image's exit code carries the env marker.
+    int exec_ok = 0;
+    {
+        int ep[2];
+        if (pipe2(ep, O_CLOEXEC) == 0) {
+            pid_t p = fork();
+            if (p == 0) {
+                close(ep[0]);
+                char *av[] = {"hello.elf", "--exec-child", 0};
+                char *ev[] = {"BK_TEST=exec", 0};
+                execve("hello.elf", av, ev);
+                _exit(99);
+            }
+            if (p > 0) {
+                close(ep[1]);
+                char b;
+                ssize_t r = read(ep[0], &b, 1);
+                int st = 0;
+                exec_ok = r == 0 && waitpid(p, &st, 0) == p &&
+                          WIFEXITED(st) && WEXITSTATUS(st) == 7;
+            }
+            close(ep[0]);
+        }
+    }
+
+    // posix_spawn: musl builds it on clone(CLONE_VM|CLONE_VFORK|SIGCHLD) and
+    // execve, so this exercises the vfork path and the envp stack layout.
+    int spawn_ok = 0;
+    {
+        pid_t sp = -1;
+        char *av[] = {"hello.elf", "--spawn-child", 0};
+        char *ev[] = {"BK_SPAWN=spawn", 0};
+        if (posix_spawn(&sp, "hello.elf", 0, 0, av, ev) == 0 && sp > 0) {
+            int st = 0;
+            spawn_ok = waitpid(sp, &st, 0) == sp && WIFEXITED(st) &&
+                       WEXITSTATUS(st) == 8;
+        }
+    }
+
+    // Raw vfork(): the child shares the address space, execs immediately, and
+    // the parent is suspended until then.
+    int vfork_ok = 0;
+    {
+        pid_t p = vfork();
+        if (p == 0) {
+            char *av[] = {"hello.elf", "--vfork-child", 0};
+            execve("hello.elf", av, 0);
+            _exit(98);
+        }
+        if (p > 0) {
+            int st = 0;
+            vfork_ok = waitpid(p, &st, 0) == p && WIFEXITED(st) &&
+                       WEXITSTATUS(st) == 9;
+        }
+    }
+
+    // PI mutex: two threads contend through FUTEX_LOCK_PI/FUTEX_UNLOCK_PI.
+    int pi_ok = 0;
+    {
+        pthread_mutexattr_t pa;
+        if (pthread_mutexattr_init(&pa) == 0 &&
+            pthread_mutexattr_setprotocol(&pa, PTHREAD_PRIO_INHERIT) == 0 &&
+            pthread_mutex_init(&g_pi, &pa) == 0) {
+            pthread_t a, b;
+            if (pthread_create(&a, 0, pi_worker, 0) == 0 &&
+                pthread_create(&b, 0, pi_worker, 0) == 0) {
+                void *ra = 0, *rb = 0;
+                int ja = pthread_join(a, &ra);
+                int jb = pthread_join(b, &rb);
+                pi_ok = ja == 0 && jb == 0 && ra == 0 && rb == 0 &&
+                        g_pi_counter == 4000;
+            }
+            pthread_mutex_destroy(&g_pi);
+        }
+        pthread_mutexattr_destroy(&pa);
+    }
+
     printf("BRAINIX_MUSL_OK argv0=%s pid=%d heap=%s file=%s n=%d "
            "dir=%d/%d unlink=%d/%d poll=%d wait=%d id=%d trunc=%d "
-           "meta=%d fs=%d map=%d sys=%d pthread=%d robust=%d\n",
+           "meta=%d fs=%d map=%d sys=%d pthread=%d robust=%d "
+           "exec=%d spawn=%d vfork=%d pi=%d\n",
            argv[0], (int)getpid(), heap, data, (int)n,
            entries, saw_hello, unlinked, gone, poll_ok, wait_ok, id_ok,
-           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok, pthread_ok, robust_ok);
+           trunc_ok, meta_ok, fs_ok, map_ok, sys_ok, pthread_ok, robust_ok,
+           exec_ok, spawn_ok, vfork_ok, pi_ok);
     free(heap);
     return (n == 13 && strcmp(data, "Hello, world!") == 0 &&
             entries >= 3 && saw_hello && unlinked && gone && poll_ok &&
             wait_ok && id_ok && trunc_ok && meta_ok && fs_ok && map_ok &&
-            sys_ok && pthread_ok && robust_ok)
+            sys_ok && pthread_ok && robust_ok && exec_ok && spawn_ok &&
+            vfork_ok && pi_ok)
         ? 0 : 2;
 }

@@ -66,15 +66,18 @@
 #define VM_EXEC  4u
 
 // ---------- ASID (Address Space ID) ----------
-// 8-битный ASID (TCR_EL1.AS = 0 по умолчанию).
-// Значение 0 зарезервировано для kernel (TTBR0 не используется).
+// TCR_EL1.AS=1 (16-bit ASIDs) is used when ID_AA64MMFR0_EL1.ASIDBits says the
+// PE supports it; otherwise the pool is the 8-bit 1..255. Value 0 is reserved
+// for kernel tasks (TTBR0 points at the empty address space).
 #define ASID_USER_FIRST  1
-#define ASID_MAX         255
+#define ASID_MAX         0xFFFF
 
-// Выдать новый ASID. Возвращает 0, если исчерпаны.
+// Выдать новый ASID. Возвращает 0, если пул исчерпан. ASID живых
+// адресных пространств никогда не переиспользуется: тег, под которым
+// предыдущий владелец ещё может наполнить TLB, нельзя отдавать другому.
 uint16_t mmu_alloc_asid(void);
 #ifdef MMU_HOST_TEST
-// Test hooks: shrink the ASID space to force a rollover and reset the pool.
+// Test hooks: shrink the ASID space to force exhaustion and reset the pool.
 void mmu_test_set_asid_limit(uint16_t max);
 uint16_t mmu_test_asid_limit(void);
 void mmu_test_reset_asids(void);
@@ -154,6 +157,8 @@ int mmu_clone_user_as_cow(uint64_t src_l0_pa, uint16_t src_asid,
 //   va       — fault-адрес (FAR_EL1)
 // Возврат 1, если страница разрешена (можно retry). 0 — не COW.
 int mmu_cow_fault(uint64_t ttbr0_pa, uint16_t asid, uint64_t va);
+// True when `va` is mapped writable (COW pages still count as read-only).
+int mmu_user_page_writable(uint64_t ttbr0_pa, uint64_t va);
 
 uint64_t mmu_get_empty_l0_pa(void);
 

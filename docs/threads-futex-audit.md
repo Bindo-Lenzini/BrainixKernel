@@ -8,10 +8,11 @@ Scope: `src/task.c`, `src/task.h`, `src/sched.c`, `src/sched.h`,
 `third_party/musl-brainix/*`.
 
 Roadmap 2.0 item 3 follow-up: real threads (`clone(CLONE_VM|CLONE_THREAD)`)
-and futex, sufficient for musl `pthread_create`/`pthread_join`, mutexes and
-condition variables. `FUTEX_LOCK_PI` and the robust-futex list are explicitly
-out of scope; the task keeps a `robust_list` field so the ABI can be added
-without another `task_t` refactor.
+and futex, sufficient for musl `pthread_create`/`pthread_join`, mutexes,
+condition variables, robust mutexes, priority-inheritance mutexes,
+`vfork()`/`posix_spawn()` and `execve()`. The PI locks use the Linux
+owner-tid lock word without a priority boost, and the robust-futex list is
+walked on thread exit (section 6).
 
 ## 1. What `task_t` owned before the split
 
@@ -93,12 +94,25 @@ tokens are per-fd-table, not per-thread), `fork` still copies it.
 
 ### ASID allocator
 
-The 8-bit ASID space (TCR_EL1.AS = 0, ASIDs 1..255) is refcounted per mm.
-When the bitmap is exhausted, `mmu_alloc_asid` performs a full rollover:
-`tlbi vmalle1is` → `DSB ISH` → `ISB`, clears the bitmap and retries once. A
-global flush makes every old ASID stale, so the rollover is safe while other
-tasks are running. A host test drives the allocator with a small artificial
-limit to exercise the rollover path.
+ASIDs are owned by the mm and refcounted. At boot `mmu_init` reads
+`ID_AA64MMFR0_EL1.ASIDBits`; when the CPU supports 16-bit ASIDs it sets
+`TCR_EL1.AS = 1` (bit 36) and programs the value saved in `g_tcr_value` on
+every CPU (`mmu_init_secondary` never re-detects). The bitmap covers
+`1..g_asid_limit` (`0xFFFF` with AS=1, `0xFF` otherwise).
+
+Exhaustion **fails closed**: `mmu_alloc_asid` returns 0 instead of reissuing a
+live address space's ASID, and the caller reports `ENOMEM`. There is no
+global rollover/flush, because reusing a tag that is still live on another CPU
+is exactly how a stale translation aliases a live one. `mmu_release_asid`
+invalidates the tag (`tlbi aside1is`) before clearing the bit, so a released
+ASID can be reused safely. Host tests drive the allocator with an artificial
+limit: it hands out the whole pool, refuses the next request, reuses a
+released ASID only after invalidation, and stays unique under concurrency.
+
+The earlier 8-bit rollover was removed after it produced a rare spurious
+permission fault: a `vfork` bug (below) leaked live ASIDs until the pool
+wrapped, and the rollover then reissued a tag that another CPU was still
+using. The allocator now never reissues a live tag.
 
 ## 3. Lock ordering
 
@@ -179,11 +193,53 @@ Because the whole group shares one mm, `exit_group` does not need to walk the
 other threads' lists: the group is gone and nothing can observe those words
 afterwards. A thread's own exit always walks its list.
 
-## 7. Deferred
+## 7. Priority-inheritance futexes
 
-* `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, `FUTEX_CMP_REQUEUE_PI` → `ENOSYS`.
+`FUTEX_LOCK_PI`, `FUTEX_TRYLOCK_PI` and `FUTEX_UNLOCK_PI` implement the Linux
+owner-tid protocol, not real priority inheritance: the kernel does not
+schedule by priority, so there is no boost and no owner chain. The lock word
+is `owner_tid | FUTEX_WAITERS | FUTEX_OWNER_DIED`:
+
+* `LOCK_PI` acquires a free word (even with `WAITERS` set, which only reports
+  contention), keeps `OWNER_DIED` so musl's follow-up trylock returns
+  `EOWNERDEAD`, returns `EDEADLK` when the caller already owns it, and blocks
+  on a contended word by publishing `WAITERS` and returning the pending
+  sentinel (the dispatcher retries the SVC after a wake).
+* `TRYLOCK_PI` returns `EBUSY` instead of blocking.
+* `UNLOCK_PI` CASes the word to `word & FUTEX_WAITERS` and wakes one waiter;
+  the wake also bumps the wake generation, so a locker that lost the CAS race
+  retries instead of sleeping on a free word.
+* The kernel-side CAS bypasses the user fault handler, so the target page is
+  first made writable (`mmu_cow_fault` + `mmu_user_page_writable`); a
+  read-only mapping is `EFAULT`.
+* `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI` remain `ENOSYS` (no waiter moving).
+
+## 8. `vfork`, `execve` and the ASID leak that is now fixed
+
+`clone(CLONE_VM|CLONE_VFORK)` (what musl's `posix_spawn()` and `vfork()` use)
+creates a separate process that shares the caller's mm but is not a thread.
+The parent is suspended until the child calls `execve` or exits: the retried
+`clone` SVC returns the pending sentinel, the parent blocks, and
+`sched_vfork_complete()` wakes it. `exec_common()` then gives the child a
+fresh mm/ASID (detaching it from the parent's address space), applies
+`FD_CLOEXEC`, and returns the new user `SP`; the dispatcher compares it with
+the old `sp` to know that `execve` succeeded.
+
+The parent's `vfork_child_id` must stay set until the parent consumes it. An
+earlier version cleared it in `sched_vfork_complete()`, so every retry of the
+parent's clone SVC created *another* child: each child exec'd, allocated an
+ASID and became an unreaped zombie. Live ASIDs grew monotonically, the 8-bit
+pool wrapped every 255 allocations, and the old rollover reissued a tag still
+in use on another CPU, which surfaced as a rare permission fault in an
+unrelated process. The fix keeps the id until the parent's retried clone
+reports `vfork_result`; a guest regression test checks that one `vfork`
+creates exactly one child and that ASID use does not grow.
+
+## 9. Deferred
+
+* `FUTEX_WAIT_REQUEUE_PI`/`FUTEX_CMP_REQUEUE_PI` → `ENOSYS`.
 * `get_robust_list` exposes only the caller's list (no ptrace access).
-* `CLONE_VM` without `CLONE_THREAD` (and `CLONE_VFORK`) → `EINVAL`/`ENOSYS`;
-  `posix_spawn` therefore keeps using the plain fork path.
 * Per-thread signal *handler* sharing (`CLONE_SIGHAND` is accepted, but each
   thread keeps its own dispositions for now); the thread mask is per-thread.
+* `CLONE_PTRACE`/`CLONE_NEWNS`/`CLONE_PARENT`/`CLONE_UNTRACED` remain
+  `ENOSYS`.

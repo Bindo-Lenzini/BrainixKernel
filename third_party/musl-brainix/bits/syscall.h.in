@@ -228,7 +228,7 @@
 #define __NR_request_key 999
 #define __NR_keyctl 999
 #define __NR_clone 139
-#define __NR_execve 999
+#define __NR_execve 181
 #define __NR_mmap 99
 #define __NR_fadvise64 999
 #define __NR_swapon 999

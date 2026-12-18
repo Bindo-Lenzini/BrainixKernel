@@ -268,6 +268,88 @@ int signal_send(uint64_t target_id, int signo) {
     return ctx.result;
 }
 
+typedef struct {
+    task_t *sender;
+    int     signo;
+    int     skip_self;
+    int     found;
+    int     delivered;
+    int     denied;
+    int     blocked;
+} group_send_ctx_t;
+
+static int signal_group_allowed(task_t *t, task_t *sender) {
+    if (t == sender) return 1;
+    if (!sender->cred || !t->cred) return 0;
+    return sender->cred->euid == 0 ||
+           sender->cred->euid == t->cred->euid ||
+           cred_has_cap(sender->cred, CAP_KILL);
+}
+
+static int signal_send_group_cb(task_t *t, void *v) {
+    group_send_ctx_t *ctx = (group_send_ctx_t *)v;
+    if (t->state == TASK_DEAD || t->state == TASK_REAPED) return 0;
+    ctx->found++;
+    if (t == ctx->sender && ctx->skip_self) return 0;
+    if (!signal_group_allowed(t, ctx->sender)) {
+        ctx->denied++;
+        return 0;
+    }
+    signal_info_t info = {
+        POSIX_SI_USER,
+        (int32_t)ctx->sender->id,
+        ctx->sender->cred ? ctx->sender->cred->euid : 0,
+        0,
+        0
+    };
+    signal_post_info(&t->sig, ctx->signo, &info);
+    signal_note_interrupt(t);
+    if (t->state == TASK_BLOCKED) ctx->blocked = 1;
+    ctx->delivered++;
+    return 0;
+}
+
+int signal_send_group(uint64_t pgid, int signo, int skip_self) {
+    task_t *sender = sched_current();
+    if (!sender) return -POSIX_ESRCH;
+    if (!posix_signal_valid(signo)) return -POSIX_EINVAL;
+
+    group_send_ctx_t ctx = { sender, signo, skip_self, 0, 0, 0, 0 };
+    (void)sched_with_task_group(pgid, signal_send_group_cb, &ctx);
+    if (ctx.blocked) (void)sched_wake_blocked();
+    if (ctx.delivered) return 0;
+    if (ctx.denied) return -POSIX_EPERM;
+    return -POSIX_ESRCH;
+}
+
+typedef struct {
+    task_t *sender;
+    int     skip_self;
+    int     found;
+    int     allowed;
+    int     denied;
+} group_probe_ctx_t;
+
+static int signal_probe_group_cb(task_t *t, void *v) {
+    group_probe_ctx_t *ctx = (group_probe_ctx_t *)v;
+    if (t->state == TASK_DEAD || t->state == TASK_REAPED) return 0;
+    ctx->found++;
+    if (t == ctx->sender && ctx->skip_self) return 0;
+    if (signal_group_allowed(t, ctx->sender)) ctx->allowed++;
+    else ctx->denied++;
+    return 0;
+}
+
+int signal_probe_group(uint64_t pgid, int skip_self) {
+    task_t *sender = sched_current();
+    if (!sender) return -POSIX_ESRCH;
+    group_probe_ctx_t ctx = { sender, skip_self, 0, 0, 0 };
+    (void)sched_with_task_group(pgid, signal_probe_group_cb, &ctx);
+    if (ctx.allowed) return 0;
+    if (ctx.denied) return -POSIX_EPERM;
+    return -POSIX_ESRCH;
+}
+
 static int signal_probe_cb(task_t *t, void *v) {
     int *result = (int *)v;
     task_t *sender = sched_current();

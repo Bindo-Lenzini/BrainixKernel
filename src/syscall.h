@@ -219,6 +219,9 @@
 #define SYS_SETPRIORITY       178
 #define SYS_SCHED_GETAFFINITY 179
 #define SYS_SCHED_SETAFFINITY 180
+// execve(2) with an explicit environment and POSIX -errno returns; vfork is
+// clone(CLONE_VM|CLONE_VFORK), so no separate syscall number is needed.
+#define SYS_EXECVE            181
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79

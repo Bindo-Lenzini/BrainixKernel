@@ -43,6 +43,9 @@ cp "$root/third_party/musl-brainix/bits/syscall.h.in" \
 # patterns only match the stock constants, so re-running is a no-op.
 sed -i 's/mov x8,#220 \/\/ SYS_clone/mov x8,#139 \/\/ SYS_clone/' \
     "$src/src/thread/aarch64/clone.s"
+# vfork.s and posix_spawn's __clone path use the same hard-coded number.
+sed -i 's/mov x8, 220    \/\/ SYS_clone/mov x8, 139    \/\/ SYS_clone/' \
+    "$src/src/process/aarch64/vfork.s"
 sed -i 's/mov x8,#93 \/\/ SYS_exit/mov x8,#1 \/\/ SYS_exit/' \
     "$src/src/thread/aarch64/clone.s" \
     "$src/src/thread/aarch64/__unmapself.s"

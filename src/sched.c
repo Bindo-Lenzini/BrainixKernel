@@ -186,8 +186,10 @@ void sched_mark_current_dead(uint64_t exit_code) {
     task_t *dying = cpu->current;
     // A thread, or a leader that still has threads, follows group semantics:
     // it drops only its own live reference and the group is reported once.
+    // A vfork child shares its parent's mm but is its own process, so it must
+    // take the normal leader path (and wake the suspended parent).
     if (dying && (dying->is_thread ||
-                  (dying->mm &&
+                  (!dying->is_vfork && dying->mm &&
                    __atomic_load_n(&dying->mm->live, __ATOMIC_ACQUIRE) > 1))) {
         sched_thread_exit(exit_code);
         return;
@@ -206,6 +208,10 @@ void sched_mark_current_dead(uint64_t exit_code) {
         sched_reparent_children_unlocked(current->id);
     }
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+    // A vfork child that exits without exec releases its suspended parent.
+    if (current && current->vfork_parent_id)
+        sched_vfork_complete(current);
 
     // POSIX: a child's death posts SIGCHLD to its parent (default: ignored).
 #ifndef SCHED_HOST_TEST
@@ -336,6 +342,103 @@ int sched_exit_group_threads(uint64_t tgid, uint64_t self_id,
     return killed;
 }
 
+// vfork: exec marks the child done so the suspended parent's clone() retry
+// observes it. The generation bump covers a parent that is between checking
+// and blocking.
+void sched_vfork_complete(task_t *child) {
+    if (!child) return;
+    __atomic_store_n(&child->vfork_done, 1, __ATOMIC_RELEASE);
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    __atomic_add_fetch(&g_wake_generation, 1, __ATOMIC_RELEASE);
+    // Wake the parent suspended in clone(): it is blocked on exactly this
+    // child id, so record the result here instead of relying on a timer. The
+    // id itself must stay set until the parent consumes it: clone() retries
+    // the SVC, and only a nonzero vfork_child_id tells it this is a resume
+    // rather than a fresh vfork. Clearing it here used to make the retry
+    // create another child (a vfork storm that leaked address spaces).
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (p->state == TASK_BLOCKED && p->vfork_child_id == child->id) {
+                p->vfork_result = child->id;
+                p->state = TASK_READY;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+#ifndef SCHED_HOST_TEST
+    smp_reschedule_others();
+#endif
+}
+
+int sched_vfork_done(uint64_t child_id) {
+    int done = 1;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *t = find_task_unlocked(child_id);
+    if (t)
+        done = (t->state == TASK_DEAD || t->state == TASK_REAPED ||
+                __atomic_load_n(&t->vfork_done, __ATOMIC_ACQUIRE));
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+    return done;
+}
+
+// Process-group and session ids live on every task of a thread group, so they
+// are updated together under the scheduler lock.
+void sched_set_group_ids(uint64_t tgid, uint64_t pgid, uint64_t sid) {
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (p->tgid == tgid) {
+                if (pgid) p->pgid = pgid;
+                if (sid) p->sid = sid;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+}
+
+int sched_group_exists(uint64_t pgid, uint64_t sid) {
+    int found = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (!p->is_thread && p->tgid == p->id &&
+                p->state != TASK_DEAD && p->state != TASK_REAPED &&
+                p->pgid == pgid && p->sid == sid) {
+                found = 1;
+                break;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+    return found;
+}
+
+int sched_task_group_info(uint64_t id, uint64_t *out_pgid, uint64_t *out_sid,
+                          uint64_t *out_tgid, uint64_t *out_parent_id,
+                          int *out_did_exec) {
+    int found = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *t = find_task_unlocked(id);
+    if (t && t->state != TASK_DEAD && t->state != TASK_REAPED) {
+        if (out_pgid) *out_pgid = t->pgid;
+        if (out_sid) *out_sid = t->sid;
+        if (out_tgid) *out_tgid = t->tgid;
+        if (out_parent_id) *out_parent_id = t->parent_id;
+        if (out_did_exec) *out_did_exec = t->did_exec;
+        found = 1;
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+    return found;
+}
+
 // Register the calling task as a futex waiter. The task stays RUNNING here;
 // the dispatcher blocks it (or retries the syscall if a wake raced) through
 // sched_block_retry_gen().
@@ -399,7 +502,8 @@ int sched_wait_child(uint64_t parent_id, int64_t child_id,
 // Shared walk over the caller's children. With `reap` set a dead child is
 // removed from the run queue, marked TASK_REAPED and returned for destruction;
 // without it the child stays reapable (waitid(WNOWAIT)).
-static int wait_child_common(uint64_t parent_id, int64_t child_id, int reap,
+static int wait_child_common(uint64_t parent_id, int64_t child_id,
+                             uint64_t pgid, int reap,
                              uint64_t *out_exit_code, int *out_exit_signal,
                              uint64_t *out_child_id, uint32_t *out_uid) {
     if (!out_exit_code) return -1;
@@ -417,11 +521,13 @@ static int wait_child_common(uint64_t parent_id, int64_t child_id, int reap,
             // Threads are invisible to wait4/waitid: only the group leader
             // (tgid == id) is reported, and only after the whole group died.
             if (!p->is_thread && p->parent_id == parent_id &&
+                (pgid == 0 || p->pgid == pgid) &&
                 (child_id == -1 || (uint64_t)child_id == p->id)) {
                 // A group is reportable only once every thread has exited:
                 // exit_group() marks the leader dead early, but a thread may
-                // still be running on another CPU.
-                uint32_t group_live = p->mm
+                // still be running on another CPU. A vfork child shares its
+                // parent's mm, so it is always a group of one.
+                uint32_t group_live = p->mm && !p->is_vfork
                     ? __atomic_load_n(&p->mm->live, __ATOMIC_ACQUIRE) : 0;
                 if (p->state == TASK_DEAD && p->switched_out &&
                     group_live == 0 &&
@@ -471,14 +577,30 @@ static int wait_child_common(uint64_t parent_id, int64_t child_id, int reap,
 int sched_wait_child_status(uint64_t parent_id, int64_t child_id,
                             uint64_t *out_exit_code, int *out_exit_signal,
                             uint64_t *out_child_id, uint32_t *out_uid) {
-    return wait_child_common(parent_id, child_id, 1, out_exit_code,
+    return wait_child_common(parent_id, child_id, 0, 1, out_exit_code,
+                             out_exit_signal, out_child_id, out_uid);
+}
+
+int sched_wait_child_status_pgid(uint64_t parent_id, uint64_t pgid,
+                                 uint64_t *out_exit_code,
+                                 int *out_exit_signal,
+                                 uint64_t *out_child_id, uint32_t *out_uid) {
+    return wait_child_common(parent_id, -1, pgid, 1, out_exit_code,
                              out_exit_signal, out_child_id, out_uid);
 }
 
 int sched_peek_child_status(uint64_t parent_id, int64_t child_id,
                             uint64_t *out_exit_code, int *out_exit_signal,
                             uint64_t *out_child_id, uint32_t *out_uid) {
-    return wait_child_common(parent_id, child_id, 0, out_exit_code,
+    return wait_child_common(parent_id, child_id, 0, 0, out_exit_code,
+                             out_exit_signal, out_child_id, out_uid);
+}
+
+int sched_peek_child_status_pgid(uint64_t parent_id, uint64_t pgid,
+                                 uint64_t *out_exit_code,
+                                 int *out_exit_signal,
+                                 uint64_t *out_child_id, uint32_t *out_uid) {
+    return wait_child_common(parent_id, -1, pgid, 0, out_exit_code,
                              out_exit_signal, out_child_id, out_uid);
 }
 
@@ -843,4 +965,24 @@ int sched_with_task(uint64_t id, int (*fn)(task_t *, void *), void *ctx) {
     int result = t ? fn(t, ctx) : 0;
     spinlock_unlock_irqrestore(&sched_lock, irq_state);
     return result;
+}
+
+int sched_with_task_group(uint64_t pgid, int (*fn)(task_t *, void *),
+                          void *ctx) {
+    if (!fn) return 0;
+    int visited = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (!p->is_thread && p->tgid == p->id &&
+                (pgid == 0 || p->pgid == pgid)) {
+                visited++;
+                if (fn(p, ctx)) break;
+            }
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+    return visited;
 }

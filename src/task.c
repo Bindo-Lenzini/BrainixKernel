@@ -122,6 +122,10 @@ static task_t *alloc_task(const char *name,
     copy_name(t, name);
     t->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
     t->tgid       = t->id;
+    // A freshly created task starts as the leader of its own process group
+    // and session; fork/thread clone inherit these from the parent.
+    t->pgid       = t->id;
+    t->sid        = t->id;
     // Bootstrap the CSpace with a root authority capability for this task (the
     // task itself). User tasks may only derive attenuated capabilities from it
     // or revoke their own; they cannot mint arbitrary capabilities.
@@ -563,6 +567,7 @@ static int ustack_push_u64(const uint64_t *stack_pas, uint64_t stack_base,
 
 int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
                           int argc, const char *const *argv,
+                          int envc, const char *const *envp,
                           const uint8_t *elf, uint32_t elf_size,
                           const elf_info_t *info,
                           uint32_t uid, uint32_t euid,
@@ -590,16 +595,27 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
 
     if (argc < 0) argc = 0;
     if (argc > TASK_MAX_ARGC) argc = TASK_MAX_ARGC;
+    if (envc < 0) envc = 0;
+    if (envc > TASK_MAX_ARGC) envc = TASK_MAX_ARGC;
 
     uint64_t sp = USER_STACK_TOP;
     uint64_t argv_user = 0;
     uint64_t string_addrs[TASK_MAX_ARGC];
+    uint64_t env_string_addrs[TASK_MAX_ARGC];
 
     // Linux-compatible initial stack, built high to low:
-    //   argc, argv[], NULL, envp[] = {NULL}, auxv[], phdr copy, random, strings
+    //   argc, argv[], NULL, envp[], NULL, auxv[], phdr copy, random, strings
     // A stock libc startup (musl's _start) reads argc from the stack pointer,
     // so the layout must be exact even though Brainix's own crt0 uses the
     // x0/x1 registers.
+    for (int i = envc - 1; i >= 0; i--) {
+        const char *str = (envp && envp[i]) ? envp[i] : "";
+        uint64_t len = 0;
+        while (str[len]) len++;
+        len += 1;
+        if (!ustack_push(stack_pas, stack_base, &sp, str, len)) return 0;
+        env_string_addrs[i] = sp;
+    }
     for (int i = argc - 1; i >= 0; i--) {
         const char *str = (argv && argv[i]) ? argv[i] : "";
         uint64_t len = 0;
@@ -669,8 +685,8 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
     // Pad so the final stack pointer (which points at argc) is 16-byte
     // aligned, matching the Linux process-entry ABI.
     sp &= ~7ULL;
-    uint64_t rest = 16 * (uint64_t)aux_count + 8 + 8 +
-                    8 * (uint64_t)argc + 8;
+    uint64_t rest = 16 * (uint64_t)aux_count + 8 +
+                    8 * (uint64_t)envc + 8 + 8 * (uint64_t)argc + 8;
     if (sp < stack_base || rest > sp - stack_base) return 0;
     if (((sp - rest) & 0xF) != 0) sp -= 8;
 
@@ -681,6 +697,10 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
     }
 
     if (!ustack_push_u64(stack_pas, stack_base, &sp, 0)) return 0;  // envp
+    for (int i = envc - 1; i >= 0; i--) {
+        if (!ustack_push_u64(stack_pas, stack_base, &sp, env_string_addrs[i]))
+            return 0;
+    }
     if (!ustack_push_u64(stack_pas, stack_base, &sp, 0)) return 0;  // argv[]
     for (int i = argc - 1; i >= 0; i--) {
         if (!ustack_push_u64(stack_pas, stack_base, &sp, string_addrs[i]))
@@ -720,7 +740,7 @@ static task_t *create_from_elf_common(const char *name,
     }
 
     uint64_t sp, argv_user;
-    if (!task_setup_user_stack(l0_pa, asid, argc, argv,
+    if (!task_setup_user_stack(l0_pa, asid, argc, argv, 0, 0,
                                (const uint8_t *)elf, elf_size, &info,
                                0, 0, 0, 0, &sp, &argv_user)) {
         task_destroy(t);
@@ -825,6 +845,8 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->parent_id  = parent->tgid;
     child->exit_code  = 0;
     child->exit_signal = 0;
+    child->pgid       = parent->pgid;
+    child->sid        = parent->sid;
     child->fs->umask = parent->fs->umask;
     child->mm->heap_end = parent->mm->heap_end;
     child->mm->mmap_base = parent->mm->mmap_base;
@@ -921,6 +943,38 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     return child;
 }
 
+task_t *task_clone_vfork(task_t *parent, uint64_t user_sp, uint64_t tls,
+                         uint64_t parent_frame_sp)
+{
+    if (!parent || !parent->mm || !task_ttbr0(parent)) return 0;
+
+    // Start from a fork-shaped child (copied fd table, fs state and CSpace)
+    // but discard its private address space: a vfork child runs in the
+    // parent's until it execs. Passing 0 for the page tables lets
+    // task_fork_clone() build only the mm struct, which is freed here.
+    task_t *child = task_fork_clone(parent, 0, 0, parent_frame_sp);
+    if (!child) return 0;
+
+    task_mm_t *private_mm = child->mm;
+    child->mm = 0;
+    if (task_mm_put(private_mm)) kfree(private_mm);
+
+    child->mm = parent->mm;
+    task_mm_ref(child->mm);
+    __atomic_add_fetch(&child->mm->live, 1, __ATOMIC_RELAXED);
+
+    child->is_vfork = 1;
+    child->vfork_parent_id = parent->id;
+    child->vfork_done = 0;
+
+    // The copied frame returns 0 in x0. A caller-supplied stack (posix_spawn)
+    // is used when present; vfork() passes none and keeps the parent's SP.
+    uint64_t *cf = (uint64_t *)child->sp_saved;
+    if (user_sp) cf[0x110 / 8] = user_sp;
+    cf[0x118 / 8] = tls;
+    return child;
+}
+
 task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
                           uint64_t parent_frame_sp)
 {
@@ -962,6 +1016,8 @@ task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
     child->parent_id  = parent->parent_id;
     child->exit_code  = 0;
     child->exit_signal = 0;
+    child->pgid       = parent->pgid;
+    child->sid        = parent->sid;
     child->console_status = parent->console_status;
     child->console_rows = parent->console_rows;
     child->console_cols = parent->console_cols;

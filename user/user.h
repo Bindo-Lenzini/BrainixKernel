@@ -257,6 +257,8 @@ long __bk_ppoll(void *fds, unsigned long nfds, const void *ts,
                 const void *mask);
 long __bk_clone(int flags, void *stack, int *ptid, void *tls,
                 int *ctid);
+// execve(2): returns -errno on failure; on success the image is replaced.
+long __bk_execve(const char *path, char *const *argv, char *const *envp);
 // Thread creation helper: the child calls fn(arg) on stack_top and exits with
 // SYS_exit when fn returns. Returns the child tid to the parent, 0 in the child.
 long __bk_thread_create(void (*fn)(void *), void *arg, void *stack_top,
