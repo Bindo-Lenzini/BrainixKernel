@@ -44,6 +44,7 @@
 #include "uaccess.h"
 #include "ipc.h"
 #include "smp.h"
+#include "pac.h"
 #include "cpu.h"
 #include "spinlock.h"
 #include "service.h"
@@ -52,6 +53,7 @@
 #include "sbuf.h"
 #include "ipc_ring.h"
 #include "dev.h"
+#include "smmu.h"
 
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static inline void isb(void)    { __asm__ volatile("isb"    ::: "memory"); }
@@ -1159,6 +1161,7 @@ uint64_t irq_handler(uint64_t sp) {
         // gating on !in_syscall mirrors the switch decision below, so we never
         // take the service/task/CSpace locks while the interrupted task holds a
         // kernel lock (it was in user mode, so it holds none).
+        if (cpu == 0 && !in_syscall && (tick_count & 3u) == 0) smmu_poll();
         if (cpu == 0 && !in_syscall) service_poll();
         // vnc_poll();
 
@@ -1414,12 +1417,37 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 7] DTB at "); uart_puthex(dtb); uart_puts("\n");
     dtb_set(PA_TO_KVA(dtb));
+    // Board identity from the device tree. These two lines are the first
+    // thing to check when bringing the kernel up on new hardware: the port
+    // guide (docs/PORTING.md) keys its assumptions off the root model and
+    // compatible strings.
+    {
+        char board_model[64];
+        char board_compat[64];
+        if (dtb_get_model(board_model, sizeof(board_model))) {
+            uart_puts("  DTB model: ");
+            uart_puts(board_model);
+            uart_puts("\n");
+        }
+        if (dtb_get_compatible(board_compat, sizeof(board_compat))) {
+            uart_puts("  DTB root compatible: ");
+            uart_puts(board_compat);
+            uart_puts("\n");
+        }
+    }
     uint64_t cpu_hw_ids[DTB_MAX_CPUS];
     int cpu_hw_count = dtb_get_cpu_ids(cpu_hw_ids, DTB_MAX_CPUS);
     cpu_init(cpu_hw_ids, cpu_hw_count);
     uart_puts("[step 1] logical CPUs: ");
     uart_putu((uint64_t)cpu_count());
     uart_puts(", boot CPU=0\n");
+    uart_puts("  CPU hardening: PAC=");
+    uart_puts(pac_enabled() ? "on" : "off");
+    uart_puts(" (FEAT_PAuth=");
+    uart_puts(pac_supported() ? "yes" : "no");
+    uart_puts(") MTE=");
+    uart_putu((uint64_t)mte_supported());
+    uart_puts("\n");
     // MAIR_EL1 memory attributes (mmu.h): index 0 = Normal WB cacheable
     // (RAM + framebuffer VMO), index 1 = Device-nGnRnE (MMIO), index 2 =
     // Normal non-cacheable (reserved). This is the attribute table backing
@@ -1466,6 +1494,17 @@ void kernel_main(uint64_t dtb) {
 
     pci_ecam_t ecam;
     if (!dtb_get_pci_ecam(&ecam)) panic("no ECAM");
+
+    // ARM SMMUv3: build a stream table with every stream in BYPASS, then let
+    // each supervised driver's first DMA buffer switch its own stream to a
+    // private stage-2 table. The kernel's boot-time virtio probing happens
+    // before the drivers start, so it is unaffected by the (still bypassing)
+    // streams.
+    uart_puts("[step 22] smmu_init (stage-2 DMA isolation)\n");
+    if (smmu_init(ecam.ecam_base))
+        uart_puts("  [smmu] stage-2 DMA isolation active\n");
+    else
+        uart_puts("  [smmu] not active (DMA capability gate only)\n");
 
     uart_puts("[step 22] blk_init (EL0 blkd probe)\n");
     // blk_init only probes PCI and fills the write-once blkd_ctrl_t; the device
@@ -1715,6 +1754,7 @@ void kernel_main(uint64_t dtb) {
                     // console channel. This also keeps reincarnation simple — the
                     // supervisor only re-mints the MMIO cap.
                     uartd_auth.ipc_count = 0;
+                    uartd_auth.smmu_bind = 0;   // UART is not a PCI stream
                     // Mint the bounded authority into the *first* instance
                     // directly (the supervisor mints exactly this template on
                     // every restart, so first start and reincarnation grant the
@@ -1771,6 +1811,7 @@ void kernel_main(uint64_t dtb) {
                     netd_auth.caps[0].range_len = g_netd_ctrl.bar_size;
                     netd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
                     netd_auth.ipc_count = 0;
+                    netd_auth.smmu_bind = 1;
                     // Mint the bounded MMIO authority over the BAR. netd fetches
                     // the write-once control block (BAR PA + virtio region
                     // offsets) with SYS_NET_CTRL_GET on every start, so a
@@ -1783,6 +1824,8 @@ void kernel_main(uint64_t dtb) {
                         task_destroy(netd_task);
                         netd_task = 0;
                     } else {
+                        (void)smmu_bind_task_caps(netd_task, netd_auth.caps,
+                                                  netd_auth.cap_count);
                         int netd_svc = service_register(
                             "netd", netd_file->data, netd_file->size,
                             0, 0, &netd_auth, 3);
@@ -1828,6 +1871,7 @@ void kernel_main(uint64_t dtb) {
                     blkd_auth.caps[0].range_len = g_blkd_ctrl.bar_size;
                     blkd_auth.caps[0].rights = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
                     blkd_auth.ipc_count = 0;
+                    blkd_auth.smmu_bind = 1;
                     // Mint the bounded MMIO authority over the BAR. blkd fetches
                     // the write-once control block (BAR PA + virtio region
                     // offsets) with SYS_BLK_CTRL_GET on every start, so a
@@ -1840,6 +1884,8 @@ void kernel_main(uint64_t dtb) {
                         task_destroy(blkd_task);
                         blkd_task = 0;
                     } else {
+                        (void)smmu_bind_task_caps(blkd_task, blkd_auth.caps,
+                                                  blkd_auth.cap_count);
                         int blkd_svc = service_register(
                             "blkd", blkd_file->data, blkd_file->size,
                             0, 0, &blkd_auth, 3);
@@ -1890,6 +1936,7 @@ void kernel_main(uint64_t dtb) {
                             CAP_RIGHT_READ | CAP_RIGHT_WRITE;
                     }
                     inputd_auth.ipc_count = 0;
+                    inputd_auth.smmu_bind = 1;
                     if (cap_mint_template(inputd_task->cspace,
                                           inputd_auth.caps,
                                           inputd_auth.cap_count) != 0) {
@@ -1897,6 +1944,8 @@ void kernel_main(uint64_t dtb) {
                         task_destroy(inputd_task);
                         inputd_task = 0;
                     } else {
+                        (void)smmu_bind_task_caps(inputd_task, inputd_auth.caps,
+                                                  inputd_auth.cap_count);
                         int inputd_svc = service_register(
                             "inputd", inputd_file->data, inputd_file->size,
                             0, 0, &inputd_auth, 3);
@@ -1955,6 +2004,7 @@ void kernel_main(uint64_t dtb) {
                     gpud_auth.caps[1].rights =
                         CAP_RIGHT_READ | CAP_RIGHT_WRITE;
                     gpud_auth.ipc_count = 0;
+                    gpud_auth.smmu_bind = 1;
                     if (cap_mint_template(gpud_task->cspace,
                                           gpud_auth.caps,
                                           gpud_auth.cap_count) != 0) {
@@ -1962,6 +2012,8 @@ void kernel_main(uint64_t dtb) {
                         task_destroy(gpud_task);
                         gpud_task = 0;
                     } else {
+                        (void)smmu_bind_task_caps(gpud_task, gpud_auth.caps,
+                                                  gpud_auth.cap_count);
                         int gpud_svc = service_register(
                             "gpud", gpud_file->data, gpud_file->size,
                             0, 0, &gpud_auth, 3);
@@ -2007,6 +2059,7 @@ void kernel_main(uint64_t dtb) {
                     cd_auth.caps[0].rights =
                         CAP_RIGHT_READ | CAP_RIGHT_WRITE;
                     cd_auth.ipc_count = 0;
+                    cd_auth.smmu_bind = 0;   // presents through gpud, owns no stream
                     if (cap_mint_template(ct->cspace,
                                           cd_auth.caps,
                                           cd_auth.cap_count) != 0) {
@@ -2055,6 +2108,7 @@ void kernel_main(uint64_t dtb) {
                         CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXEC |
                         CAP_RIGHT_DERIVE | CAP_RIGHT_REVOKE | CAP_RIGHT_DELEGATE;
                     ct_auth.ipc_count = 0;
+                    ct_auth.smmu_bind = 0;
                     if (cap_mint_template(ct->cspace, ct_auth.caps,
                                           ct_auth.cap_count) != 0) {
                         uart_puts("  [captest] cap_mint_template failed\n");

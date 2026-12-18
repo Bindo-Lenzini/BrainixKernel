@@ -46,6 +46,12 @@ typedef struct {
     svc_cap_entry_t caps[SVC_CAP_TEMPLATE_MAX];
     int             ipc_count;
     svc_ipc_bind_t  ipc[SVC_IPC_BIND_MAX];
+    // This service is an EL0 device driver: its MMIO capabilities are PCI
+    // functions behind the SMMUv3, so each instance (first start and every
+    // restart) must be bound to the matching stream and have its DMA windows
+    // registered. Non-driver services (compositord, captest) hold a device BAR
+    // capability for a kernel-gated syscall but must never own a stream.
+    int             smmu_bind;
 } svc_authority_t;
 
 // Supervisor bookkeeping for a single managed service instance. The instance is

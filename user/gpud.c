@@ -153,6 +153,9 @@ typedef struct {
 #define C_Q_DEVICE   0x30
 
 #define VIRTIO_F_VERSION_1 (1ull << 32)
+// The device is behind an SMMU: it must be told the driver uses IOVAs. The
+// stage-2 tables are identity IPA==PA, so the existing PA-based rings work.
+#define VIRTIO_F_ACCESS_PLATFORM (1ull << 33)
 
 // DMA region layout (all offsets page-aligned).
 #define DMA_DESC_OFF    0x0000
@@ -722,7 +725,8 @@ int main(int argc, char **argv) {
     if (!(dev_feat & VIRTIO_F_VERSION_1)) {
         dlog("[gpud] VERSION_1 not offered\n"); return 1;
     }
-    uint64_t accept = VIRTIO_F_VERSION_1 & dev_feat;
+    uint64_t accept = (VIRTIO_F_VERSION_1 |
+                       VIRTIO_F_ACCESS_PLATFORM) & dev_feat;
     io_write32(&io, 0x08, 0);
     io_write32(&io, 0x0c, (uint32_t)accept);
     io_write32(&io, 0x08, 1);
@@ -776,20 +780,6 @@ int main(int argc, char **argv) {
         dlog("[gpud] attach failed\n"); return 1;
     }
 
-    // Hardware cursor (gated, off by default in the kernel): set up the
-    // dedicated cursor queue and the cursor resource backing so the GUI can
-    // move the virtio-gpu cursor plane with `hwcursor on`. Non-fatal: if the
-    // device has no cursor queue or the resource setup fails, gpud keeps
-    // running with the software cursor (cursor requests report IOERR).
-    if (setup_cursor_queue() && gpu_cursor_resource_setup()) {
-        g_cur_ready = 1;
-        cursor_update(0, 0, 1);   // park off-screen until the GUI enables it
-        dlog("[gpud] hardware cursor ready (queue 1)\n");
-    } else {
-        g_cur_ready = 0;
-        dlog("[gpud] hardware cursor unavailable (software cursor)\n");
-    }
-
     // Create and register the flush channel.
     unsigned int ring_cap = 0;
     if (sbuf_create(PAGE_ROUND(sizeof(gpud_ring_t)),
@@ -814,6 +804,21 @@ int main(int argc, char **argv) {
     if (gpu_ring_register((unsigned long)ring_pa) != 0) {
         dlog("[gpud] gpu_ring_register failed\n"); return 1;
     }
+
+    // Hardware cursor (gated, off by default in the kernel): set up the
+    // dedicated cursor queue and the cursor resource backing so the GUI can
+    // move the virtio-gpu cursor plane with `hwcursor on`. Non-fatal: if the
+    // device has no cursor queue or the resource setup fails, gpud keeps
+    // running with the software cursor (cursor requests report IOERR).
+    if (setup_cursor_queue() && gpu_cursor_resource_setup()) {
+        g_cur_ready = 1;
+        cursor_update(0, 0, 1);   // park off-screen until the GUI enables it
+        dlog("[gpud] hardware cursor ready (queue 1)\n");
+    } else {
+        g_cur_ready = 0;
+        dlog("[gpud] hardware cursor unavailable (software cursor)\n");
+    }
+
     ring->state = 1;
     cache_clean(ring, sizeof(gpud_ring_t));
     dlog("BRAINIX_GPUD_RUNNING\n");

@@ -12,6 +12,7 @@
 #include "spinlock.h"
 
 #define TASK_NAME_MAX   16
+#define TASK_SMMU_RIDS  4
 #define TASK_STACK_SIZE 8192
 #define TASK_USTACK_SIZE 4096
 #define TASK_MAX_ARGC   16
@@ -128,6 +129,13 @@ typedef enum {
 } task_state_t;
 
 typedef struct task {
+    // Per-task EL0 pointer-authentication key (APIA). These MUST stay at
+    // offsets 0 and 8: the exception exit path loads them directly from the
+    // current task (RESTORE_FULL_FRAME in src/_start.S, checked by
+    // _Static_assert in src/pac.c). fork() and thread clone inherit the key
+    // so a copied user stack with signed return addresses still authenticates.
+    uint64_t      pac_lo;
+    uint64_t      pac_hi;
     cspace_t *cspace;    // Capability Space (Этап 2)
     uint64_t      sp_saved;
     uint64_t      id;
@@ -192,6 +200,11 @@ typedef struct task {
     // it registered as a device driver (incremented by the kernel IRQ path,
     // read by SYS_DEV_IRQ_COUNT). Non-zero only for a registered driver task.
     volatile uint64_t dev_irq_count;
+    // PCI stream ids (RIDs) this driver owns behind the SMMUv3. A driver with
+    // two devices (inputd's keyboard + tablet) owns two streams; every DMA
+    // buffer it registers is mapped into all of them.
+    uint32_t      smmu_rids[TASK_SMMU_RIDS];
+    uint32_t      smmu_rid_count;
     // Monotonic deadline (ns) for a blocked nanosleep, 0 when not sleeping.
     // The timer IRQ wakes only sleepers whose deadline has passed.
     uint64_t      sleep_deadline_ns;

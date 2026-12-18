@@ -28,6 +28,8 @@
 #include "spinlock.h"
 #include "kms_display.h"
 #include "kms_proto.h"
+#include "smmu.h"
+#include "task.h"
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
@@ -252,6 +254,27 @@ int gpu_recover(void) { return 0; }   // recovery is gpud's job (reincarnation)
 
 // ---- Kernel-side EL0 driver wiring ----
 
+static task_t *g_gpud_task;
+
+void gpu_set_driver_task(struct task *t) { g_gpud_task = t; }
+struct task *gpu_driver_task(void) { return g_gpud_task; }
+
+// Map the kernel-owned hardware-cursor bitmap into the GPU device's stage-2
+// window. gpud attaches it as the virtio-gpu cursor resource backing, so the
+// device must be able to DMA-read that page; otherwise the first cursor
+// transfer is a stage-2 fault and the SMMU kills gpud. Idempotent, and called
+// on every ring registration so a reincarnated gpud gets the window back.
+void gpu_map_cursor_smmu(struct task *t) {
+    if (!t || !smmu_present()) return;
+    uint64_t pa = g_gpud_ctrl.cursor_pa;
+    uint64_t len = (uint64_t)g_gpud_ctrl.cursor_w *
+                   (uint64_t)g_gpud_ctrl.cursor_h * 4ull;
+    if (!pa || !len) return;
+    uint64_t base = pa & ~(PAGE_SIZE - 1ull);
+    uint64_t end = (pa + len + PAGE_SIZE - 1ull) & ~(PAGE_SIZE - 1ull);
+    (void)smmu_dma_add(t, base, end - base);
+}
+
 void gpu_ring_register(uint64_t ring_pa) {
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
     g_ring = ring_pa ? (gpud_ring_t *)PA_TO_KVA(ring_pa) : 0;
@@ -288,6 +311,14 @@ int gpud_crash_test(void) {
     cache_clean((void *)&r->crash_req, 4);
     spinlock_unlock_irqrestore(&g_ring_lock, st);
     return 1;
+}
+
+int gpu_smmu_fault_test(void) {
+    if (!g_fb || !g_fb_w || !g_fb_h) return 0;
+    // 0x50000000 is kernel RAM but is not one of the GPU stream's stage-2
+    // windows, so the device's transfer read must be rejected by the SMMU.
+    return gpu_present_fb(0x50000000ull, g_fb_w, g_fb_h, g_fb_w * 4, 2,
+                          0, 0, (int)g_fb_w, (int)g_fb_h);
 }
 
 // Post one flush request to the ring and return immediately (asynchronous).
@@ -428,6 +459,14 @@ int gpu_flush(void) {
 // Register the ARGB cursor bitmap the kernel owns. gpud attaches it as the
 // virtio-gpu cursor resource backing (zero-copy: the device DMA-reads it).
 // Returns 1 on success; the geometry must be non-zero and the bitmap resident.
+//
+// The image is copied into a dedicated, page-aligned physical allocation: the
+// kernel's BSS page is not page-aligned, and mapping kernel memory into a
+// device's stage-2 window would hand the device write access to unrelated
+// kernel data sharing that page.
+static void    *g_cursor_backing;
+static uint64_t g_cursor_backing_pages;
+
 int gpu_cursor_setup(const uint32_t *bitmap, int w, int h,
                      int hot_x, int hot_y) {
     if (!bitmap || w <= 0 || h <= 0) return 0;
@@ -435,7 +474,18 @@ int gpu_cursor_setup(const uint32_t *bitmap, int w, int h,
     if (hot_y < 0) hot_y = 0;
     if (hot_x >= w) hot_x = w - 1;
     if (hot_y >= h) hot_y = h - 1;
-    g_gpud_ctrl.cursor_pa = KVA_TO_PA(bitmap);
+    uint64_t bytes = (uint64_t)w * (uint64_t)h * 4ull;
+    uint64_t pages = (bytes + PAGE_SIZE - 1ull) / PAGE_SIZE;
+    if (!pages || pages > 16) return 0;
+    if (!g_cursor_backing || g_cursor_backing_pages < pages) {
+        void *p = phys_alloc_pages(pages);
+        if (!p) return 0;
+        g_cursor_backing = p;
+        g_cursor_backing_pages = pages;
+    }
+    uint32_t *dst = (uint32_t *)g_cursor_backing;
+    for (uint64_t i = 0; i < bytes / 4ull; i++) dst[i] = bitmap[i];
+    g_gpud_ctrl.cursor_pa = KVA_TO_PA(g_cursor_backing);
     g_gpud_ctrl.cursor_w = (uint32_t)w;
     g_gpud_ctrl.cursor_h = (uint32_t)h;
     g_gpud_ctrl.cursor_hot_x = (uint32_t)hot_x;

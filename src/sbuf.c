@@ -27,6 +27,10 @@
 #include "mmu.h"
 #include "physmem.h"
 #include <stddef.h>
+#ifndef SBUF_HOST_TEST
+#include "sched.h"
+#include "smmu.h"
+#endif
 #ifdef SBUF_HOST_TEST
 #include <stdlib.h>
 #include <string.h>
@@ -169,6 +173,12 @@ static sbuf_t *sbuf_find_by_pa(uint64_t base_pa) {
 }
 
 static void sbuf_free_locked(sbuf_t *b) {
+    // Drop the SMMU stage-2 window first: once the pages are freed and
+    // possibly reused, the device must no longer be able to reach them.
+#ifndef SBUF_HOST_TEST
+    if (b->owner_cspace && b->base_pa && b->range_len)
+        smmu_dma_release(b->owner_cspace, b->base_pa, b->range_len);
+#endif
     sbuf_free_pages(b->base_kva, b->page_count);
     b->used = 0;
     b->base_pa = 0;
@@ -298,6 +308,18 @@ int sbuf_create(cspace_t *cs, uint64_t len, uint32_t rights,
     b->range_len = bytes;
     b->page_count = page_count;
     spinlock_unlock_irqrestore(&g_sbuf_lock, st);
+
+    // If the owner is a supervised device driver, this buffer is a DMA window
+    // its device may access. Register it with the SMMU (identity IPA==PA) and
+    // switch the driver's stream from BYPASS to stage-2 translation. Buffers
+    // created by non-driver tasks have no bound stream and are skipped.
+#ifndef SBUF_HOST_TEST
+    {
+        task_t *owner = sched_current();
+        if (owner && owner->cspace == cs)
+            (void)smmu_dma_add(owner, base_pa, bytes);
+    }
+#endif
 
     *out_cap_idx = cap_idx;
     return SBUF_OK;

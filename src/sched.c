@@ -238,6 +238,60 @@ void sched_mark_current_dead(uint64_t exit_code) {
 #endif
 }
 
+// Kill a task that is not necessarily the caller. Used by the SMMU fault path:
+// the offending driver may be blocked in a wait, so it cannot report its own
+// death. The service teardown (CSpace revocation, sbuf/SMMU purge) runs here,
+// after the scheduler lock is released, exactly once.
+int sched_kill_task(uint64_t id, uint64_t exit_code) {
+    if (id == 0) return 0;
+
+    task_t *victim = 0;
+    uint64_t parent_id = 0;
+    uint32_t child_uid = 0;
+    int signo = 0;
+
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    task_t *t = find_task_unlocked(id);
+    if (!t || t->state == TASK_DEAD || t->state == TASK_REAPED) {
+        spinlock_unlock_irqrestore(&sched_lock, irq_state);
+        return 0;
+    }
+    int was_running = (t->state == TASK_RUNNING);
+    t->exit_code = exit_code;
+    if (exit_code >= 128 && exit_code < 128 + 64) {
+        signo = (int)(exit_code - 128);
+        t->exit_signal = signo;
+    }
+    t->state = TASK_DEAD;
+    if (t->mm)
+        __atomic_sub_fetch(&t->mm->live, 1, __ATOMIC_ACQ_REL);
+    parent_id = t->parent_id;
+    child_uid = t->cred ? t->cred->euid : 0;
+    // A task that is not currently executing on any CPU has an idle kernel
+    // stack, so it can be reaped without waiting for a context switch.
+    if (!was_running) t->switched_out = 1;
+    sched_reparent_children_unlocked(t->id);
+    victim = t;
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+
+    if (victim->vfork_parent_id) sched_vfork_complete(victim);
+
+#ifndef SCHED_HOST_TEST
+    if (parent_id != 0)
+        signal_notify_child_exit(parent_id, victim->id, child_uid,
+                                 signo ? signo : (int32_t)exit_code,
+                                 signo ? POSIX_CLD_KILLED : POSIX_CLD_EXITED);
+    service_on_task_exit(victim, exit_code);
+    smp_reschedule_others();
+#else
+    (void)parent_id;
+    (void)child_uid;
+    (void)signo;
+#endif
+    (void)sched_wake_blocked();
+    return 1;
+}
+
 // Exit the calling thread. A thread is invisible to wait4/waitid; the group is
 // reported exactly once, when the last thread has exited. A group leader that
 // leaves while threads are still alive is parked in TASK_EXITING (never

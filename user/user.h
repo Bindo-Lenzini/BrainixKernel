@@ -209,6 +209,8 @@ long gpu_present(void *req, unsigned long len);
 long gpu_fb_map(void *va, unsigned long len);
 long drv_crash_arm(void);
 long drv_crash_poll(void);
+long smmu_fault_arm(void);
+long smmu_fault_poll(void);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

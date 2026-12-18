@@ -9,6 +9,11 @@ int sched_remove(task_t *t);
 int sched_set_reaper(task_t *t);
 void sched_reparent_children(uint64_t parent_id);
 void sched_mark_current_dead(uint64_t exit_code);
+// Kill a task by id from kernel context (e.g. the SMMU fault path). Marks the
+// whole task dead, reports it to the supervisor and wakes the scheduler; a
+// task running on another CPU retires at its next exception boundary. Returns
+// 1 if the task existed and was killed, 0 otherwise.
+int sched_kill_task(uint64_t id, uint64_t exit_code);
 // Exit only the calling thread (SYS_exit from a non-leader, or the group
 // leader parking itself until the last thread exits). The group is reported to
 // the parent once, when mm->live reaches zero.

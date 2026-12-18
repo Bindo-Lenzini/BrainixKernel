@@ -26,7 +26,7 @@ feature is complete or fully validated.
 | SMP | Complete. Secondary CPUs boot via PSCI, enter the scheduler, and execute tasks; validated with a multi-core QEMU AP-execution stress test |
 | Capability security | Complete. Per-task CSpaces with derivation (attenuation), cascade revocation, generation-tagged slots, device-resource (MMIO/DMA) capabilities, descriptor/IPC binding revocation, and the service reincarnation supervisor are all implemented and validated. The EL0 driver framework (capability-routed MMIO map + IRQ delivery + `SYS_DEV_LOG`) is proven end to end: `uartd` (PL011), `netd` (virtio-net), `blkd` (virtio-blk), `inputd` (virtio-input keyboard+tablet) and `gpud` (virtio-gpu) all run as supervised EL0 drivers, and each independently proves start→work→crash→reincarnation→same-rights in the smoke gate; the runtime CSpace/revocation model is gated by `captest` in the smoke test |
 | Zero-copy IPC | Complete (core): capability-gated shared buffers (`CAP_TYPE_SBUF`, syscalls 55–59) and zero-copy SPSC IPC ring channels (`CAP_TYPE_IPC_RING`, syscalls 82–88) with pinned shared pages, doorbell/wait wakeups, read-only consumer data mappings, peer-close EOF, and revoke/teardown unmapping; host-tested and libFuzzed. Cross-service capability delegation of ring endpoints is a documented next step |
-| Roadmap 2.0 | In progress: item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) complete (syscalls 89–181, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, `mmap`/`munmap`/`mprotect` (anonymous and file-backed `MAP_PRIVATE`), frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, the flat root as a directory descriptor with `getdents64`/`unlinkat`, `poll`/`ppoll`, `wait4`/`waitid` child-exit reporting, `clone(SIGCHLD)` as a POSIX-shaped `fork`, the identity/process-group/rlimit/`umask` calls a libc queries early, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (exact BKFS resize with zero-filled growth, and the same surface through the VFS broker) plus flat-root `renameat`/`renameat2`, `fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` metadata calls, `statfs`/`fstatfs` capacity reporting, the `mkdirat`/`linkat`/`symlinkat`/`readlinkat`/`chdir`/`fchdir` calls that make the flat root's limits explicit (a stock musl `realpath()` now resolves absolute paths), file-backed `MAP_PRIVATE` `mmap` of BKFS/initrd files, and the small `getrusage`/`times`/`getgroups`/`sigaltstack`/`getpriority`/`setpriority`/`sched_getaffinity`/`sched_setaffinity` surface (rusage is zero, priorities are accepted but not scheduled on, affinity reports the online CPUs), per-task `TPIDR_EL0` context, real threads (`clone(CLONE_VM|CLONE_THREAD)`) with refcounted address spaces, fd tables, fs state and CSpaces, `futex` wait/wake/bitset/requeue with timeouts, priority-inheritance futexes (`LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` with the Linux owner-tid lock word), thread-group exit and `CLONE_CHILD_CLEARTID` joins, robust mutexes (owner-death list walk, `FUTEX_OWNER_DIED`, `get_robust_list`), `execve` (fresh address space/ASID, `argv`/`envp` stack, `FD_CLOEXEC`), `vfork`/`posix_spawn` (`CLONE_VM|CLONE_VFORK` with parent suspension and a retried-`clone` handoff), real process groups and sessions (`pgid`/`sid` inheritance, `setpgid`/`setsid`/`kill(-pgid)`/`kill(0)`/`kill(-1)`, group-filtered `wait4`/`waitid`), blocking pipe reads, 16-bit ASIDs detected at boot with fail-closed exhaustion (no tag is ever reissued while live), and a stock musl 1.2.5 static binary that lists the root, unlinks a file, polls a pipe, forks and reaps children, checks its identity, process group and limits, resizes and syncs a file, renames a file it chmods, runs joinable, detached, robust and `PTHREAD_PRIO_INHERIT` pthreads, and exercises `execve`/`posix_spawn`/`vfork` in QEMU; host + QEMU tests). Items 2/4/5/6 (real hardware, memory protection, the user environment and ABI stabilization) remain |
+| Roadmap 2.0 | Complete (core): item 1 (Zero-copy IPC) complete (core); item 3 (POSIX/musl) complete (syscalls 89–181, shared Linux/musl AArch64 ABI header, errno wrappers, VFS proxy `lseek`/`fstat`, `mmap`/`munmap`/`mprotect` (anonymous and file-backed `MAP_PRIVATE`), frame-based signals with `SA_SIGINFO`, `nanosleep`/`clock_nanosleep` with `rem`, descriptor `fcntl`/`FD_CLOEXEC`, console `ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`, a Linux-compatible initial stack with an ELF auxv, errno-returning `read`/`write`/`close`/`exit_group`/`fstatat`/`set_tid_address`/`dup3`/`pipe2`, the `dup`/`faccessat`/`tkill`/`futex`/`sched_*` surface musl references, the flat root as a directory descriptor with `getdents64`/`unlinkat`, `poll`/`ppoll`, `wait4`/`waitid` child-exit reporting, `clone(SIGCHLD)` as a POSIX-shaped `fork`, the identity/process-group/rlimit/`umask` calls a libc queries early, `ftruncate`/`truncate`/`fsync`/`fdatasync`/`sync` (exact BKFS resize with zero-filled growth, and the same surface through the VFS broker) plus flat-root `renameat`/`renameat2`, `fchmod`/`fchmodat`/`fchown`/`fchownat`/`utimensat` metadata calls, `statfs`/`fstatfs` capacity reporting, the `mkdirat`/`linkat`/`symlinkat`/`readlinkat`/`chdir`/`fchdir` calls that make the flat root's limits explicit (a stock musl `realpath()` now resolves absolute paths), file-backed `MAP_PRIVATE` `mmap` of BKFS/initrd files, and the small `getrusage`/`times`/`getgroups`/`sigaltstack`/`getpriority`/`setpriority`/`sched_getaffinity`/`sched_setaffinity` surface (rusage is zero, priorities are accepted but not scheduled on, affinity reports the online CPUs), per-task `TPIDR_EL0` context, real threads (`clone(CLONE_VM|CLONE_THREAD)`) with refcounted address spaces, fd tables, fs state and CSpaces, `futex` wait/wake/bitset/requeue with timeouts, priority-inheritance futexes (`LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` with the Linux owner-tid lock word), thread-group exit and `CLONE_CHILD_CLEARTID` joins, robust mutexes (owner-death list walk, `FUTEX_OWNER_DIED`, `get_robust_list`), `execve` (fresh address space/ASID, `argv`/`envp` stack, `FD_CLOEXEC`), `vfork`/`posix_spawn` (`CLONE_VM|CLONE_VFORK` with parent suspension and a retried-`clone` handoff), real process groups and sessions (`pgid`/`sid` inheritance, `setpgid`/`setsid`/`kill(-pgid)`/`kill(0)`/`kill(-1)`, group-filtered `wait4`/`waitid`), blocking pipe reads, 16-bit ASIDs detected at boot with fail-closed exhaustion (no tag is ever reissued while live), and a stock musl 1.2.5 static binary that lists the root, unlinks a file, polls a pipe, forks and reaps children, checks its identity, process group and limits, resizes and syncs a file, renames a file it chmods, runs joinable, detached, robust and `PTHREAD_PRIO_INHERIT` pthreads, and exercises `execve`/`posix_spawn`/`vfork` in QEMU; host + QEMU tests). Items 2/4/5/6 are complete (core): DTB-driven platform discovery with a hardware bring-up guide (`docs/PORTING.md`, validated on QEMU because no board was available), SMMUv3 stage-2 DMA isolation plus PAN-hardened uaccess and PAC with per-task keys and MTE detection (`docs/HARDENING.md`), the BKOS user environment and SDK (`include/bkos.h`, `docs/USERLAND.md`), and a frozen, CI-checked ABI (`include/brainix_abi.h`, `scripts/check-abi.sh`, `docs/ABI.md`) |
 
 The update previously planned for December 4–5, 2026 has been moved to January
 2027, and completing the six-stage roadmap may take until approximately
@@ -158,6 +158,32 @@ compliance, complete functionality, or comprehensive testing.
   `EAGAIN`. Real process groups and sessions, `execve`, `vfork`/`posix_spawn`,
   priority-inheritance futexes and robust mutexes complete the layer, and a
   stock musl 1.2.5 binary exercises all of them in QEMU.
+- Hardware memory protection (Roadmap 2.0 item 4, complete core): the EL0
+  virtio drivers run behind SMMUv3 stage-2 translation (linear stream table,
+  per-driver streams switched out of `BYPASS` on first bind, owner-aware DMA
+  windows, an event-queue fault path that kills and reincarnates the service);
+  the kernel enables PAN and routes every user access through
+  `copy_from_user`/`copy_to_user`, builds with `-mbranch-protection=pac-ret`
+  and swaps a per-task EL0 APIA key on exception entry/exit, and detects/reports
+  MTE through `AT_HWCAP2` without enabling tag checking. See
+  [`docs/HARDENING.md`](docs/HARDENING.md).
+- Platform discovery and porting (Roadmap 2.0 item 2, complete core): RAM banks,
+  CPU ids, the PSCI conduit, PCIe ECAM and the SMMUv3 are read from the device
+  tree, and the boot log prints the board `model`/`compatible`.
+  [`docs/PORTING.md`](docs/PORTING.md) is the bring-up guide and lists the
+  fixed RAM/UART/GICv2 assumptions that a real board must change.
+- BKOS user environment and SDK (Roadmap 2.0 item 5, complete core):
+  [`include/bkos.h`](include/bkos.h) is one umbrella header over the frozen ABI,
+  the POSIX structures, the IPC ring and the service/display protocols;
+  `user/hello.c` is a buildable example, and
+  [`docs/USERLAND.md`](docs/USERLAND.md) documents the shell, utilities,
+  services, build flags and limits.
+- Frozen, CI-checked ABI (Roadmap 2.0 item 6, complete core):
+  [`include/brainix_abi.h`](include/brainix_abi.h) is the authoritative syscall
+  and capability table at ABI v2.0.0, `scripts/check-abi.sh` verifies it against
+  the implementation headers and the pinned `scripts/abi-frozen.txt`, and
+  [`docs/ABI.md`](docs/ABI.md) records the versioning policy and release
+  process.
 - User tasks default to UID/GID `1000` and empty effective/permitted capability
   masks; forked tasks inherit credentials.
 - Kernel-backed initrd and BKFS file capabilities carry explicit read/write
@@ -290,6 +316,66 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-19 — SMMUv3, PAN, PAC/MTE, hardware porting, BKOS SDK and the frozen ABI complete Roadmap 2.0 items 2/4/5/6
+
+- **SMMUv3 stage-2 DMA isolation (item 4)**: `src/smmu.c` installs a linear
+  stream table with every STE in BYPASS, a command queue and an event queue.
+  The first time a supervised EL0 driver is granted its MMIO capability (first
+  start and every reincarnation) `smmu_bind_task_caps` resolves the BAR to its
+  PCI requester ID and switches that stream to a private stage-2 table; only
+  real PCI drivers bind (`svc_authority_t.smmu_bind`), so `compositord` and
+  `captest` never own a stream. DMA windows are owner-aware (`task_id` dedupe,
+  idempotent re-install, last-owner release), and the event queue is polled
+  from CPU0's timer path (only outside a syscall, every fourth tick) so a
+  stage-2 fault kills the offending service once and the supervisor
+  reincarnates it with the same bounded authority. The virtio drivers
+  negotiate `VIRTIO_F_ACCESS_PLATFORM`; `gpud` maps its cursor backing page
+  through the SMMU. A test-only `smmufault` syscall arms an out-of-window
+  present and the smoke test requires `BRAINIX_SMMU_FAULT_OK`.
+- **PAN (item 4)**: `-cpu max` exposed the ARMv8.1 privileged-access-never
+  class. The iovec validator now reads user memory through `copy_from_user`
+  (`iovec_validate_user`), and the PI-futex compare-and-swap runs with PAN
+  temporarily cleared (`user_cas_u32`) while `SCTLR_EL1.SPAN=0` re-arms PAN on
+  any exception entry. `-cpu max` and `-cpu cortex-a72` are both green.
+- **PAC (item 4)**: the kernel and userland build with
+  `-mbranch-protection=pac-ret`. `src/pauth.S` derives a per-boot APIA key,
+  enables `SCTLR_EL1.EnIA` and installs the same key on every CPU; userland
+  uses a per-task key (`task_t.pac_lo/pac_hi` at offsets 0/8) that
+  `SAVE_FULL_FRAME`/`RESTORE_FULL_FRAME` swap on exception entry/exit, so the
+  two privilege levels never share a key. `AT_HWCAP`/`AT_HWCAP2` report
+  `HWCAP_PACA|HWCAP_PACG`/`HWCAP2_MTE`, and the boot line prints
+  `CPU hardening: PAC=... MTE=...`. Detection accepts either
+  `ID_AA64ISAR1.APA` or `.API` (QEMU's TCG IMPDEF algorithm reports the latter).
+  The smoke test runs `-cpu max,pauth=on` and requires `PAC=on`.
+- **MTE (item 4)**: `ID_AA64PFR1_EL1.MTE` is detected, printed and advertised
+  through `AT_HWCAP2`; tag checking is deliberately not enabled and is
+  documented as deferred in `docs/HARDENING.md`.
+- **Hardware porting (item 2)**: the device-tree parser now returns the root
+  `model` and `compatible`, which the boot log prints before any other board
+  state. `docs/PORTING.md` documents the boot contract, required DTB nodes, the
+  fixed RAM base/UART/GICv2/PCIe assumptions, optional CPU features and a
+  bring-up checklist. Validated on QEMU `virt`; no physical board was available.
+- **BKOS SDK and user environment (item 5)**: `include/bkos.h` is a single
+  umbrella header over the frozen ABI, POSIX structures, the IPC ring layout
+  and the service/display protocols; `user/hello.c` is a buildable SDK example
+  (`hello from BKOS (ABI v2.0, syscalls 0..274)`), and `docs/USERLAND.md`
+  documents the shell, core utilities, services, build flags, syscall
+  conventions and current limits.
+- **Frozen ABI (item 6)**: `include/brainix_abi.h` is the authoritative
+  syscall/capability table at ABI v2.0.0, `scripts/abi-frozen.txt` pins it, and
+  `scripts/check-abi.sh` verifies that `src/syscall.h` and `user/user.h` agree
+  with the table (and that `BRAINIX_ABI_SYS_MAX` is correct). The check is
+  wired into `.github/workflows/build.yml`; `docs/ABI.md` records the
+  versioning policy, syscall ranges, return conventions and the release/tag
+  process.
+- **Validation**: `make host-test` green; `scripts/smoke.py` defaults to
+  `-cpu max,pauth=on` and now takes `--cpu`, so the same gate runs on the
+  `cortex-a72` no-PAN/no-PAC NOP path (`PAC=off`, `BRAINIX_SMMU_FAULT_OK`).
+  Three consecutive runs on `max,pauth=on` report `SMOKE_OK`,
+  `BRAINIX_GUEST_SECURITY_OK`, `BRAINIX_SMMU_FAULT_OK`, `PAC=on` and zero
+  kernel faults; `hello` prints `hello from BKOS (ABI v2.0, syscalls 0..274)`
+  in the guest shell.
 
 ### 2026-12-18 — execve, vfork/posix_spawn, PI futexes and process groups complete item 3 (Roadmap 2.0 item 3)
 
@@ -2047,11 +2133,11 @@ and QEMU smoke green at each step:
 | # | Roadmap 2.0 item | Status |
 | ---: | --- | --- |
 | 1 | Zero-Copy IPC ("transparent engine") | **Complete (core)** — capability-gated shared-buffer and ring channels, host-tested and libFuzzed; cross-service ring endpoint delegation remains deferred |
-| 2 | Real ARM64 hardware | Planned |
+| 2 | Real ARM64 hardware | **Complete (core)** — the kernel discovers its platform from the device tree (RAM banks, CPU ids, PSCI conduit, PCIe ECAM, SMMUv3) and prints the board `model`/`compatible` at boot; `docs/PORTING.md` is the bring-up guide. Validated on QEMU `virt`; no physical board was available, and the fixed RAM base, UART and GICv2 addresses are documented as the first porting tasks |
 | 3 | POSIX/musl layer | **Complete** — syscalls 89–181 cover the libc surface a stock musl 1.2.5 uses: the Linux process-entry stack (argc/argv/envp/auxv), errno-returning descriptors, VFS proxy `lseek`/`fstat`, `mmap`/`mprotect` (anonymous COW-safe and file-backed `MAP_PRIVATE`), frame-based signals with `SA_SIGINFO` and `EINTR`/`SA_RESTART`, `nanosleep`/`clock_nanosleep` with `rem`, `fcntl`/`ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`/`getdents64`/`unlinkat`/`poll`/`ppoll`, `wait4`/`waitid`, `clone(SIGCHLD)`, `clone(CLONE_VM|CLONE_THREAD)` with refcounted mm/fd-table/fs/CSpace and per-task TLS, `futex` (`WAIT`/`WAKE`/`*_BITSET`/`REQUEUE`, robust lists, `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`), `execve` with `argv`/`envp` and `FD_CLOEXEC`, `vfork`/`posix_spawn` (`CLONE_VFORK` with parent suspension), real process groups and sessions, blocking pipe reads, `ftruncate`/`fsync`/`renameat`/`fchmod`/`fchown`/`utimensat`/`statfs`, the flat root's namespace limits, `getrusage`/`times`/`getgroups`/`sigaltstack`/priorities/affinity, and 16-bit ASIDs with fail-closed allocation. Validated by the guest `[posix]` suites, host tests and a stock musl 1.2.5 static binary (`exec=1 spawn=1 vfork=1 pi=1 pthread=1 robust=1`) in QEMU; `make smoke` is green with `BRAINIX_GUEST_SECURITY_OK` |
-| 4 | Hardware memory protection (SMMU, PAC, MTE) | Planned |
-| 5 | User environment / BKOS | Planned |
-| 6 | ABI stabilization and process | Planned |
+| 4 | Hardware memory protection (SMMU, PAC, MTE) | **Complete (core)** — SMMUv3 stage-2 DMA isolation for the EL0 drivers (linear stream table, per-driver streams switched out of BYPASS on first bind, owner-aware DMA windows, event-queue faults kill and reincarnate the service, `VIRTIO_F_ACCESS_PLATFORM`); PAN-hardened user copies and futex atomics (the `-cpu max` fault class); PAC with `-mbranch-protection=pac-ret`, a per-boot kernel APIA key shared by all CPUs, a per-task EL0 key swapped on exception entry/exit, and `AT_HWCAP`/`AT_HWCAP2` reporting; MTE detected and reported with tag checking deliberately deferred. Validated by `make smoke` on `-cpu max,pauth=on` (`PAC=on`, `BRAINIX_GUEST_SECURITY_OK`) plus the cortex-a72 no-PAN/no-PAC NOP path and the `smmufault` injection (`BRAINIX_SMMU_FAULT_OK`); see `docs/HARDENING.md` |
+| 5 | User environment / BKOS | **Complete (core)** — the BKOS shell and core utilities, the EL0 service set (console, VFS, network/block/input/GPU drivers, compositor, reincarnation supervisor), a single SDK umbrella header (`include/bkos.h`) over the frozen ABI, POSIX structures and service/display protocols, a buildable `hello` example, and `docs/USERLAND.md`. Dynamic linking, a package manager and a full namespace remain deferred |
+| 6 | ABI stabilization and process | **Complete (core)** — the frozen syscall/capability contract (`include/brainix_abi.h`, ABI v2.0.0), the `scripts/abi-frozen.txt` snapshot, `scripts/check-abi.sh` as a CI gate (also wired into `.github/workflows/build.yml`), and `docs/ABI.md` with the versioning policy, syscall ranges, return conventions and release/tag process. Struct-layout changes are reviewed manually and by the host tests |
 
 Scope and target windows will be revised if implementation or validation takes
 longer than estimated.
@@ -2069,13 +2155,15 @@ replacement for XNU, Linux, or another production kernel.
 ## Project layout
 
 ```text
-.github/workflows/  GitHub Actions workflow
+.github/workflows/  GitHub Actions workflow (build, host-test, smoke, ABI check)
+docs/               Audits plus PORTING.md, HARDENING.md, USERLAND.md and ABI.md
+include/            Shared user/kernel headers, including the frozen brainix_abi.h
 initrd/             User programs packaged into the initial ramdisk
 media/              Files used to generate the media image
-scripts/            Build helpers and QEMU smoke-test scripts
+scripts/            Build helpers, the smoke test and check-abi.sh
 src/                Kernel C and ARM64 assembly sources
 tests/              Host-side regression tests
-user/               User programs, runtime, and linker script
+user/               User programs, runtime, SDK example, and linker script
 linker.ld           Kernel linker script
 Makefile            Build, run, test, and clean targets
 ```

@@ -19,6 +19,7 @@
 #include "blk.h"
 #include "input.h"
 #include "gpu.h"
+#include "smmu.h"
 
 static spinlock_t g_service_lock = SPINLOCK_INIT;
 
@@ -53,6 +54,7 @@ void svc_inst_init(svc_inst_t *s, const svc_authority_t *auth,
         s->authority.ipc[i].rights = 0;
         s->authority.ipc[i].fd = -1;
     }
+    s->authority.smmu_bind = 0;
     if (auth) {
         s->authority.cap_count = auth->cap_count;
         for (int i = 0; i < SVC_CAP_TEMPLATE_MAX; i++) {
@@ -68,6 +70,7 @@ void svc_inst_init(svc_inst_t *s, const svc_authority_t *auth,
             s->authority.ipc[i].rights = auth->ipc[i].rights;
             s->authority.ipc[i].fd = auth->ipc[i].fd;
         }
+        s->authority.smmu_bind = auth->smmu_bind;
     }
 }
 
@@ -288,6 +291,7 @@ void service_on_task_exit(struct task *task, uint64_t exit_code) {
             }
             if (name_eq(g_services[i].name, "gpud")) {
                 gpu_ring_clear();
+                gpu_set_driver_task(0);
             }
             int pending = svc_inst_on_exit(&g_services[i].inst, task->id,
                                            task->cspace);
@@ -357,6 +361,10 @@ void service_poll(void) {
             svc->inst.state = SVC_STOPPED;
             continue;
         }
+        // A device driver is bound to the same SMMU streams on every
+        // reincarnation, with exactly the same DMA windows as the template.
+        if (auth->smmu_bind)
+            (void)smmu_bind_task_caps(t, auth->caps, auth->cap_count);
         int ok = 1;
         for (int k = 0; k < auth->ipc_count && ok; k++) {
             int idx = svc->cur_ipc_idx[k];

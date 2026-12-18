@@ -81,6 +81,9 @@ typedef struct {
 #define C_Q_DEVICE   0x30
 
 #define VIRTIO_F_VERSION_1 (1ull << 32)
+// The device is behind an SMMU: it must be told the driver uses IOVAs. The
+// stage-2 tables are identity IPA==PA, so the existing PA-based rings work.
+#define VIRTIO_F_ACCESS_PLATFORM (1ull << 33)
 
 // DMA region layout (both devices' queues + event buffers, page-aligned).
 #define DMA0_DESC_OFF   0x0000
@@ -657,7 +660,8 @@ int main(int argc, char **argv) {
         if (!(dev_feat & VIRTIO_F_VERSION_1)) {
             dlog("[inputd] VERSION_1 not offered\n"); return 1;
         }
-        uint64_t accept = VIRTIO_F_VERSION_1 & dev_feat;
+        uint64_t accept = (VIRTIO_F_VERSION_1 |
+                           VIRTIO_F_ACCESS_PLATFORM) & dev_feat;
         io_write32(&io[i], 0x08, 0);
         io_write32(&io[i], 0x0c, (uint32_t)accept);
         io_write32(&io[i], 0x08, 1);

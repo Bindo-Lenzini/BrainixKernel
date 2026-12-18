@@ -31,6 +31,7 @@
 #include "blk.h"
 #include "input.h"
 #include "gpu.h"
+#include "smmu.h"
 #include "rtc.h"
 #include "random.h"
 #include "spinlock.h"
@@ -639,9 +640,35 @@ static uint64_t iovec_error(uint64_t ret) {
                                                     : POSIX_EIO);
 }
 
+// Validate the iovec array through copy_from_user, never by dereferencing the
+// user pointer directly: with PAN enabled (ARMv8.1+), an EL1 load from a
+// user-accessible page faults unless uaccess has disabled PAN, and the
+// generic posix_iovec_validate() helper reads iov[i] directly.
+static int iovec_validate_user(const posix_iovec_t *user_iov, int iovcnt,
+                               size_t *total) {
+    if (!total) return -POSIX_EINVAL;
+    if (iovcnt < 0 || iovcnt > POSIX_IOV_MAX) return -POSIX_EINVAL;
+    if (iovcnt == 0) {
+        *total = 0;
+        return 0;
+    }
+    if (!user_iov) return -POSIX_EFAULT;
+    size_t sum = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        posix_iovec_t seg;
+        int err = iovec_fetch(user_iov, i, &seg);
+        if (err != 0) return err;
+        if ((uint64_t)seg.iov_len > (uint64_t)INT64_MAX - sum)
+            return -POSIX_EOVERFLOW;
+        sum += seg.iov_len;
+    }
+    *total = sum;
+    return 0;
+}
+
 static uint64_t sys_readv(int fd, const posix_iovec_t *user_iov, int iovcnt) {
     size_t total = 0;
-    int valid = posix_iovec_validate(user_iov, iovcnt, &total);
+    int valid = iovec_validate_user(user_iov, iovcnt, &total);
     if (valid < 0) return syscall_errno(-valid);
     if (!fd_io_valid(fd)) return syscall_errno(POSIX_EBADF);
     task_fd_t *df = fd_used(fd);
@@ -669,7 +696,7 @@ static uint64_t sys_readv(int fd, const posix_iovec_t *user_iov, int iovcnt) {
 
 static uint64_t sys_writev(int fd, const posix_iovec_t *user_iov, int iovcnt) {
     size_t total = 0;
-    int valid = posix_iovec_validate(user_iov, iovcnt, &total);
+    int valid = iovec_validate_user(user_iov, iovcnt, &total);
     if (valid < 0) return syscall_errno(-valid);
     if (!fd_io_valid(fd)) return syscall_errno(POSIX_EBADF);
 
@@ -4110,6 +4137,19 @@ static int futex_prepare_write(task_t *cur, uint64_t addr) {
 // a robust owner's death. LOCK_PI returns 0 after acquiring (keeping
 // OWNER_DIED, which musl's follow-up trylock reports as EOWNERDEAD); the
 // requeue-PI pair's waiter-moving semantics are still ENOSYS.
+// Atomic compare-and-swap on a user word. The kernel's LL/SC sequence runs at
+// EL1, and with PAN enabled (ARMv8.1+) an EL1 load/store from a user-accessible
+// page faults unless PAN is cleared. SCTLR_EL1.SPAN=0 makes any exception
+// entry set PAN again, so a preemption inside this window cannot leak an
+// unprivileged access into the interrupted task.
+static int user_cas_u32(uint32_t *uaddr, uint32_t *expected, uint32_t desired) {
+    mmu_pan_off();
+    int ok = __atomic_compare_exchange_n(uaddr, expected, desired, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    mmu_pan_on();
+    return ok;
+}
+
 static int futex_pi_acquire(uint32_t *uaddr, uint32_t tid, int try_only) {
     for (int attempt = 0; attempt < 16; attempt++) {
         uint32_t word = 0;
@@ -4122,19 +4162,15 @@ static int futex_pi_acquire(uint32_t *uaddr, uint32_t tid, int try_only) {
             // FUTEX_WAITERS; the bit only describes contention, not ownership.
             uint32_t new_word = tid | (word & POSIX_FUTEX_OWNER_DIED);
             uint32_t expected = word;
-            if (__atomic_compare_exchange_n(uaddr, &expected, new_word, 0,
-                                            __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE))
+            if (user_cas_u32(uaddr, &expected, new_word))
                 return 0;
             continue;
         }
         if (try_only) return -POSIX_EBUSY;
         // Contended: publish the waiters bit, then let the caller block.
         uint32_t expected = word;
-        (void)__atomic_compare_exchange_n(uaddr, &expected,
-                                          word | POSIX_FUTEX_WAITERS, 0,
-                                          __ATOMIC_ACQ_REL,
-                                          __ATOMIC_ACQUIRE);
+        (void)user_cas_u32(uaddr, &expected,
+                           word | POSIX_FUTEX_WAITERS);
         break;
     }
     // Publish the waiters bit one last time so an owner that is about to
@@ -4144,10 +4180,8 @@ static int futex_pi_acquire(uint32_t *uaddr, uint32_t tid, int try_only) {
     if (copy_from_user(&final_word, uaddr, sizeof(final_word)) == 0 &&
         (final_word & POSIX_FUTEX_TID_MASK)) {
         uint32_t expected = final_word;
-        (void)__atomic_compare_exchange_n(uaddr, &expected,
-                                          final_word | POSIX_FUTEX_WAITERS,
-                                          0, __ATOMIC_ACQ_REL,
-                                          __ATOMIC_ACQUIRE);
+        (void)user_cas_u32(uaddr, &expected,
+                           final_word | POSIX_FUTEX_WAITERS);
     }
     return 1;
 }
@@ -4166,9 +4200,7 @@ static uint64_t futex_pi_unlock(task_t *cur, uint32_t *uaddr) {
             return syscall_errno(POSIX_EPERM);
         uint32_t new_word = word & POSIX_FUTEX_WAITERS;
         uint32_t expected = word;
-        if (!__atomic_compare_exchange_n(uaddr, &expected, new_word, 0,
-                                         __ATOMIC_ACQ_REL,
-                                         __ATOMIC_ACQUIRE))
+        if (!user_cas_u32(uaddr, &expected, new_word))
             continue;
         // Wake unconditionally: sched_futex_wake() also bumps the wake
         // generation, which is what makes a locker that lost a CAS race and
@@ -5685,6 +5717,30 @@ static uint64_t sys_gpu_ring_register(uint64_t ring_pa) {
     if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
     if (!ring_pa || (ring_pa & 0xFFF)) return (uint64_t)-1;
     gpu_ring_register(ring_pa);
+    gpu_set_driver_task(cur);
+    // The cursor bitmap is a kernel buffer gpud attaches as a virtio-gpu
+    // resource backing; give the device a stage-2 window for it.
+    gpu_map_cursor_smmu(cur);
+    return 0;
+}
+
+// True when [pa, pa+len) lies inside a live CAP_TYPE_SBUF the caller owns with
+// at least `need` rights. Used by SYS_GPU_PRESENT to prove that a compositor's
+// WSI image is its own buffer before the kernel maps those pages into the GPU
+// device's SMMU stream.
+static int sbuf_cap_covers(cspace_t *cs, uint64_t pa, uint64_t len,
+                           uint32_t need) {
+    if (!cs || !pa || !len) return 0;
+    for (uint32_t i = 0; i < CSPACE_SIZE; i++) {
+        cap_t c;
+        if (cap_lookup(cs, i, &c) != 0) continue;
+        if (c.type != CAP_TYPE_SBUF) continue;
+        if ((c.rights & need) != need) continue;
+        if (pa < c.object_ptr) continue;
+        uint64_t off = pa - c.object_ptr;
+        if (off > c.range_len) continue;
+        if (len <= c.range_len - off) return 1;
+    }
     return 0;
 }
 
@@ -5708,6 +5764,18 @@ static uint64_t sys_gpu_present(uint64_t user_buf, uint64_t len) {
     if (x + dw > (int)req.w) dw = (int)req.w - x;
     if (y + dh > (int)req.h) dh = (int)req.h - y;
     if (dw <= 0 || dh <= 0) return 0;
+    // The scanout image must be the caller's own zero-copy buffer. Validate it
+    // against the caller's CAP_TYPE_SBUF before the GPU device is allowed to
+    // DMA-read it: without this a compositor could name any physical address
+    // and have gpud attach it as virtio-gpu backing.
+    uint64_t img_bytes = (uint64_t)req.h * (uint64_t)req.stride;
+    if (!sbuf_cap_covers(cur->cspace, req.fb_pa, img_bytes,
+                         CAP_RIGHT_READ))
+        return (uint64_t)-1;
+    // Map the image into the GPU device's stage-2 window. gpud's stream is
+    // bound; compositord owns no stream, so the GPU driver task is the target.
+    task_t *gd = gpu_driver_task();
+    if (gd) (void)smmu_dma_add(gd, req.fb_pa, img_bytes);
     if (!gpu_present_fb(req.fb_pa, req.w, req.h, req.stride,
                         req.resource_id, x, y, dw, dh))
         return 0;
@@ -5852,6 +5920,34 @@ static uint64_t sys_drv_crash_poll(void) {
     if (service_gen_for_name("gpud") > g_drvcrash_gen[3] && gpu_ready())
         g_drvcrash_done |= 8u;
     return g_drvcrash_done;
+}
+
+// ---------------------------------------------------------------------------
+// SMMU hardware fault-injection gate. The kernel queues a KMS present whose
+// backing PA is deliberately outside the GPU stream's stage-2 windows; gpud
+// programs the device with it, the SMMU rejects the transfer, and the fault
+// path kills/reincarnates gpud. A pass requires BOTH an advanced gpud
+// generation and a non-zero SMMU fault counter, so a driver that merely
+// crashed for another reason cannot satisfy it.
+// ---------------------------------------------------------------------------
+static uint64_t g_smmu_fault_gen;
+static int      g_smmu_fault_before;
+
+static uint64_t sys_smmu_fault_arm(void) {
+    if (!smmu_present() || !gpu_ready()) return (uint64_t)-19;  // -ENODEV
+    uint64_t gen = service_gen_for_name("gpud");
+    if (gen == 0) return (uint64_t)-19;
+    g_smmu_fault_gen = gen;
+    g_smmu_fault_before = smmu_fault_count();
+    if (!gpu_smmu_fault_test()) return (uint64_t)-16;           // -EBUSY
+    return 0;
+}
+
+static uint64_t sys_smmu_fault_poll(void) {
+    if (service_gen_for_name("gpud") > g_smmu_fault_gen &&
+        gpu_ready() && smmu_fault_count() > g_smmu_fault_before)
+        return 1;
+    return 0;
 }
 
 // Suspend a vfork parent inside clone(): block until the child execs or exits
@@ -6024,6 +6120,8 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_GPU_FB_MAP) ret = sys_gpu_fb_map(a0, a1);
     if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
+    if (nr == SYS_SMMU_FAULT_ARM) ret = sys_smmu_fault_arm();
+    if (nr == SYS_SMMU_FAULT_POLL) ret = sys_smmu_fault_poll();
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);
     if (nr == SYS_IPC_RING_CREATE)
         ret = sys_ipc_ring_create(a0, a1, (uint32_t *)a2);

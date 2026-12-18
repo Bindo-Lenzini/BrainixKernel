@@ -267,6 +267,7 @@ typedef struct {
 #define POSIX_AT_CLKTCK    17
 #define POSIX_AT_SECURE    23
 #define POSIX_AT_RANDOM    25
+#define POSIX_AT_HWCAP2    26
 #define POSIX_AT_EXECFN    31
 
 typedef struct {

@@ -6,6 +6,8 @@
 #include "virtio.h"
 #include "gpud_proto.h"
 
+struct task;
+
 #define VIRTIO_GPU_CTRL_HDR_SIZE 24u
 
 static inline int virtio_gpu_completion_valid(uint16_t last_used,
@@ -77,12 +79,25 @@ int  gpu_cursor_hide(void);
 // live ring is attached (gpu_flush/gpu_flush_rect are no-ops until then). The
 // framebuffer stays kernel-owned; only the ring swaps on reincarnation.
 void     gpu_ring_register(uint64_t ring_pa);
+// Map the kernel-owned hardware-cursor bitmap into `t`'s device stream.
+void     gpu_map_cursor_smmu(struct task *t);
 void     gpu_ring_clear(void);
 int      gpu_ready(void);
+// The task that currently owns the registered flush ring (gpud). The SMMU
+// present path maps a compositor WSI image into this task's device stream.
+struct task *gpu_driver_task(void);
+void     gpu_set_driver_task(struct task *t);
 
 // Supervisor crash test: arm gpud to self-fault on its next loop iteration
 // (crash_req=1 on the registered ring). Returns 1 if armed, 0 if no ring.
 int      gpud_crash_test(void);
+
+// SMMU fault-injection test: queue a KMS present whose backing address is
+// outside every stage-2 window the GPU stream owns. gpud programs the device
+// with it, the device's DMA is rejected by the SMMU, and the fault path kills
+// and reincarnates gpud. Returns 1 if the request was queued, 0 if the ring is
+// missing/busy. Test-only, like gpud_crash_test.
+int      gpu_smmu_fault_test(void);
 
 // The write-once gpud device control block (BAR physical base + virtio region
 // offsets + kernel-owned framebuffer PA/geometry), filled by gpu_init and

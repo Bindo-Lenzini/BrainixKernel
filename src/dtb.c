@@ -125,6 +125,142 @@ static int fdt_string_is(const uint8_t *value, uint32_t length,
     return i + 1 == length && value[i] == 0;
 }
 
+int dtb_get_smmu(smmu_info_t *out) {
+    if (!out) return 0;
+    out->base = 0;
+    out->size = 0;
+    out->irq_count = 0;
+
+    fdt_view_t view;
+    if (!fdt_view_init(&view)) return 0;
+
+    uint32_t offset = 0;
+    int depth = -1;
+    int smmu_depth = -1;
+    int is_smmu = 0;
+    uint64_t reg_base = 0, reg_size = 0;
+
+    while (offset <= view.structure_size &&
+           view.structure_size - offset >= 4) {
+        uint32_t token = be32(view.structure + offset);
+        offset += 4;
+
+        if (token == FDT_BEGIN_NODE) {
+            const char *name;
+            if (!fdt_node_name(&view, &offset, &name)) return 0;
+            depth++;
+            if (depth == 1 && name_is(name, "smmuv3")) smmu_depth = depth;
+            is_smmu = 0;
+            reg_base = 0;
+            reg_size = 0;
+        } else if (token == FDT_END_NODE) {
+            if (depth == smmu_depth) {
+                if (is_smmu && reg_base && reg_size) {
+                    out->base = reg_base;
+                    out->size = reg_size;
+                    return 1;
+                }
+                smmu_depth = -1;
+            }
+            if (depth < 0) return 0;
+            depth--;
+        } else if (token == FDT_PROP) {
+            if (view.structure_size - offset < 8) return 0;
+            uint32_t length = be32(view.structure + offset);
+            uint32_t name_offset = be32(view.structure + offset + 4);
+            offset += 8;
+            uint32_t value_offset = offset;
+            if (!fdt_advance_value(&view, &offset, length)) return 0;
+
+            const char *name = fdt_property_name(&view, name_offset);
+            if (!name) return 0;
+            const uint8_t *value = view.structure + value_offset;
+
+            if (depth == smmu_depth && str_eq(name, "compatible")) {
+                if (compat_contains(value, length, "arm,smmu-v3"))
+                    is_smmu = 1;
+            } else if (depth == smmu_depth && str_eq(name, "reg") &&
+                       length >= 16) {
+                reg_base = be64(value);
+                reg_size = be64(value + 8);
+            } else if (depth == smmu_depth && str_eq(name, "interrupts")) {
+                uint32_t n = length / 12;
+                for (uint32_t i = 0; i < n && i < 4; i++) {
+                    out->irq[out->irq_count++] = be32(value + i * 12 + 4);
+                }
+            }
+        } else if (token == FDT_NOP) {
+        } else if (token == FDT_END) {
+            break;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Copy a root-node string property (`model`, `compatible`) into `out`.
+// Only the first NUL-terminated string of a `compatible` list is returned.
+// Returns 1 when the property exists and fits, 0 otherwise.
+static int dtb_copy_root_string(const char *prop, char *out, uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+
+    fdt_view_t view;
+    if (!fdt_view_init(&view)) return 0;
+
+    uint32_t offset = 0;
+    int depth = -1;
+    while (offset <= view.structure_size &&
+           view.structure_size - offset >= 4) {
+        uint32_t token = be32(view.structure + offset);
+        offset += 4;
+
+        if (token == FDT_BEGIN_NODE) {
+            const char *name;
+            if (!fdt_node_name(&view, &offset, &name)) return 0;
+            depth++;
+        } else if (token == FDT_END_NODE) {
+            if (depth < 0) return 0;
+            depth--;
+        } else if (token == FDT_PROP) {
+            if (view.structure_size - offset < 8) return 0;
+            uint32_t length = be32(view.structure + offset);
+            uint32_t name_offset = be32(view.structure + offset + 4);
+            offset += 8;
+            uint32_t value_offset = offset;
+            if (!fdt_advance_value(&view, &offset, length)) return 0;
+            if (depth != 0) continue;
+
+            const char *name = fdt_property_name(&view, name_offset);
+            if (!name) return 0;
+            if (!str_eq(name, prop)) continue;
+
+            const char *value = (const char *)(view.structure + value_offset);
+            uint32_t n = 0;
+            while (n < length && value[n]) n++;
+            if (n >= cap) return 0;
+            for (uint32_t i = 0; i < n; i++) out[i] = value[i];
+            out[n] = '\0';
+            return 1;
+        } else if (token == FDT_NOP) {
+        } else if (token == FDT_END) {
+            break;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+int dtb_get_model(char *out, uint32_t cap) {
+    return dtb_copy_root_string("model", out, cap);
+}
+
+int dtb_get_compatible(char *out, uint32_t cap) {
+    return dtb_copy_root_string("compatible", out, cap);
+}
+
 int dtb_get_psci_method(dtb_psci_method_t *out) {
     if (!out) return 0;
     *out = DTB_PSCI_NONE;

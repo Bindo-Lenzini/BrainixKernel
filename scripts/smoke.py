@@ -77,6 +77,13 @@ GPUD_FLUSH_FAIL = b"BRAINIX_GPUD_FLUSH_FAIL"
 DRV_CRASH_OK = b"BRAINIX_DRV_CRASH_OK"
 DRV_CRASH_FAIL = b"BRAINIX_DRV_CRASH_FAIL"
 
+# SMMU hardware fault gate (smmufault task): queue a KMS present whose backing
+# PA is outside the GPU stream's stage-2 windows, then require a real SMMU event
+# (fault counter advanced) and a reincarnated gpud. Proves device DMA cannot
+# escape the capability-bounded window even when the driver asks it to.
+SMMU_FAULT_OK = b"BRAINIX_SMMU_FAULT_OK"
+SMMU_FAULT_FAIL = b"BRAINIX_SMMU_FAULT_FAIL"
+
 # Human-readable marker names, used for SMOKE_DIAGNOSTIC on a timeout. The
 # "guest_fail" / "selftest_start" entries are only reported as *missing* when
 # they genuinely never appeared; they are never expected to co-occur.
@@ -97,6 +104,7 @@ MARKERS = [
     ("gpud_flush", GPUD_FLUSH_OK),
     ("guest_ok", GUEST_SECURITY_OK),
     ("drv_crash", DRV_CRASH_OK),
+    ("smmu_fault", SMMU_FAULT_OK),
 ]
 
 
@@ -125,18 +133,19 @@ def run_smoke(args, log_path, serial_socket_path):
     command = [
         args.qemu,
         "-M", "virt,gic-version=2",
-        "-cpu", "cortex-a72",
+        "-cpu", args.cpu,
         "-smp", "4",
         # Keep the headless CI guest lightweight; the graphical VM uses 2 GiB.
         "-m", "512M",
-        "-device", "virtio-gpu-pci",
-        "-device", "virtio-keyboard-pci",
-        "-device", "virtio-tablet-pci",
+        "-device", "arm-smmuv3,primary-bus=pcie.0,stage=2,smmu_per_bus=off",
+        "-device", "virtio-gpu-pci,iommu_platform=on",
+        "-device", "virtio-keyboard-pci,iommu_platform=on",
+        "-device", "virtio-tablet-pci,iommu_platform=on",
         "-drive",
         "id=disk0,file={},format=raw,if=none,snapshot=on".format(args.disk.resolve()),
-        "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
+        "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on,iommu_platform=on",
         "-netdev", "user,id=net0",
-        "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
+        "-device", "virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on",
         "-serial", "unix:{},server=on,wait=on".format(serial_socket_path),
         "-monitor", "none",
         "-display", "none",
@@ -193,6 +202,7 @@ def run_smoke(args, log_path, serial_socket_path):
         guest_test_sent = False
         smpstress_sent = False
         drvcrash_sent = False
+        smmufault_sent = False
         while time.monotonic() < deadline:
             try:
                 chunk = serial.recv(4096)
@@ -246,6 +256,10 @@ def run_smoke(args, log_path, serial_socket_path):
                 print("SMOKE_FAIL: DRV_CRASH_TEST_FAILED", file=sys.stderr)
                 return 16
 
+            if SMMU_FAULT_FAIL in log_data:
+                print("SMOKE_FAIL: SMMU_FAULT_TEST_FAILED", file=sys.stderr)
+                return 17
+
             if SMP_STRESS_FAIL in log_data:
                 print("SMOKE_FAIL: SMP_STRESS_FAILED (no task ran on an AP)",
                       file=sys.stderr)
@@ -274,6 +288,18 @@ def run_smoke(args, log_path, serial_socket_path):
                     return 4
                 drvcrash_sent = True
 
+            # Hardware SMMU gate runs after drvcrash has reincarnated every
+            # driver (so gpud is back with a fresh ring and a re-bound stream).
+            if drvcrash_sent and DRV_CRASH_OK in log_data \
+                    and not smmufault_sent:
+                try:
+                    serial.sendall(b"smmufault\n")
+                except OSError as error:
+                    print("SMOKE_FAIL: SMMU_FAULT_INPUT_FAILED: {}".format(error),
+                          file=sys.stderr)
+                    return 4
+                smmufault_sent = True
+
             # EL0 driver pilot: the first uartd instance must have run and
             # faulted (proving kernel isolation) and the supervisor must have
             # restarted it (proving reincarnation with bounded authority). The
@@ -295,13 +321,14 @@ def run_smoke(args, log_path, serial_socket_path):
                     INPUTD_RUNNING in log_data and
                     GPUD_RUNNING in log_data and
                     GPUD_FLUSH_OK in log_data and
-                    drvcrash_sent and DRV_CRASH_OK in log_data):
+                    drvcrash_sent and DRV_CRASH_OK in log_data and
+                    smmufault_sent and SMMU_FAULT_OK in log_data):
                 if process.poll() is not None:
                     print("SMOKE_FAIL: QEMU_EXITED_AFTER_SMP_STRESS (exit={})".format(
                         process.returncode
                     ))
                     return 7
-                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel; EL0 virtio-gpu driver (gpud) running and flushing the framebuffer through the shared ring; all four EL0 drivers (netd/blkd/inputd/gpud) independently fault-isolated and reincarnated with the same bounded authority (drvcrash)")
+                print("SMOKE_OK: boot, VFS proxy I/O and capability transfer, least-authority console IPC, endpoint rights and delegation, kernel selftests, credentials, user access and COW passed; SMP AP task execution confirmed; CSpace/revocation model validated at runtime (captest); EL0 driver pilot (uartd) fault-isolated and reincarnated with bounded MMIO authority; EL0 virtio-net driver (netd) running and network up through the shared ring; EL0 virtio-blk driver (blkd) running and BKFS mounted through the shared ring; EL0 virtio-input driver (inputd) running and the GUI draining its event channel; EL0 virtio-gpu driver (gpud) running and flushing the framebuffer through the shared ring; all four EL0 drivers (netd/blkd/inputd/gpud) independently fault-isolated and reincarnated with the same bounded authority (drvcrash); SMMUv3 stage-2 DMA isolation active and an out-of-window GPU DMA fault killed/reincarnated the guilty driver (smmufault)")
                 return 0
 
             if process.poll() is not None:
@@ -367,6 +394,10 @@ def run_smoke(args, log_path, serial_socket_path):
             result = "GPU_FLUSH_INCOMPLETE"
         elif DRV_CRASH_OK not in log_data:
             result = "DRV_CRASH_INCOMPLETE"
+        elif not smmufault_sent:
+            result = "SMMU_FAULT_NOT_STARTED"
+        elif SMMU_FAULT_OK not in log_data:
+            result = "SMMU_FAULT_INCOMPLETE"
         else:
             result = "QEMU_DID_NOT_REMAIN_RUNNING"
         print_diagnostic(log_data)
@@ -393,6 +424,10 @@ def main():
     parser.add_argument("--disk", required=True, type=Path)
     parser.add_argument("--serial-log", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=120.0)
+    # The CI configuration. Override with e.g. --cpu cortex-a72 to check the
+    # no-PAN/no-PAC path (the paciasp/autiasp instructions are hints and run as
+    # NOPs on pre-v8.3 CPUs).
+    parser.add_argument("--cpu", default="max,pauth=on")
     args = parser.parse_args()
 
     if not args.kernel.is_file():

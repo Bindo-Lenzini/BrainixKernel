@@ -225,6 +225,10 @@
 #define SYS_DRV_CRASH_ARM     77
 #define SYS_DRV_CRASH_POLL    78
 #define SYS_CAP_PA            79
+// Hardware SMMU stage-2 fault-injection gate (test-only): arm a KMS present
+// with an out-of-window PA, then poll for a real SMMU fault + gpud restart.
+#define SYS_SMMU_FAULT_ARM    182
+#define SYS_SMMU_FAULT_POLL   183
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

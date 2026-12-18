@@ -36,6 +36,10 @@
 .extern exception_sync_handler
 .extern irq_handler
 .extern mmu_init
+.extern pac_init_boot
+.extern pac_init_secondary
+.extern g_pac_enabled
+.extern g_pac_kernel_key
 
 // UART через low VA. Работает ТОЛЬКО пока TTBR0 = boot_l0.
 .macro PUTC ch
@@ -85,6 +89,23 @@
     // survive migration between CPUs and any preemption.
     mrs x0, tpidr_el0
     str x0,       [sp, #0x118]
+    // Coming from EL0? The task key is installed while user code runs; switch
+    // to the shared kernel key before any kernel C function signs a frame.
+    // SPSR_EL1.M == 0 is EL0t; nested EL1 exceptions already hold the kernel
+    // key. x0-x2 are saved above and reloaded by RESTORE_FULL_FRAME.
+    ldr x0, [sp, #0x108]
+    and x0, x0, #0xF
+    cbnz x0, 8f
+    adrp x0, g_pac_enabled
+    ldr  w0, [x0, :lo12:g_pac_enabled]
+    cbz  w0, 8f
+    adrp x0, g_pac_kernel_key
+    add  x0, x0, :lo12:g_pac_kernel_key
+    ldp  x1, x2, [x0]
+    msr  s3_0_c2_c1_0, x1
+    msr  s3_0_c2_c1_1, x2
+    isb
+8:
 .endm
 
 .macro RESTORE_FULL_FRAME
@@ -95,6 +116,24 @@
     ldp x0, x1,   [sp, #0x100]
     msr elr_el1, x0
     msr spsr_el1, x1
+    // Returning to EL0? Install the task's APIA key. A kernel return keeps the
+    // shared kernel key that SAVE_FULL_FRAME put in place on the way in. The
+    // user frame was signed with this key while it ran, so it must be live
+    // again before `eret`. x0-x3 are reloaded from the frame below.
+    and x0, x1, #0xF
+    cbnz x0, 9f
+    adrp x0, g_pac_enabled
+    ldr  w0, [x0, :lo12:g_pac_enabled]
+    cbz  w0, 9f
+    mrs  x0, tpidr_el1
+    ldr  x0, [x0, #24]          // cpu_local_t.current
+    cbz  x0, 9f
+    ldr  x2, [x0, #0]           // task->pac_lo
+    ldr  x3, [x0, #8]           // task->pac_hi
+    msr  s3_0_c2_c1_0, x2
+    msr  s3_0_c2_c1_1, x3
+    isb
+9:
     ldr x30,      [sp, #0xF0]
     ldp x28, x29, [sp, #0xE0]
     ldp x26, x27, [sp, #0xD0]
@@ -177,6 +216,8 @@ smp_secondary_entry:
     add  x1, x1, #1, lsl #12
     ldr  x2, =0xFFFF000000000000
     add  sp, x1, x2
+
+    bl   pac_init_secondary
 
     mov  x0, x19
     ldr  x1, =smp_secondary_main
@@ -296,6 +337,10 @@ high_entry:
     // После этой точки TTBR0 = l0_empty. Low VA MMIO недоступен.
     // SP уже high VA — все push/pop работают через TTBR1.
 
+    // Enable pointer authentication (FEAT_PAuth) before kernel_main runs, so
+    // every C frame on the boot stack is signed and authenticated with the
+    // same key. x19 (the DTB pointer) is preserved by pac_init_boot.
+    bl  pac_init_boot
 
     mov x0, x19
     ldr x1, =kernel_main

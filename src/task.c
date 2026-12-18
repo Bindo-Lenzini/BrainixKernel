@@ -18,7 +18,9 @@
 #include "sbuf.h"
 #include "ipc_ring.h"
 #include "dev.h"
+#include "smmu.h"
 #include "random.h"
+#include "pac.h"
 #include <posix_abi.h>
 
 #define FRAME_SIZE 0x120
@@ -67,6 +69,11 @@ static task_t *alloc_task(const char *name,
     task_t *t = (task_t *)kmalloc(sizeof(task_t));
     if (!t) return 0;
     for (uint64_t i = 0; i < sizeof(task_t); i++) ((uint8_t *)t)[i] = 0;
+
+    // Every task gets its own EL0 pointer-authentication key. The kernel key
+    // (src/pac.S) is only installed while executing at EL1.
+    t->pac_lo = random_u64();
+    t->pac_hi = random_u64();
 
     t->cred = cred_alloc_unprivileged();
     if (!t->cred) { kfree(t); return 0; }
@@ -368,12 +375,19 @@ void task_destroy(task_t *t) {
         // Tear down any shared zero-copy buffers this task owns (unmap its
         // mappings and drop refs), so no mapped buffer outlives its owner.
         sbuf_purge_cspace(cs);
+        // Drop any SMMU stage-2 mappings this CSpace registered.
+        smmu_dma_release_task(t);
         // If this task was a registered device driver, clear its IRQ handler so
         // the kernel never delivers an interrupt to a dying task.
         dev_irq_unregister_uart(t);
         cspace_destroy(cs);
         kfree(cs);
     }
+
+    // Return this task's SMMU streams to BYPASS and drop their stage-2
+    // mappings. A restarted driver re-binds the same streams from its
+    // immutable authority template before it runs.
+    smmu_unbind_task(t);
 
     // The address space (page tables + ASID) is destroyed by the last task
     // that references it, never by a thread that merely shares it.
@@ -677,7 +691,10 @@ int task_setup_user_stack(uint64_t l0_pa, uint16_t asid,
     aux[aux_count++] = (posix_auxv_t){ POSIX_AT_GID, gid };
     aux[aux_count++] = (posix_auxv_t){ POSIX_AT_EGID, egid };
     aux[aux_count++] = (posix_auxv_t){ POSIX_AT_SECURE, 0 };
-    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_HWCAP, 0 };
+    // HWCAP advertises pointer authentication (HWCAP_PACA/PACG) when the CPU
+    // implements FEAT_PAuth and the kernel enabled it; HWCAP2 advertises MTE.
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_HWCAP, pac_hwcap() };
+    aux[aux_count++] = (posix_auxv_t){ POSIX_AT_HWCAP2, mte_hwcap2() };
     aux[aux_count++] = (posix_auxv_t){ POSIX_AT_CLKTCK, 100 };
     aux[aux_count++] = (posix_auxv_t){ POSIX_AT_RANDOM, random_va };
     aux[aux_count++] = (posix_auxv_t){ POSIX_AT_NULL, 0 };
@@ -847,6 +864,8 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->exit_signal = 0;
     child->pgid       = parent->pgid;
     child->sid        = parent->sid;
+    child->pac_lo     = parent->pac_lo;
+    child->pac_hi     = parent->pac_hi;
     child->fs->umask = parent->fs->umask;
     child->mm->heap_end = parent->mm->heap_end;
     child->mm->mmap_base = parent->mm->mmap_base;
@@ -1018,6 +1037,8 @@ task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
     child->exit_signal = 0;
     child->pgid       = parent->pgid;
     child->sid        = parent->sid;
+    child->pac_lo     = parent->pac_lo;
+    child->pac_hi     = parent->pac_hi;
     child->console_status = parent->console_status;
     child->console_rows = parent->console_rows;
     child->console_cols = parent->console_cols;

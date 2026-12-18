@@ -37,6 +37,7 @@ TARGET  := aarch64-elf
 CFLAGS := --target=$(TARGET) \
           -ffreestanding -nostdlib -O2 -Wall -Wextra \
           -mgeneral-regs-only -fno-stack-protector \
+          -mbranch-protection=pac-ret \
           -fno-pic -fno-pie -fno-builtin -mno-outline-atomics \
           -MMD -MP \
           -I$(SRC_DIR) -Iinclude
@@ -50,21 +51,23 @@ endif
 USER_CFLAGS := --target=$(TARGET) \
                -ffreestanding -nostdlib -O2 -Wall -Wextra \
                -mgeneral-regs-only -fno-stack-protector \
+               -mbranch-protection=pac-ret \
                -fno-pic -fno-pie -fno-builtin -mno-outline-atomics \
                -I$(USER_DIR) -Iinclude
 
-QEMU_FLAGS := -M virt,gic-version=2 -cpu cortex-a72 -m $(QEMU_RAM) \
+QEMU_FLAGS := -M virt,gic-version=2 -cpu max,pauth=on -m $(QEMU_RAM) \
               -smp $(SMP_CPUS) \
-              -device virtio-gpu-pci \
-              -device virtio-keyboard-pci \
-              -device virtio-tablet-pci \
+              -device arm-smmuv3,primary-bus=pcie.0,stage=2,smmu_per_bus=off \
+              -device virtio-gpu-pci,iommu_platform=on \
+              -device virtio-keyboard-pci,iommu_platform=on \
+              -device virtio-tablet-pci,iommu_platform=on \
               -drive id=disk0,file=$(DISK_IMG),format=raw,if=none,cache=writethrough \
-              -device virtio-blk-pci,drive=disk0,disable-legacy=on \
+              -device virtio-blk-pci,drive=disk0,disable-legacy=on,iommu_platform=on \
               -drive id=media0,file=$(MEDIA_IMG),format=raw,if=none,cache=writethrough \
-              -device virtio-blk-pci,drive=media0,disable-legacy=on \
+              -device virtio-blk-pci,drive=media0,disable-legacy=on,iommu_platform=on \
               -netdev user,id=net0 \
               -object filter-dump,id=dump0,netdev=net0,file=$(NET_PCAP) \
-              -device virtio-net-pci,netdev=net0,disable-legacy=on \
+              -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
               -serial stdio \
               -display $(QEMU_DISPLAY)
 
@@ -81,6 +84,7 @@ C_SOURCES := \
     $(SRC_DIR)/cap.c \
     $(SRC_DIR)/service.c \
     $(SRC_DIR)/cpu.c \
+    $(SRC_DIR)/pac.c \
     $(SRC_DIR)/sched.c \
     $(SRC_DIR)/smp.c \
     $(SRC_DIR)/signal.c \
@@ -94,6 +98,7 @@ C_SOURCES := \
     $(SRC_DIR)/udp.c \
     $(SRC_DIR)/tcp.c \
     $(SRC_DIR)/virtio.c \
+    $(SRC_DIR)/smmu.c \
     $(SRC_DIR)/virtio_net.c \
     $(SRC_DIR)/pci.c \
     $(SRC_DIR)/gpu.c \
@@ -151,6 +156,7 @@ GEN_C := \
 
 ASM_OBJS := \
     $(BUILD_DIR)/_start.o \
+    $(BUILD_DIR)/pauth.o \
     $(BUILD_DIR)/uaccess.o \
     $(BUILD_DIR)/user_demo.o \
     $(BUILD_DIR)/fp.o
@@ -169,7 +175,7 @@ USER_OBJS_BASE := \
     $(BUILD_DIR)/user/vfs_client.o \
     $(BUILD_DIR)/user/posix.o
 
-USER_PROGS := test sh console vfsd echo wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo ringdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash kill
+USER_PROGS := test sh console vfsd echo hello wc ls cat whoami udp_send udp_echo host tcp_connect wget sbufdemo ringdemo smpstress uartd netd blkd inputd gpud compositord captest drvcrash smmufault kill
 
 .PHONY: all clean run smoke host-test sched-stress ipc-wake-stress ipc-wake-fuzz \
         smp-wake-race ipc-ring-stress ipc-ring-fuzz smp-wake-fuzz cap-cspace-stress cap-cspace-fuzz \
@@ -207,7 +213,7 @@ $(BUILD_DIR)/user/posix.o: $(USER_DIR)/posix.c $(USER_DIR)/user.h $(USER_DIR)/li
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define build_user_prog
-$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h include/ipc_ring_proto.h include/posix_abi.h | $(BUILD_DIR)/user
+$(BUILD_DIR)/user/$(1).o: $(USER_DIR)/$(1).c $(USER_DIR)/user.h $(USER_DIR)/libc.h $(USER_DIR)/vfs.h include/vfs_protocol.h include/gpud_proto.h include/kms_proto.h include/kms.h include/ipc_ring_proto.h include/posix_abi.h include/bkos.h include/brainix_abi.h | $(BUILD_DIR)/user
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
 
 $(BUILD_DIR)/user/$(1).elf: $(USER_OBJS_BASE) $(BUILD_DIR)/user/$(1).o $(USER_DIR)/linker.ld

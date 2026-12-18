@@ -547,6 +547,7 @@ gpu_fb_map:
     svc #0
     ret
 
+.global drv_crash_arm
 drv_crash_arm:
     mov x8, #77
     svc #0
@@ -554,6 +555,18 @@ drv_crash_arm:
 
 drv_crash_poll:
     mov x8, #78
+    svc #0
+    ret
+
+.global smmu_fault_arm
+smmu_fault_arm:
+    mov x8, #182
+    svc #0
+    ret
+
+.global smmu_fault_poll
+smmu_fault_poll:
+    mov x8, #183
     svc #0
     ret
 

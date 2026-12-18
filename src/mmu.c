@@ -134,6 +134,7 @@ static uint64_t l0_hi[512]  __attribute__((aligned(4096)));
 static uint64_t l1_hi[512]  __attribute__((aligned(4096)));
 static uint64_t l2_hi_low[512]  __attribute__((aligned(4096)));
 static uint64_t l2_hi_ram[512]  __attribute__((aligned(4096)));
+static uint64_t l2_hi_dev3[512] __attribute__((aligned(4096)));
 static uint64_t l2_hi_pcie[512] __attribute__((aligned(4096)));
 static uint64_t l3_hi_tables[L3_COUNT][512] __attribute__((aligned(4096)));
 
@@ -171,6 +172,10 @@ static void build_ttbr1(void) {
 
     l1_hi[0]   = tbl_pa(l2_hi_low)  | DESC_TABLE;
     l1_hi[1]   = tbl_pa(l2_hi_ram)  | DESC_TABLE;
+    // PA [3 GiB, 4 GiB): device MMIO. QEMU virt places the SMMUv3 here
+    // (0xc0000000); mapping the whole 1 GiB window as Device-nGnRnE keeps the
+    // SMMU register page strongly ordered and leaves room for future MMIO.
+    l1_hi[3]   = tbl_pa(l2_hi_dev3) | DESC_TABLE;
     l1_hi[256] = tbl_pa(l2_hi_pcie) | DESC_TABLE;
 
     for (uint64_t i = 0; i < 512; i++) {
@@ -187,6 +192,9 @@ static void build_ttbr1(void) {
             uint64_t pa = L3_PA_BASE + t * 0x200000ull + i * 0x1000ull;
             l3_hi_tables[t][i] = pa | DESC_PAGE_DEFAULT;
         }
+    }
+    for (uint64_t i = 0; i < 512; i++) {
+        l2_hi_dev3[i] = (0xC0000000ull + i * 0x200000ull) | DESC_BLOCK_DEVICE;
     }
     for (uint64_t i = 0; i < 512; i++) {
         l2_hi_pcie[i] = (0x4000000000ull + i * 0x200000ull) | DESC_BLOCK_DEVICE;
