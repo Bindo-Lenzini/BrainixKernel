@@ -551,8 +551,13 @@ static int run_posix_signal_tests(void) {
     if (ok && !(kill_action == -1 && kill_errno == EINVAL &&
                 bad_sig == -1 && bad_sig_errno == EINVAL &&
                 bad_pid == -1 && bad_pid_errno == ESRCH &&
-                group_probe == 0))
+                group_probe == 0)) {
+        printf("[posix] kill checks: sigaction(SIGKILL)=%d/%d kill(99)=%d/%d "
+               "kill(bad pid)=%d/%d kill(0,0)=%d\n",
+               kill_action, kill_errno, bad_sig, bad_sig_errno,
+               bad_pid, bad_pid_errno, group_probe);
         ok = 0;
+    }
 
     step = 4;
     // SIGCHLD is posted with siginfo (pid/status/code) when a child exits.
@@ -568,12 +573,20 @@ static int run_posix_signal_tests(void) {
     int child = ok ? fork() : -1;
     if (child == 0) exit(7);
     if (child > 0) {
-        if (wait_child(child) != 7) ok = 0;
+        int chld_status = wait_child(child);
+        if (chld_status != 7) {
+            printf("[posix] SIGCHLD: wait status=%d, expected 7\n", chld_status);
+            ok = 0;
+        }
         for (int i = 0; i < 2000 && g_sig_chld == 0; i++) yield();
         if (g_sig_chld == 0 || g_chld_pid != child ||
-            g_chld_status != 7 || g_chld_code != CLD_EXITED)
+            g_chld_status != 7 || g_chld_code != CLD_EXITED) {
+            printf("[posix] SIGCHLD: handler=%d pid=%d/%d status=%d code=%d\n",
+                   g_sig_chld, g_chld_pid, child, g_chld_status, g_chld_code);
             ok = 0;
+        }
     } else {
+        printf("[posix] SIGCHLD: fork failed (%d)\n", child);
         ok = 0;
     }
     (void)signal(SIGCHLD, SIG_DFL);
@@ -594,8 +607,13 @@ static int run_posix_signal_tests(void) {
     if (ok && kill(getpid(), SIGUSR1) != 0) ok = 0;
     if (ok && (g_sig_siginfo != 1 || g_si_signo != SIGUSR1 ||
                g_si_code != SI_USER || g_si_pid != (int)getpid() ||
-               g_si_uid != (int)geteuid() || !g_si_uc_ok))
+               g_si_uid != (int)geteuid() || !g_si_uc_ok)) {
+        printf("[posix] siginfo: count=%d signo=%d code=%d pid=%d/%d "
+               "uid=%d/%d ucontext=%d\n",
+               g_sig_siginfo, g_si_signo, g_si_code, g_si_pid, (int)getpid(),
+               g_si_uid, (int)geteuid(), g_si_uc_ok);
         ok = 0;
+    }
     (void)signal(SIGUSR1, SIG_DFL);
 
     step = 6;
@@ -610,7 +628,11 @@ static int run_posix_signal_tests(void) {
     // Handshake: the child only starts its delay once the parent has sent the
     // go byte, so the signal cannot be delivered before nanosleep() begins.
     int sync_fds[2] = {-1, -1};
-    if (ok && ipc_pair(sync_fds) != 0) ok = 0;
+    if (ok && ipc_pair(sync_fds) != 0) {
+        printf("[posix] EINTR: ipc_pair failed (%d/%d)\n",
+               sync_fds[0], sync_fds[1]);
+        ok = 0;
+    }
     child = ok ? fork() : -1;
     if (child == 0) {
         close(sync_fds[1]);
@@ -630,15 +652,22 @@ static int run_posix_signal_tests(void) {
         errno = 0;
         int sleep_ret = nanosleep(&req, &rem);
         int sleep_errno = errno;
-        if (sleep_ret != -1 || sleep_errno != EINTR || g_sig_eintr != 1)
+        if (sleep_ret != -1 || sleep_errno != EINTR || g_sig_eintr != 1) {
+            printf("[posix] EINTR: nanosleep ret=%d errno=%d handler=%d\n",
+                   sleep_ret, sleep_errno, g_sig_eintr);
             ok = 0;
+        }
         // POSIX fills `rem` with the unslept time when a relative sleep is
         // interrupted (the child fires after 200 ms of a 1 s request).
         if (rem.tv_sec != 0 || rem.tv_nsec <= 0 ||
-            rem.tv_nsec >= 1000000000LL)
+            rem.tv_nsec >= 1000000000LL) {
+            printf("[posix] EINTR: nanosleep rem=%d.%09d\n",
+                   (int)rem.tv_sec, (int)rem.tv_nsec);
             ok = 0;
+        }
         if (wait_child(child) != 0) ok = 0;
     } else {
+        printf("[posix] EINTR: fork failed (%d)\n", child);
         ok = 0;
     }
     if (sync_fds[0] >= 0) close(sync_fds[0]);
@@ -648,7 +677,11 @@ static int run_posix_signal_tests(void) {
     // fills `rem` for a relative sleep.
     g_sig_eintr = 0;
     int sync2_fds[2] = {-1, -1};
-    if (ok && ipc_pair(sync2_fds) != 0) ok = 0;
+    if (ok && ipc_pair(sync2_fds) != 0) {
+        printf("[posix] clock_nanosleep: ipc_pair failed (%d/%d)\n",
+               sync2_fds[0], sync2_fds[1]);
+        ok = 0;
+    }
     child = ok ? fork() : -1;
     if (child == 0) {
         close(sync2_fds[1]);
@@ -668,13 +701,20 @@ static int run_posix_signal_tests(void) {
         errno = 0;
         int cn_ret = clock_nanosleep(CLOCK_MONOTONIC, 0, &req, &rem);
         int cn_errno = errno;
-        if (cn_ret != EINTR || cn_errno != 0 || g_sig_eintr != 1)
+        if (cn_ret != EINTR || cn_errno != 0 || g_sig_eintr != 1) {
+            printf("[posix] clock_nanosleep: ret=%d errno=%d handler=%d\n",
+                   cn_ret, cn_errno, g_sig_eintr);
             ok = 0;
+        }
         if (rem.tv_sec != 0 || rem.tv_nsec <= 0 ||
-            rem.tv_nsec >= 1000000000LL)
+            rem.tv_nsec >= 1000000000LL) {
+            printf("[posix] clock_nanosleep: rem=%d.%09d\n",
+                   (int)rem.tv_sec, (int)rem.tv_nsec);
             ok = 0;
+        }
         if (wait_child(child) != 0) ok = 0;
     } else {
+        printf("[posix] clock_nanosleep: fork failed (%d)\n", child);
         ok = 0;
     }
     if (sync2_fds[0] >= 0) close(sync2_fds[0]);
@@ -689,9 +729,17 @@ static int run_posix_signal_tests(void) {
     sa.mask = 0;
     if (sigaction(SIGUSR1, &sa, 0) != 0) ok = 0;
     int restart_fds[2] = {-1, -1};
-    if (ok && ipc_pair(restart_fds) != 0) ok = 0;
+    if (ok && ipc_pair(restart_fds) != 0) {
+        printf("[posix] SA_RESTART: ipc_pair failed (%d/%d)\n",
+               restart_fds[0], restart_fds[1]);
+        ok = 0;
+    }
     int go_fds[2] = {-1, -1};
-    if (ok && ipc_pair(go_fds) != 0) ok = 0;
+    if (ok && ipc_pair(go_fds) != 0) {
+        printf("[posix] SA_RESTART: ipc_pair failed (%d/%d)\n",
+               go_fds[0], go_fds[1]);
+        ok = 0;
+    }
     child = ok ? fork() : -1;
     if (child == 0) {
         close(restart_fds[1]);
@@ -712,10 +760,14 @@ static int run_posix_signal_tests(void) {
         char msg[8] = {0};
         long got = ipc_recv_wait(restart_fds[1], msg, sizeof(msg));
         if (got != 7 || memcmp(msg, "restart", 7) != 0 ||
-            g_sig_restart != 1)
+            g_sig_restart != 1) {
+            printf("[posix] SA_RESTART: recv=%d msg=%s handler=%d\n",
+                   (int)got, msg, g_sig_restart);
             ok = 0;
+        }
         if (wait_child(child) != 0) ok = 0;
     } else {
+        printf("[posix] SA_RESTART: fork failed (%d)\n", child);
         ok = 0;
     }
     if (restart_fds[0] >= 0) close(restart_fds[0]);
@@ -746,6 +798,7 @@ static int run_posix_signal_tests(void) {
             }
         }
     } else {
+        printf("[posix] SIGKILL: fork failed (%d)\n", child);
         ok = 0;
     }
 
