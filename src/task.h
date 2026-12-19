@@ -13,7 +13,12 @@
 
 #define TASK_NAME_MAX   16
 #define TASK_SMMU_RIDS  4
-#define TASK_STACK_SIZE 8192
+// Kernel stack per task. The GUI path (window manager -> wallpaper/TrueType ->
+// telemetry) already uses more than half of 8 KiB, so a 16 KiB stack leaves
+// headroom for deep call chains. Large buffers (page tables, 4 KiB scheduler
+// snapshots) must stay off the stack: an overflow here is not caught by a
+// guard page and would silently corrupt the neighbouring physical page.
+#define TASK_STACK_SIZE 16384
 #define TASK_USTACK_SIZE 4096
 #define TASK_MAX_ARGC   16
 #define TASK_MAX_FDS    16

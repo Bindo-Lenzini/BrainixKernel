@@ -37,6 +37,18 @@ static uint32_t g_busy_pct;
 static uint8_t  g_history[BUSY_HISTORY];
 static uint32_t g_history_count;
 
+// Scheduler snapshots are 4 KiB (64 entries). Keeping them per-CPU instead of
+// on the stack matters: the kernel stacks are 8 KiB, and a syscall/GUI frame
+// that already uses several KiB must not be pushed over the edge by telemetry.
+// (A stack overflow there silently corrupts the neighbouring physical page.)
+static sched_snapshot_t g_snap[CPU_MAX_CPUS][SCHED_SNAPSHOT_MAX];
+
+static sched_snapshot_t *snap_buffer(void) {
+    uint32_t id = cpu_id();
+    if (id >= CPU_MAX_CPUS) id = 0;
+    return g_snap[id];
+}
+
 static void mem_zero(void *p, uint64_t n) {
     uint8_t *b = (uint8_t *)p;
     for (uint64_t i = 0; i < n; i++) b[i] = 0;
@@ -223,7 +235,7 @@ void sysinfo_collect(brainix_sysinfo_t *out, cspace_t *cs) {
     out->version = BRAINIX_SYSINFO_VERSION;
     out->cpu_count = cpu_count();
 
-    sched_snapshot_t snap[SCHED_SNAPSHOT_MAX];
+    sched_snapshot_t *snap = snap_buffer();
     int n = sched_snapshot(snap, SCHED_SNAPSHOT_MAX);
     uint32_t leaders = 0;
     for (int i = 0; i < n; i++) {
@@ -285,7 +297,7 @@ void sysinfo_collect(brainix_sysinfo_t *out, cspace_t *cs) {
 
 int sysinfo_proc(uint32_t index, brainix_proc_t *out) {
     if (!out) return -1;
-    sched_snapshot_t snap[SCHED_SNAPSHOT_MAX];
+    sched_snapshot_t *snap = snap_buffer();
     int n = sched_snapshot(snap, SCHED_SNAPSHOT_MAX);
     uint32_t seen = 0;
     for (int i = 0; i < n; i++) {
@@ -383,7 +395,7 @@ int sysinfo_task_caps(uint64_t id, brainix_capinfo_t *out, int max) {
 
 int sysinfo_find_task(const char *name, uint64_t *out_id) {
     if (!name || !out_id) return -1;
-    sched_snapshot_t snap[SCHED_SNAPSHOT_MAX];
+    sched_snapshot_t *snap = snap_buffer();
     int n = sched_snapshot(snap, SCHED_SNAPSHOT_MAX);
     for (int i = 0; i < n; i++) {
         if (snap[i].flags & SCHED_SNAP_THREAD) continue;
