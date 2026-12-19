@@ -32,6 +32,10 @@
 #include "desktop.h"
 #include "personalize.h"
 #include "about.h"
+#include "sysmon.h"
+#include "vault_ui.h"
+#include "sysinfo.h"
+#include "ui.h"
 #include "backdrop.h"
 #include "virtio_net.h"
 #include "net.h"
@@ -265,6 +269,8 @@ static int        g_win_edit_id   = -1;
 static int        g_win_files_id  = -1;
 static int        g_win_pers_id   = -1;
 static int        g_win_about_id  = -1;
+static int        g_win_sysmon_id = -1;
+static int        g_win_vault_id  = -1;
 
 static int        g_mouse_x = 640;
 static int        g_mouse_y = 400;
@@ -383,7 +389,7 @@ int ksh_request_personalize(void) { g_pers_request = 1; return 1; }
 
 // ---- Dock ----
 #define DOCK_H        64
-#define DOCK_W        280
+#define DOCK_W        390
 #define ICON_CELL     48
 #define ICON_PAD      16
 #define ICON_GAP      14
@@ -480,11 +486,14 @@ static void draw_content(wnd_type_t type, int cx, int cy, int cw, int ch) {
     else if (type == WND_FILES)       files_draw_content(&g_files, cx, cy, cw, ch);
     else if (type == WND_PERSONALIZE) pers_draw_content(&g_pers, cx, cy, cw, ch);
     else if (type == WND_ABOUT)       about_draw_content(cx, cy, cw, ch);
+    else if (type == WND_SYSMON)      sysmon_draw_content(cx, cy, cw, ch);
+    else if (type == WND_VAULT)       vault_ui_draw_content(cx, cy, cw, ch);
     fb_pop_clip();
 }
 
 static void draw_desktop(void);
 static int dock_hit(int x, int y);
+static void topbar_refresh(void);
 static void full_redraw(void) {
     fb_reset_clip();
     cursor_hide();
@@ -822,6 +831,26 @@ static void open_personalize_window(void) {
     wm_show(g_win_pers_id, 1);
     wm_raise(g_win_pers_id);
 }
+static void open_sysmon_window(void) {
+    if (g_win_sysmon_id < 0) {
+        sysmon_init();
+        g_win_sysmon_id = wm_create(WND_SYSMON, 560, 70, 700, 460,
+                                    "BKOS System Monitor");
+    }
+    wm_show(g_win_sysmon_id, 1);
+    wm_raise(g_win_sysmon_id);
+}
+
+static void open_vault_window(void) {
+    if (g_win_vault_id < 0) {
+        vault_ui_init();
+        g_win_vault_id = wm_create(WND_VAULT, 340, 90, 720, 520,
+                                   "Crypto Vault & Capabilities");
+    }
+    wm_show(g_win_vault_id, 1);
+    wm_raise(g_win_vault_id);
+}
+
 static void open_about_window(void) {
     if (g_win_about_id < 0)
         g_win_about_id = wm_create(WND_ABOUT, 340, 60, 600, 680, "About This System");
@@ -841,7 +870,7 @@ static void open_ksh_with_sysinfo(void) {
 static int dock_hit(int x, int y) {
     int dy = dock_y();
     if (y < dy || y >= dy + DOCK_H) return -1;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         int cx = dock_cell_x(i);
         if (x >= cx && x < cx + ICON_CELL) return i;
     }
@@ -853,6 +882,8 @@ static void handle_dock_click(int cell) {
         case 1: if (g_win_ksh_id >= 0) { wm_show(g_win_ksh_id, 1); wm_raise(g_win_ksh_id); } break;
         case 2: open_files_window(); break;
         case 3: open_editor("untitled.txt"); break;
+        case 4: open_sysmon_window(); break;
+        case 5: open_vault_window(); break;
     }
 }
 static void handle_startmenu_click(int item) {
@@ -866,10 +897,33 @@ static void handle_startmenu_click(int item) {
 }
 static void desktop_double_click(int idx) {
     switch (idx) {
-        case DI_COMPUTER:    open_about_window(); break;
-        case DI_RECYCLE:
-            win_puts(&g_term, "[Recycle Bin] empty");
-            if (g_win_ksh_id >= 0) wm_raise(g_win_ksh_id);
+        case DI_ROOTFS:      open_files_window(); break;
+        case DI_VAULT:       open_vault_window(); break;
+        case DI_NETWORK:
+            win_puts(&g_term, "[Network Shares] no shares mounted");
+            win_puts(&g_term, "  netd provides DHCP/DNS/TCP; 9P/SMB/NFS are not");
+            win_puts(&g_term, "  implemented, so there is nothing to mount yet.");
+            if (g_win_ksh_id >= 0) { wm_show(g_win_ksh_id, 1); wm_raise(g_win_ksh_id); }
+            break;
+        case DI_INITRD:
+            win_puts(&g_term, "[Initrd Mount] read-only, packed into the kernel image");
+            {
+                char line[48];
+                int i = 0;
+                const char *pre = "  files in initrd: ";
+                for (int j = 0; pre[j]; j++) line[i++] = pre[j];
+                char num[16]; int t = 0; uint32_t n = (uint32_t)initrd_count();
+                if (!n) num[t++] = '0';
+                while (n) { num[t++] = (char)('0' + n % 10); n /= 10; }
+                while (t > 0) line[i++] = num[--t];
+                line[i] = 0;
+                win_puts(&g_term, line);
+            }
+            if (g_win_ksh_id >= 0) { wm_show(g_win_ksh_id, 1); wm_raise(g_win_ksh_id); }
+            break;
+        case DI_TRASH:
+            win_puts(&g_term, "[Trash] empty");
+            if (g_win_ksh_id >= 0) { wm_show(g_win_ksh_id, 1); wm_raise(g_win_ksh_id); }
             break;
         case DI_TERMINAL:
             if (g_win_ksh_id >= 0) { wm_show(g_win_ksh_id, 1); wm_raise(g_win_ksh_id); }
@@ -877,6 +931,7 @@ static void desktop_double_click(int idx) {
         case DI_FILES:       open_files_window(); break;
         case DI_EDITOR:      open_editor("untitled.txt"); break;
         case DI_PERSONALIZE: open_personalize_window(); break;
+        case DI_COMPUTER:    open_about_window(); break;
     }
 }
 
@@ -887,11 +942,19 @@ static void gui_frame(void) {
     kbd_poll();
     mouse_poll();
     vnc_poll();
+    sysinfo_poll();
+    topbar_refresh();
 
     if (mouse_left_pressed()) {
         int cx = g_mouse_x, cy = g_mouse_y;
         int sm_item = startmenu_hit(cx, cy);
-        if (sm_item >= 0) {
+        if (cy < WM_TOPBAR_H) {
+            // The top bar is chrome: only the Activities button is interactive.
+            if (cx >= 104 && cx < 190) {
+                startmenu_toggle();
+                full_redraw(); cursor_show();
+            }
+        } else if (sm_item >= 0) {
             handle_startmenu_click(sm_item);
             full_redraw(); cursor_show();
         } else {
@@ -971,6 +1034,10 @@ static void gui_frame(void) {
                             editor_click(&g_edit, cx, cy, ccx, ccy, ccw, cch);
                         else if (w->type == WND_FILES)
                             files_click(&g_files, cx, cy, ccx, ccy, ccw, cch);
+                        else if (w->type == WND_SYSMON)
+                            sysmon_click(cx, cy, ccx, ccy, ccw, cch);
+                        else if (w->type == WND_VAULT)
+                            vault_ui_click(cx, cy, ccx, ccy, ccw, cch);
                     }
                     full_redraw(); cursor_show();
                 } else if (body_id >= 0) {
@@ -1027,6 +1094,29 @@ static void gui_frame(void) {
         full_redraw(); cursor_show();
     }
     win_ksh_pump(&g_term);
+    // Live chrome: the clock, CPU/RAM badge and the telemetry windows refresh
+    // once a second even without input (the GUI is otherwise event-driven).
+    {
+        static uint64_t last_sec;
+        uint64_t sec = now_ms() / 1000;
+        if (sec != last_sec) {
+            last_sec = sec;
+            redraw_damage(0, 0, (int)fb_width(), WM_TOPBAR_H);
+            int live[2] = { g_win_sysmon_id, g_win_vault_id };
+            for (int k = 0; k < 2; k++) {
+                wnd_t *lw = wm_get(live[k]);
+                if (!lw || !lw->visible) continue;
+                int cx = lw->x + WM_FRAME_PAD;
+                int cy = lw->y + WM_TITLEBAR_H + WM_FRAME_PAD;
+                int cw = lw->w - 2 * WM_FRAME_PAD;
+                int ch = lw->h - WM_TITLEBAR_H - WM_CONTENT_BOTTOM;
+                if (cw <= 0 || ch <= 0) continue;
+                cursor_hide();
+                draw_content(lw->type, cx, cy, cw, ch);
+                cursor_show();
+            }
+        }
+    }
     if (g_full_redraw_request) {
         g_full_redraw_request = 0;
         full_redraw(); cursor_show();
@@ -1322,21 +1412,113 @@ static void draw_dock_cell(int x, int y, int selected, int hover, int which) {
         case 1: icon_draw_ksh(x, y, selected);     break;
         case 2: icon_draw_files(x, y, selected);   break;
         case 3: icon_draw_editor(x, y, selected);  break;
+        case 4: icon_draw_monitor(x, y, selected); break;
+        case 5: icon_draw_vault(x, y, selected);   break;
     }
+}
+
+// Cached telemetry for the top bar (one collect per second, never per frame).
+static brainix_sysinfo_t g_bar_info;
+static uint64_t           g_bar_ms;
+static void topbar_refresh(void) {
+#ifndef CPU_HOST_TEST
+    uint64_t now = now_ms();
+    if (g_bar_ms && now - g_bar_ms < 1000) return;
+    g_bar_ms = now ? now : 1;
+#endif
+    sysinfo_collect(&g_bar_info, 0);
+}
+
+static void draw_person(int x, int y, uint32_t col) {
+    fb_fill_circle_aa(x + 6, y + 5, 4, col);
+    fb_fill_round_rect_aa(x, y + 11, 12, 6, 3, col);
+}
+
+static void draw_sound(int x, int y, uint32_t col) {
+    fb_fill_round_rect_aa(x + 1, y + 5, 4, 8, 1, col);
+    fb_fill_rect(x + 5, y + 7, 3, 4, col);
+    fb_draw_line_aa(x + 11, y + 4, x + 13, y + 9, col, 220);
+    fb_draw_line_aa(x + 13, y + 9, x + 11, y + 14, col, 220);
+    fb_draw_line_aa(x + 14, y + 2, x + 17, y + 9, col, 170);
+    fb_draw_line_aa(x + 17, y + 9, x + 14, y + 16, col, 170);
+}
+
+static void draw_wifi(int x, int y, uint32_t col) {
+    fb_fill_circle_aa(x + 8, y + 15, 2, col);
+    fb_draw_line_aa(x + 5, y + 12, x + 8, y + 9, col, 230);
+    fb_draw_line_aa(x + 8, y + 9, x + 11, y + 12, col, 230);
+    fb_draw_line_aa(x + 2, y + 8, x + 8, y + 3, col, 190);
+    fb_draw_line_aa(x + 8, y + 3, x + 14, y + 8, col, 190);
 }
 
 static void draw_top_bar(void) {
     int w = (int)fb_width();
-    backdrop_draw_frosted_rect(0, 0, w, WM_TOPBAR_H, 0xFF1A2D48, 170);
-    fb_blend_rect(0, 0, w, 1, 0xFFFFFFFF, 60);
-    fb_draw_string_aa(16, 18, "BrainixKernel", 0xFFF0F0F0, 0);
-    fb_draw_string_aa(156, 18, "OS", 0xFF7AB8FF, 0);
-    fb_draw_string_aa(200, 18, "v" BRAINIX_VERSION, 0xFFAAAAAA, 0);
+    backdrop_draw_frosted_rect(0, 0, w, WM_TOPBAR_H, 0xFF101C2C, 185);
+    fb_blend_rect(0, 0, w, 1, 0xFFFFFFFF, 55);
+
+    // Brand
+    fb_fill_round_rect_v_grad_aa(12, 12, 28, 28, 8, 0xFF5AA0F0, 0xFF245AA8);
+    fb_draw_string_aa(20, 17, "B", 0xFFFFFFFF, 0);
+    fb_draw_string_aa(46, 17, "BKOS", 0xFFF0F0F0, 0);
+
+    // Activities (opens the power menu; also the desktop launcher affordance)
+    fb_blend_round_rect_aa(104, 13, 86, 26, 7, 0xFFFFFFFF, 26);
+    fb_draw_string_aa(114, 18, "Activities", 0xFFE6EDF5, 0);
+
+    // Clock, centred like the reference layout
     {
-        char buf[16];
-        rtc_format_full_utc3(buf, sizeof(buf));
-        fb_draw_string_aa(w - 176, 18, buf, 0xFFE0E0E0, 0);
+        char clock[40];
+        rtc_format_bar_utc3(clock, sizeof(clock));
+        int cw = fb_text_width(clock);
+        fb_draw_string_aa((w - cw) / 2, 17, clock, 0xFFF0F0F0, 0);
     }
+
+    // Right side: user, input/output, vault state, CPU/RAM.
+    int bx = w - 14;
+    const char *user = "denchikaki";
+    int uw = fb_text_width(user);
+    fb_draw_string_aa(bx - uw, 17, user, 0xFFE6EDF5, 0);
+    int px = bx - uw - 22;
+    draw_person(px, 13, 0xFFE6EDF5);
+    draw_sound(px - 24, 13, 0xFFE6EDF5);
+    draw_wifi(px - 48, 12, 0xFFE6EDF5);
+
+    int vw = 160;
+    int vx = px - 60 - vw;
+    fb_fill_round_rect_aa(vx, 11, vw, 30, 8, 0xFF12281F);
+    fb_blend_round_rect_aa(vx, 11, vw, 30, 8, 0xFF2ECC71, 70);
+    fb_fill_circle_aa(vx + 13, 26, 5, 0xFF2ECC71);
+    fb_draw_string_small_aa(vx + 24, 19, "Crypto Vault Active",
+                            0xFF7CE8A8, 0);
+
+    int cw2 = 152;
+    int cx2 = vx - 8 - cw2;
+    fb_blend_round_rect_aa(cx2, 11, cw2, 30, 8, 0xFFFFFFFF, 24);
+    {
+        char num[24], line[48];
+        int i = 0;
+        ui_fmt_u64(g_bar_info.cpu_count, num, sizeof(num));
+        for (int j = 0; num[j]; j++) line[i++] = num[j];
+        const char *cores = " Cores  ";
+        for (int j = 0; cores[j]; j++) line[i++] = cores[j];
+        char pct[8];
+        ui_fmt_pct(g_bar_info.cpu_busy_pct, pct, sizeof(pct));
+        for (int j = 0; pct[j]; j++) line[i++] = pct[j];
+        line[i] = 0;
+        fb_draw_string_small_aa(cx2 + 8, 9, line, 0xFFE6EDF5, 0);
+
+        char used[24], total[24];
+        ui_fmt_bytes(g_bar_info.ram_used_bytes, used, sizeof(used));
+        ui_fmt_bytes(g_bar_info.ram_total_bytes, total, sizeof(total));
+        i = 0;
+        for (int j = 0; used[j] && i < 20; j++) line[i++] = used[j];
+        const char *sep = " / ";
+        for (int j = 0; sep[j]; j++) line[i++] = sep[j];
+        for (int j = 0; total[j] && i < 44; j++) line[i++] = total[j];
+        line[i] = 0;
+        fb_draw_string_small_aa(cx2 + 8, 23, line, 0xFF9FB2C6, 0);
+    }
+
     fb_blend_rect(0, WM_TOPBAR_H - 1, w, 1, 0x00000000, 80);
 }
 
@@ -1351,27 +1533,35 @@ static void draw_dock(void) {
 
     int hover = dock_hit(g_mouse_x, g_mouse_y);
     wnd_t *foc = wm_focused();
-    int ksh_sel   = (foc && foc->type == WND_KSH) ? 1 : 0;
-    int files_sel = (foc && foc->type == WND_FILES) ? 1 : 0;
-    int edit_sel  = (foc && foc->type == WND_EDITOR && editor_is_open(&g_edit)) ? 1 : 0;
+    int ksh_sel    = (foc && foc->type == WND_KSH) ? 1 : 0;
+    int files_sel  = (foc && foc->type == WND_FILES) ? 1 : 0;
+    int edit_sel   = (foc && foc->type == WND_EDITOR && editor_is_open(&g_edit)) ? 1 : 0;
+    int sysmon_sel = (foc && foc->type == WND_SYSMON) ? 1 : 0;
+    int vault_sel  = (foc && foc->type == WND_VAULT) ? 1 : 0;
 
-    int ksh_min   = wm_is_minimized_any(WND_KSH);
-    int files_min = wm_is_minimized_any(WND_FILES);
-    int edit_min  = wm_is_minimized_any(WND_EDITOR);
+    int ksh_min    = wm_is_minimized_any(WND_KSH);
+    int files_min  = wm_is_minimized_any(WND_FILES);
+    int edit_min   = wm_is_minimized_any(WND_EDITOR);
+    int sysmon_min = wm_is_minimized_any(WND_SYSMON);
+    int vault_min  = wm_is_minimized_any(WND_VAULT);
 
-    int y_offset[4] = { 0, 0, 0, 0 };
-    if (hover >= 0 && hover < 4) y_offset[hover] = -6;
+    int y_offset[6] = { 0, 0, 0, 0, 0, 0 };
+    if (hover >= 0 && hover < 6) y_offset[hover] = -6;
     int base_y = dy + 8;
 
     draw_dock_cell(dock_cell_x(0), base_y + y_offset[0], startmenu_is_open(), hover == 0, 0);
-    draw_dock_cell(dock_cell_x(1), base_y + y_offset[1], ksh_sel,   hover == 1, 1);
-    draw_dock_cell(dock_cell_x(2), base_y + y_offset[2], files_sel, hover == 2, 2);
-    draw_dock_cell(dock_cell_x(3), base_y + y_offset[3], edit_sel,  hover == 3, 3);
+    draw_dock_cell(dock_cell_x(1), base_y + y_offset[1], ksh_sel,    hover == 1, 1);
+    draw_dock_cell(dock_cell_x(2), base_y + y_offset[2], files_sel,  hover == 2, 2);
+    draw_dock_cell(dock_cell_x(3), base_y + y_offset[3], edit_sel,   hover == 3, 3);
+    draw_dock_cell(dock_cell_x(4), base_y + y_offset[4], sysmon_sel, hover == 4, 4);
+    draw_dock_cell(dock_cell_x(5), base_y + y_offset[5], vault_sel,  hover == 5, 5);
 
     int dot_y = dy + DOCK_H - 5;
-    if (ksh_min)   fb_fill_circle_aa(dock_cell_x(1) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
-    if (files_min) fb_fill_circle_aa(dock_cell_x(2) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
-    if (edit_min)  fb_fill_circle_aa(dock_cell_x(3) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (ksh_min)    fb_fill_circle_aa(dock_cell_x(1) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (files_min)  fb_fill_circle_aa(dock_cell_x(2) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (edit_min)   fb_fill_circle_aa(dock_cell_x(3) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (sysmon_min) fb_fill_circle_aa(dock_cell_x(4) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
+    if (vault_min)  fb_fill_circle_aa(dock_cell_x(5) + ICON_CELL / 2, dot_y, 3, 0xFFFFBD2E);
 }
 
 static void draw_desktop(void) {
@@ -1489,6 +1679,7 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 2] init timer\n");
     timer_init();
+    sysinfo_init();
 
     uart_puts("[step 11] UART RX interrupt enabled\n"); uart_init_rx();
 
@@ -1594,6 +1785,8 @@ void kernel_main(uint64_t dtb) {
 
     uart_puts("[step 25] wm_init\n"); wm_init();
     theme_init();
+    sysmon_init();
+    vault_ui_init();
 
     {
     }

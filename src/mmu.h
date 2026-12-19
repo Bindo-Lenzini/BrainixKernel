@@ -104,6 +104,12 @@ uint64_t mmu_create_user_as(void);
 // Адресное пространство должно быть неактивно.
 void mmu_destroy_user_as(uint64_t l0_pa, uint16_t asid);
 
+// Count the resident 4 KiB user pages mapped in an address space (TTBR0 L0
+// PA). Read-only telemetry helper for the System Monitor: it walks the user
+// half of the tables and never allocates or modifies anything. Returns 0 for
+// a kernel task (l0_pa == 0).
+uint64_t mmu_user_mapped_pages(uint64_t l0_pa);
+
 // Мапит одну 4 KB страницу в TTBR0 user-задачи.
 // is_code=1 → RX (UXN=0, writable=0). is_code=0 → RW+UXN.
 void mmu_map_user_page(uint64_t l0_pa, uint64_t va, uint64_t pa,

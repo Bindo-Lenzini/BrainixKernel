@@ -229,6 +229,10 @@
 // with an out-of-window PA, then poll for a real SMMU fault + gpud restart.
 #define SYS_SMMU_FAULT_ARM    182
 #define SYS_SMMU_FAULT_POLL   183
+// Telemetry and read-only introspection (structures in <sysinfo_abi.h>).
+#define SYS_SYSINFO           184
+#define SYS_PROCINFO          185
+#define SYS_CAPINFO           186
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

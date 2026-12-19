@@ -213,6 +213,20 @@ static void sbuf_unmap_buffer_locked(sbuf_t *b, cspace_t *cs) {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+void sbuf_stats(uint32_t *live, uint64_t *bytes) {
+    uint32_t n = 0;
+    uint64_t b = 0;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_sbuf_lock);
+    for (int i = 0; i < SBUF_MAX; i++) {
+        if (!g_buffers[i].used || g_buffers[i].dying) continue;
+        n++;
+        b += g_buffers[i].range_len;
+    }
+    spinlock_unlock_irqrestore(&g_sbuf_lock, st);
+    if (live) *live = n;
+    if (bytes) *bytes = b;
+}
+
 void sbuf_init(void) {
     spinlock_irq_state_t st = spinlock_lock_irqsave(&g_sbuf_lock);
     for (int i = 0; i < SBUF_MAX; i++) {

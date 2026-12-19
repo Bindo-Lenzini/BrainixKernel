@@ -20,6 +20,8 @@ typedef enum {
     WND_PERSONALIZE,
     WND_ABOUT,
     WND_VNC,
+    WND_SYSMON,
+    WND_VAULT,
 } wnd_type_t;
 
 typedef struct {

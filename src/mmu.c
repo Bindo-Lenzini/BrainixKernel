@@ -511,6 +511,43 @@ void mmu_destroy_user_as(uint64_t l0_pa, uint16_t asid) {
     phys_free_page((void *)l0);
 }
 
+// A user page-table page is always a RAM page; the kernel direct map covers
+// 0x40000000..0x80000000. Rejecting anything else keeps the telemetry walk
+// fault-free even if it races a teardown and reads a recycled descriptor.
+static int table_pa_ok(uint64_t pa) {
+    return (pa & 0xFFF) == 0 && pa >= 0x40000000ull && pa < 0x80000000ull;
+}
+
+uint64_t mmu_user_mapped_pages(uint64_t l0_pa) {
+    if (!table_pa_ok(l0_pa)) return 0;
+    uint64_t *l0 = (uint64_t *)PA_TO_KVA(l0_pa);
+    uint64_t count = 0;
+    // The user half is TTBR0's low range: L0 indices 0..255 cover the first
+    // 256 TiB, which is exactly USER_VA_LIMIT on this kernel.
+    for (int i0 = 0; i0 < 256; i0++) {
+        uint64_t e0 = l0[i0];
+        if (!(e0 & PTE_VALID) || !(e0 & PTE_BIT1)) continue;
+        if (!table_pa_ok(e0 & PTE_LEAF_PA_MASK)) continue;
+        uint64_t *l1 = (uint64_t *)PA_TO_KVA(e0 & PTE_LEAF_PA_MASK);
+        for (int i1 = 0; i1 < 512; i1++) {
+            uint64_t e1 = l1[i1];
+            if (!(e1 & PTE_VALID) || !(e1 & PTE_BIT1)) continue;
+            if (!table_pa_ok(e1 & PTE_LEAF_PA_MASK)) continue;
+            uint64_t *l2 = (uint64_t *)PA_TO_KVA(e1 & PTE_LEAF_PA_MASK);
+            for (int i2 = 0; i2 < 512; i2++) {
+                uint64_t e2 = l2[i2];
+                if (!(e2 & PTE_VALID)) continue;
+                if (!(e2 & PTE_BIT1)) { count += 512; continue; }  // 2 MiB block
+                if (!table_pa_ok(e2 & PTE_LEAF_PA_MASK)) continue;
+                uint64_t *l3 = (uint64_t *)PA_TO_KVA(e2 & PTE_LEAF_PA_MASK);
+                for (int i3 = 0; i3 < 512; i3++)
+                    if (l3[i3] & PTE_VALID) count++;
+            }
+        }
+    }
+    return count;
+}
+
 static inline uint64_t idx_l0(uint64_t va) { return (va >> 39) & 0x1FF; }
 static inline uint64_t idx_l1(uint64_t va) { return (va >> 30) & 0x1FF; }
 static inline uint64_t idx_l2(uint64_t va) { return (va >> 21) & 0x1FF; }

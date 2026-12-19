@@ -22,6 +22,8 @@
 #include "heap.h"
 #include "ipc.h"
 #include "cryptovault.h"
+#include "sysinfo.h"
+#include <sysinfo_abi.h>
 #include "sbuf.h"
 #include "ipc_ring.h"
 #include "cpu.h"
@@ -5268,6 +5270,45 @@ static uint64_t sys_cap_delete(uint64_t idx) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Telemetry and read-only introspection (BKOS System Monitor / Crypto Vault).
+// The summary is safe for any task; the process table is a copy of scheduler
+// state; capability introspection is limited to the caller's own CSpace, so a
+// task can never enumerate another task's authority. New calls return -errno.
+// ---------------------------------------------------------------------------
+static uint64_t sys_sysinfo(uint64_t ubuf, uint64_t len) {
+    if (!ubuf || len < sizeof(brainix_sysinfo_t)) return -POSIX_EINVAL;
+    task_t *cur = sched_current();
+    brainix_sysinfo_t info;
+    sysinfo_collect(&info, cur ? cur->cspace : 0);
+    if (copy_to_user((void *)(uintptr_t)ubuf, &info, sizeof(info)) < 0)
+        return -POSIX_EFAULT;
+    return 0;
+}
+
+static uint64_t sys_procinfo(uint64_t index, uint64_t ubuf, uint64_t len) {
+    if (!ubuf || len < sizeof(brainix_proc_t)) return -POSIX_EINVAL;
+    if (index > 0xFFFFu) return -POSIX_ENOENT;
+    brainix_proc_t p;
+    if (sysinfo_proc((uint32_t)index, &p) != 0) return -POSIX_ENOENT;
+    if (copy_to_user((void *)(uintptr_t)ubuf, &p, sizeof(p)) < 0)
+        return -POSIX_EFAULT;
+    return 0;
+}
+
+static uint64_t sys_capinfo(uint64_t slot, uint64_t ubuf, uint64_t len) {
+    if (!ubuf || len < sizeof(brainix_capinfo_t)) return -POSIX_EINVAL;
+    if (slot >= CSPACE_SIZE) return -POSIX_EINVAL;
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return -POSIX_EINVAL;
+    brainix_capinfo_t c;
+    if (sysinfo_cap(cur->cspace, (uint32_t)slot, &c) != 0)
+        return -POSIX_ENOENT;
+    if (copy_to_user((void *)(uintptr_t)ubuf, &c, sizeof(c)) < 0)
+        return -POSIX_EFAULT;
+    return 0;
+}
+
 static uint64_t sys_cap_rights(uint64_t idx) {
     task_t *cur = sched_current();
     if (!cur || !cur->cspace || idx >= CSPACE_SIZE) return (uint64_t)-1;
@@ -6122,6 +6163,9 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
     if (nr == SYS_SMMU_FAULT_ARM) ret = sys_smmu_fault_arm();
     if (nr == SYS_SMMU_FAULT_POLL) ret = sys_smmu_fault_poll();
+    if (nr == SYS_SYSINFO) ret = sys_sysinfo(a0, a1);
+    if (nr == SYS_PROCINFO) ret = sys_procinfo(a0, a1, a2);
+    if (nr == SYS_CAPINFO) ret = sys_capinfo(a0, a1, a2);
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);
     if (nr == SYS_IPC_RING_CREATE)
         ret = sys_ipc_ring_create(a0, a1, (uint32_t *)a2);

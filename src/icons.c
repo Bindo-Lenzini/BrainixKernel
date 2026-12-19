@@ -159,3 +159,77 @@ void icon_draw_settings(int x, int y, int selected) {
     // Отверстие в центре — цветом фона
     fb_fill_circle_aa(cx, cy, 5, 0xFF8A929E);
 }
+// ============================================================
+// Crypto Vault — золотой squircle, белый замок
+// ============================================================
+void icon_draw_vault(int x, int y, int selected) {
+    (void)selected;
+    bg_squircle(x, y, 0xFFF2CE7A, 0xFFB07A18);
+
+    // Дуга замка: кольцо из двух кругов, нижняя половина скрыта корпусом.
+    fb_fill_circle_aa(x + 24, y + 21, 10, 0xFFFFFFFF);
+    fb_fill_circle_aa(x + 24, y + 21, 6, 0xFFC9922E);
+
+    // Корпус
+    fb_fill_round_rect_aa(x + 12, y + 23, 24, 18, 4, 0xFFFFFFFF);
+    // Скважина
+    fb_fill_circle_aa(x + 24, y + 30, 3, 0xFF8A5A10);
+    fb_fill_rect(x + 23, y + 31, 2, 6, 0xFF8A5A10);
+}
+
+// ============================================================
+// Network Shares — бирюзовый squircle, белый глобус
+// ============================================================
+void icon_draw_network(int x, int y, int selected) {
+    (void)selected;
+    bg_squircle(x, y, 0xFF58C8C0, 0xFF1E7A78);
+
+    // Глобус
+    fb_fill_circle_aa(x + 24, y + 24, 15, 0xFFFFFFFF);
+    fb_fill_circle_aa(x + 24, y + 24, 13, 0xFF2C8E8A);
+
+    // Меридианы и параллели
+    fb_fill_rect(x + 11, y + 23, 26, 2, 0xFFFFFFFF);
+    fb_fill_rect(x + 23, y + 11, 2, 26, 0xFFFFFFFF);
+    fb_blend_round_rect_aa(x + 18, y + 11, 12, 26, 6, 0xFFFFFFFF, 200);
+    fb_fill_rect(x + 18, y + 11, 12, 26, 0xFF2C8E8A);
+    fb_fill_rect(x + 18, y + 11, 1, 26, 0xFFFFFFFF);
+    fb_fill_rect(x + 29, y + 11, 1, 26, 0xFFFFFFFF);
+}
+
+// ============================================================
+// Initrd Mount — стальной squircle, белый диск
+// ============================================================
+void icon_draw_initrd(int x, int y, int selected) {
+    (void)selected;
+    bg_squircle(x, y, 0xFFA8B4C4, 0xFF4A5666);
+
+    // Диск
+    fb_fill_circle_aa(x + 24, y + 24, 15, 0xFFFFFFFF);
+    fb_fill_circle_aa(x + 24, y + 24, 12, 0xFF6E7C8E);
+    fb_fill_circle_aa(x + 24, y + 24, 4, 0xFFFFFFFF);
+    // Отблеск
+    fb_blend_round_rect_aa(x + 15, y + 14, 10, 4, 2, 0xFFFFFFFF, 120);
+}
+
+// ============================================================
+// System Monitor — тёмный squircle, цветные столбики
+// ============================================================
+void icon_draw_monitor(int x, int y, int selected) {
+    (void)selected;
+    bg_squircle(x, y, 0xFF2E3A4E, 0xFF10161F);
+
+    // Рамка «экрана»
+    fb_fill_round_rect_aa(x + 8, y + 10, 32, 24, 4, 0xFFE6EDF5);
+    fb_fill_round_rect_aa(x + 10, y + 12, 28, 20, 3, 0xFF0D1520);
+
+    // Столбики
+    fb_fill_rect(x + 14, y + 24, 4, 7, 0xFF4A90E2);
+    fb_fill_rect(x + 20, y + 19, 4, 12, 0xFF2ECC71);
+    fb_fill_rect(x + 26, y + 22, 4, 9, 0xFFFFBD2E);
+    fb_fill_rect(x + 32, y + 16, 4, 15, 0xFF56C8D8);
+
+    // Подставка
+    fb_fill_round_rect_aa(x + 21, y + 35, 6, 3, 1, 0xFFE6EDF5);
+    fb_fill_round_rect_aa(x + 15, y + 38, 18, 3, 1, 0xFFE6EDF5);
+}

@@ -570,6 +570,24 @@ smmu_fault_poll:
     svc #0
     ret
 
+.global brainix_sysinfo
+brainix_sysinfo:
+    mov x8, #184
+    svc #0
+    ret
+
+.global brainix_procinfo
+brainix_procinfo:
+    mov x8, #185
+    svc #0
+    ret
+
+.global brainix_capinfo
+brainix_capinfo:
+    mov x8, #186
+    svc #0
+    ret
+
 __bk_getpid:
     mov x8, #89
     svc #0

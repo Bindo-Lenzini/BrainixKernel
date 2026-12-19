@@ -64,6 +64,35 @@ typedef struct {
     uint64_t generation;            // slot generation (defense in depth)
 } crypto_key_t;
 
+// Read-only telemetry for the Crypto Vault UI. Reports slot occupancy and
+// operation counters only: key material is never exposed.
+typedef struct {
+    uint32_t keys_used;
+    uint32_t keys_max;
+    uint32_t generate;
+    uint32_t mac;
+    uint32_t verify;
+    uint32_t encrypt;
+    uint32_t decrypt;
+    uint32_t destroy;
+    uint32_t denied;      // capability-gate denials / stale handles
+} crypto_vault_stats_t;
+
+void crypto_vault_stats(crypto_vault_stats_t *out);
+
+// Per-slot telemetry: occupancy, key type, slot generation and an opaque owner
+// identifier (the owning CSpace address). No key material is exposed.
+typedef struct {
+    uint32_t used;
+    uint32_t type;          // CRYPTO_KEY_HMAC / CRYPTO_KEY_CHACHA / 0
+    uint64_t generation;
+    uint64_t owner;         // opaque CSpace identifier (0 when free)
+} crypto_vault_slot_t;
+
+// Copy up to `max` slots (index 0..CRYPTO_MAX_KEYS-1). Returns the number
+// copied.
+uint32_t crypto_vault_slots(crypto_vault_slot_t *out, uint32_t max);
+
 // Initialize the vault with the entropy source `rng` (must return 64 bits of
 // unpredictable value; the kernel passes random_u64, the host harness a test
 // PRNG). Safe to call once at boot.

@@ -77,6 +77,33 @@ uint64_t sched_block_retry(uint64_t sp);
 int sched_wake_sleepers(uint64_t now_ns);
 task_t *sched_current(void);
 task_t *sched_first(void);
+
+// Bounded, lock-safe task snapshot for telemetry (System Monitor). Copies the
+// fields the UI needs for every scheduled task (threads included) and returns
+// the number copied (at most `max`). The snapshot is taken under the scheduler
+// lock, so the pointers are never dereferenced after the lock is released.
+#define SCHED_SNAPSHOT_MAX 64
+#define SCHED_SNAP_THREAD  (1u << 0)
+#define SCHED_SNAP_EL0     (1u << 1)
+#define SCHED_SNAP_SERVICE (1u << 2)
+#define SCHED_SNAP_DRIVER  (1u << 3)
+#define SCHED_SNAP_WINDOW  (1u << 4)
+#define SCHED_SNAP_CONSOLE (1u << 5)
+#define SCHED_SNAP_VFS     (1u << 6)
+
+typedef struct {
+    uint64_t id;
+    uint64_t tgid;
+    uint64_t parent_id;
+    uint64_t start_ms;
+    uint64_t ttbr0_pa;
+    uint64_t cspace_id;      // opaque CSpace identifier (telemetry matching)
+    uint32_t state;
+    uint32_t flags;
+    char     name[TASK_NAME_MAX];
+} sched_snapshot_t;
+
+int sched_snapshot(sched_snapshot_t *out, int max);
 // Look up a task by id under the scheduler lock and run fn(task, ctx). Returns
 // fn's value, or 0 when the task does not exist. fn must not take sched_lock.
 int sched_with_task(uint64_t id, int (*fn)(task_t *, void *), void *ctx);

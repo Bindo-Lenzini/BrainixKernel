@@ -358,6 +358,20 @@ void ipc_ring_init(void) {
     spinlock_unlock_irqrestore(&g_ring_lock, st);
 }
 
+void ipc_ring_stats(uint32_t *live, uint64_t *bytes) {
+    uint32_t n = 0;
+    uint64_t b = 0;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_ring_lock);
+    for (int i = 0; i < IPC_RING_MAX; i++) {
+        if (!g_rings[i].used) continue;
+        n++;
+        b += g_rings[i].total_len;
+    }
+    spinlock_unlock_irqrestore(&g_ring_lock, st);
+    if (live) *live = n;
+    if (bytes) *bytes = b;
+}
+
 int ipc_ring_create(cspace_t *prod_cs, cspace_t *cons_cs,
                     uint32_t entries, uint32_t slot_size,
                     uint32_t *out_prod_cap, uint32_t *out_cons_cap) {

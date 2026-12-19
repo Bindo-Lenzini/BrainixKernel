@@ -1,6 +1,7 @@
 #include "user.h"
 #include "libc.h"
 #include "vfs.h"
+#include <sysinfo_abi.h>
 
 #define IPC_SHARED_TEST_VA 0x30000000ULL
 #define IPC_SHARED_ALIAS_VA (IPC_SHARED_TEST_VA + IPC_SHARED_PAGE_SIZE)
@@ -496,6 +497,50 @@ static int wait_child(int child) {
         if (status == IPC_EAGAIN) yield();
     }
     return status;
+}
+
+// Telemetry / introspection ABI (SYS_SYSINFO, SYS_PROCINFO, SYS_CAPINFO).
+// The calls are read-only: the summary, a process-table entry, and one slot of
+// *this* task's CSpace. Out-of-range or short-buffer requests must be refused
+// with a negative errno.
+static int run_sysinfo_tests(void) {
+    int ok = 1;
+    brainix_sysinfo_t info;
+    memset(&info, 0, sizeof(info));
+    long r = brainix_sysinfo(&info, sizeof(info));
+    if (r != 0) {
+        printf("[sysinfo] SYS_SYSINFO returned %d\n", (int)r);
+        return 1;
+    }
+    if (info.version != BRAINIX_SYSINFO_VERSION || info.cpu_count == 0 ||
+        info.ram_total_bytes == 0 || info.task_count == 0 ||
+        info.thread_count < info.task_count)
+        ok = 0;
+
+    brainix_proc_t p;
+    memset(&p, 0, sizeof(p));
+    if (ok && brainix_procinfo(0, &p, sizeof(p)) != 0) ok = 0;
+    if (ok && (p.name[0] == 0 || p.threads == 0 || p.state > BRAINIX_PROC_EXITING))
+        ok = 0;
+
+    brainix_capinfo_t c;
+    memset(&c, 0, sizeof(c));
+    if (ok && brainix_capinfo(0, &c, sizeof(c)) != 0) ok = 0;
+    // Slot 0 of a task CSpace is its root CAP_TYPE_SERVICE capability (6).
+    if (ok && (c.type != 6 || c.rights == 0 || c.generation == 0)) ok = 0;
+
+    // Denials: short buffer, null pointer, unknown process, free slot.
+    if (ok && brainix_sysinfo(&info, sizeof(info) - 1) != -EINVAL) ok = 0;
+    if (ok && brainix_sysinfo(0, sizeof(info)) != -EINVAL) ok = 0;
+    if (ok && brainix_procinfo(0xFFFF, &p, sizeof(p)) != -ENOENT) ok = 0;
+    if (ok && brainix_capinfo(63, &c, sizeof(c)) != -ENOENT) ok = 0;
+
+    if (!ok) {
+        puts("[sysinfo] telemetry ABI checks failed");
+        return 1;
+    }
+    puts("[sysinfo] summary, process table and CSpace introspection passed");
+    return 0;
 }
 
 static int run_posix_signal_tests(void) {
@@ -2474,6 +2519,7 @@ int main(int argc, char **argv) {
     failures += run_posix_exec_tests();
     failures += run_posix_pi_futex_tests();
     failures += run_posix_signal_tests();
+    failures += run_sysinfo_tests();
 
     if (console_stdio_requires_capability()) {
         puts("[console] stdin/stdout require the inherited IPC capability");

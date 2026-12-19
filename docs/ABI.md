@@ -5,7 +5,7 @@ The canonical table is [`include/brainix_abi.h`](../include/brainix_abi.h);
 the snapshot is [`scripts/abi-frozen.txt`](../scripts/abi-frozen.txt); the gate
 is [`scripts/check-abi.sh`](../scripts/check-abi.sh).
 
-Current version: **2.0.0** (see `BRAINIX_ABI_VERSION_*`).
+Current version: **2.1.0** (see `BRAINIX_ABI_VERSION_*`).
 
 ## 1. Versioning policy
 
@@ -46,6 +46,7 @@ The full table lives in `include/brainix_abi.h`. The ranges are:
 | 89–113 | POSIX/musl foundation: identity, time, mmap, signals, fcntl, iovec, paths | `-errno` |
 | 114–139 | POSIX descriptors/processes: `read`/`write`/`close`, `fork`/`clone`, `wait4`/`waitid`, `poll`, `futex`, scheduler | `-errno` |
 | 140–181 | Process groups, rlimits, file metadata, namespace, rusage, affinity, `execve` | `-errno` |
+| 184–186 | Telemetry and read-only introspection (`SYS_SYSINFO`, `SYS_PROCINFO`, `SYS_CAPINFO`); see `docs/DESKTOP.md` | `-errno` |
 | 274 | `SYS_GET_ROBUST_LIST` (Linux-compatible number) | `-errno` |
 
 `BRAINIX_ABI_SYS_MAX` is the largest number in the table (currently 274,
@@ -65,6 +66,10 @@ The ABI structs are the ones in:
   `svc_ipc_bind_t`.
 - [`include/ipc_ring_proto.h`](../include/ipc_ring_proto.h): the SPSC ring
   header and slot layout.
+- [`include/sysinfo_abi.h`](../include/sysinfo_abi.h): `brainix_sysinfo_t`,
+  `brainix_proc_t`, `brainix_capinfo_t` and their flags. The telemetry calls are
+  capability-gated: a task can read the system summary and its *own* CSpace
+  slots, never another task's table, and no key material is exposed.
 
 These are the frozen layout. A field may only be added at the end of a struct
 if all existing fields keep their offsets and sizes; otherwise it is a MAJOR

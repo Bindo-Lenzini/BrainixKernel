@@ -27,6 +27,9 @@
 // POSIX-shaped structures and constants shared with the kernel.
 #include <posix_abi.h>
 
+// Telemetry and read-only introspection (SYS_SYSINFO/PROCINFO/CAPINFO).
+#include <sysinfo_abi.h>
+
 // Zero-copy IPC ring layout and helpers.
 #include <ipc_ring_proto.h>
 

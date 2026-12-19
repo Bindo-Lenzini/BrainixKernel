@@ -120,6 +120,9 @@ C_SOURCES := \
     $(SRC_DIR)/editor.c \
     $(SRC_DIR)/wm.c \
     $(SRC_DIR)/icons.c \
+    $(SRC_DIR)/ui.c \
+    $(SRC_DIR)/sysmon.c \
+    $(SRC_DIR)/vault_ui.c \
     $(SRC_DIR)/files.c \
     $(SRC_DIR)/startmenu.c \
     $(SRC_DIR)/rtc.c \
@@ -141,6 +144,7 @@ C_SOURCES := \
     $(SRC_DIR)/sha256.c \
     $(SRC_DIR)/sha256_selftest.c \
     $(SRC_DIR)/cryptovault.c \
+    $(SRC_DIR)/sysinfo.c \
     $(SRC_DIR)/sbuf.c \
     $(SRC_DIR)/ipc_ring.c \
     $(SRC_DIR)/random.c \

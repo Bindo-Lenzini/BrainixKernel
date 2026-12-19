@@ -23,6 +23,20 @@
 
 static crypto_key_t g_keys[CRYPTO_MAX_KEYS];
 static spinlock_t   g_vault_lock = SPINLOCK_INIT;
+
+// Telemetry counters (relaxed atomics: the UI only needs approximate totals).
+static volatile uint32_t g_op_generate;
+static volatile uint32_t g_op_mac;
+static volatile uint32_t g_op_verify;
+static volatile uint32_t g_op_encrypt;
+static volatile uint32_t g_op_decrypt;
+static volatile uint32_t g_op_destroy;
+static volatile uint32_t g_op_denied;
+
+static inline void vault_count(volatile uint32_t *counter) {
+    __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+}
+static inline void vault_denied(void) { vault_count(&g_op_denied); }
 static uint64_t (*g_rng)(void);
 
 // ---------------------------------------------------------------------------
@@ -127,14 +141,14 @@ static void release_reserved(cspace_t *cs, uint32_t slot);
 static int key_slot_from_handle(cspace_t *cs, const crypto_handle_t *h,
                                 uint32_t right, uint32_t *slot_out) {
     if (!cs || !h || !slot_out) return CRYPTO_EINVAL;
-    if (h->index >= CSPACE_SIZE) return CRYPTO_EINVAL;
+    if (h->index >= CSPACE_SIZE) { vault_denied(); return CRYPTO_EINVAL; }
     cap_t c;
-    if (cap_lookup(cs, h->index, &c) != 0) return CRYPTO_ENOENT;
-    if (c.generation != h->generation) return CRYPTO_ENOENT;  // stale handle
-    if (c.type != CAP_TYPE_CRYPTO_KEY) return CRYPTO_EPERM;
-    if ((c.rights & right) != right) return CRYPTO_EPERM;
+    if (cap_lookup(cs, h->index, &c) != 0) { vault_denied(); return CRYPTO_ENOENT; }
+    if (c.generation != h->generation) { vault_denied(); return CRYPTO_ENOENT; }
+    if (c.type != CAP_TYPE_CRYPTO_KEY) { vault_denied(); return CRYPTO_EPERM; }
+    if ((c.rights & right) != right) { vault_denied(); return CRYPTO_EPERM; }
     uint32_t slot = (uint32_t)c.object_ptr;
-    if (slot >= CRYPTO_MAX_KEYS) return CRYPTO_EINVAL;
+    if (slot >= CRYPTO_MAX_KEYS) { vault_denied(); return CRYPTO_EINVAL; }
     *slot_out = slot;
     return CRYPTO_OK;
 }
@@ -155,6 +169,40 @@ static int slot_owned_locked(cspace_t *cs, const crypto_handle_t *h,
 // ---------------------------------------------------------------------------
 // Public API.
 // ---------------------------------------------------------------------------
+
+uint32_t crypto_vault_slots(crypto_vault_slot_t *out, uint32_t max) {
+    if (!out) return 0;
+    uint32_t n = 0;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_vault_lock);
+    for (uint32_t i = 0; i < CRYPTO_MAX_KEYS && n < max; i++) {
+        out[n].used = g_keys[i].used ? 1u : 0u;
+        out[n].type = g_keys[i].used ? g_keys[i].type : 0u;
+        out[n].generation = g_keys[i].generation;
+        out[n].owner = g_keys[i].used
+            ? (uint64_t)(uintptr_t)g_keys[i].owner_cspace : 0;
+        n++;
+    }
+    spinlock_unlock_irqrestore(&g_vault_lock, st);
+    return n;
+}
+
+void crypto_vault_stats(crypto_vault_stats_t *out) {
+    if (!out) return;
+    uint32_t used = 0;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_vault_lock);
+    for (int i = 0; i < CRYPTO_MAX_KEYS; i++)
+        if (g_keys[i].used) used++;
+    spinlock_unlock_irqrestore(&g_vault_lock, st);
+    out->keys_used = used;
+    out->keys_max = CRYPTO_MAX_KEYS;
+    out->generate = __atomic_load_n(&g_op_generate, __ATOMIC_RELAXED);
+    out->mac = __atomic_load_n(&g_op_mac, __ATOMIC_RELAXED);
+    out->verify = __atomic_load_n(&g_op_verify, __ATOMIC_RELAXED);
+    out->encrypt = __atomic_load_n(&g_op_encrypt, __ATOMIC_RELAXED);
+    out->decrypt = __atomic_load_n(&g_op_decrypt, __ATOMIC_RELAXED);
+    out->destroy = __atomic_load_n(&g_op_destroy, __ATOMIC_RELAXED);
+    out->denied = __atomic_load_n(&g_op_denied, __ATOMIC_RELAXED);
+}
 
 void crypto_vault_init(uint64_t (*rng)(void)) {
     g_rng = rng;
@@ -242,6 +290,7 @@ int crypto_vault_generate(cspace_t *cs, uint32_t type, crypto_handle_t *out) {
 
     out->index = cap_idx;
     out->generation = c.generation;
+    vault_count(&g_op_generate);
     return CRYPTO_OK;
 }
 
@@ -261,6 +310,7 @@ int crypto_vault_mac(cspace_t *cs, const crypto_handle_t *h,
     }
     hmac_sha256(g_keys[slot].key, CRYPTO_KEY_SIZE, msg, msglen, out);
     spinlock_unlock_irqrestore(&g_vault_lock, st);
+    vault_count(&g_op_mac);
     return CRYPTO_OK;
 }
 
@@ -292,7 +342,9 @@ int crypto_vault_verify(cspace_t *cs, const crypto_handle_t *h,
 
     int ok = ct_equal(expect, mac, CRYPTO_MAC_SIZE);
     for (int i = 0; i < CRYPTO_MAC_SIZE; i++) expect[i] = 0;
-    return ok ? CRYPTO_OK : CRYPTO_EINVAL;
+    if (!ok) { vault_denied(); return CRYPTO_EINVAL; }
+    vault_count(&g_op_verify);
+    return CRYPTO_OK;
 }
 
 static int chacha_op(cspace_t *cs, const crypto_handle_t *h,
@@ -316,6 +368,8 @@ static int chacha_op(cspace_t *cs, const crypto_handle_t *h,
 
     chacha20_xor(key, nonce, in, len, out);
     for (int i = 0; i < CRYPTO_KEY_SIZE; i++) key[i] = 0;
+    if (right == CAP_RIGHT_WRITE) vault_count(&g_op_encrypt);
+    else vault_count(&g_op_decrypt);
     return CRYPTO_OK;
 }
 
@@ -346,8 +400,9 @@ int crypto_vault_destroy(cspace_t *cs, const crypto_handle_t *h) {
     if (owned) wipe_slot_locked(slot);
     spinlock_unlock_irqrestore(&g_vault_lock, st);
 
-    if (!owned) return CRYPTO_ENOENT;
+    if (!owned) { vault_denied(); return CRYPTO_ENOENT; }
     cap_revoke(cs, h->index, 0);
+    vault_count(&g_op_destroy);
     return CRYPTO_OK;
 }
 

@@ -89,6 +89,10 @@ int ipc_ring_map(cspace_t *cs, uint32_t cap_idx, uint64_t va,
 // IPC_RING_ENOENT if no such mapping exists.
 int ipc_ring_unmap(cspace_t *cs, uint64_t va);
 
+// Read-only telemetry: number of live ring channels and their total mapped
+// bytes. Used by SYS_SYSINFO / the System Monitor.
+void ipc_ring_stats(uint32_t *live, uint64_t *bytes);
+
 // Return metadata for a live endpoint capability (role, geometry, doorbell,
 // whether the peer end is closed).
 int ipc_ring_info(cspace_t *cs, uint32_t cap_idx, ipc_ring_info_t *out);

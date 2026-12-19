@@ -1021,6 +1021,40 @@ int sched_with_task(uint64_t id, int (*fn)(task_t *, void *), void *ctx) {
     return result;
 }
 
+int sched_snapshot(sched_snapshot_t *out, int max) {
+    if (!out || max <= 0) return 0;
+    int n = 0;
+    spinlock_irq_state_t irq_state = spinlock_lock_irqsave(&sched_lock);
+    if (g_head) {
+        task_t *p = g_head;
+        do {
+            if (n >= max) break;
+            sched_snapshot_t *e = &out[n++];
+            e->id = p->id;
+            e->tgid = p->tgid;
+            e->parent_id = p->parent_id;
+            e->start_ms = p->start_ms;
+            e->ttbr0_pa = (p->mm && !p->is_thread) ? p->mm->ttbr0_pa : 0;
+            e->cspace_id = (uint64_t)(uintptr_t)p->cspace;
+            e->state = (uint32_t)p->state;
+            uint32_t flags = 0;
+            if (p->is_thread) flags |= SCHED_SNAP_THREAD;
+            if (p->mm && p->mm->ttbr0_pa) flags |= SCHED_SNAP_EL0;
+            if (p->smmu_rid_count) flags |= SCHED_SNAP_DRIVER;
+            if (p->to_window) flags |= SCHED_SNAP_WINDOW;
+            if (p->console_server) flags |= SCHED_SNAP_CONSOLE;
+            if (p->vfs_backend) flags |= SCHED_SNAP_VFS;
+            if (p->service) flags |= SCHED_SNAP_SERVICE;
+            e->flags = flags;
+            for (int i = 0; i < TASK_NAME_MAX; i++) e->name[i] = p->name[i];
+            e->name[TASK_NAME_MAX - 1] = 0;
+            p = p->next;
+        } while (p != g_head);
+    }
+    spinlock_unlock_irqrestore(&sched_lock, irq_state);
+    return n;
+}
+
 int sched_with_task_group(uint64_t pgid, int (*fn)(task_t *, void *),
                           void *ctx) {
     if (!fn) return 0;

@@ -58,6 +58,10 @@
 // Initialize the shared-buffer subsystem. Safe to call once at boot.
 void sbuf_init(void);
 
+// Read-only telemetry: number of live buffers and their total backing bytes.
+// Used by SYS_SYSINFO / the System Monitor. Takes the sbuf lock briefly.
+void sbuf_stats(uint32_t *live, uint64_t *bytes);
+
 // Create a shared buffer of `len` bytes (rounded up to a page) backed by
 // contiguous pinned physical pages, and mint a CAP_TYPE_SBUF capability in
 // `cs` that authorizes it (always carries CAP_RIGHT_REVOKE so the owner can

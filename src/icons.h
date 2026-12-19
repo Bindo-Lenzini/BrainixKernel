@@ -18,4 +18,11 @@ void icon_draw_recycle (int x, int y, int selected);
 // Иконка "Персонализация" — шестерёнка.
 void icon_draw_settings(int x, int y, int selected);
 
+// Desktop set (BKOS): Crypto Vault padlock, Network Shares globe, Initrd
+// Mount disc and the System Monitor chart.
+void icon_draw_vault   (int x, int y, int selected);
+void icon_draw_network (int x, int y, int selected);
+void icon_draw_initrd  (int x, int y, int selected);
+void icon_draw_monitor (int x, int y, int selected);
+
 #endif

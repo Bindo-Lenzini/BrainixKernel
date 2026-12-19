@@ -42,6 +42,9 @@ A BKOS program includes [`include/bkos.h`](../include/bkos.h):
 - `<brainix_abi.h>` — the frozen syscall table and ABI version;
 - `<posix_abi.h>` — `posix_stat_t`, `posix_timespec_t`, `posix_iovec_t`,
   `posix_pollfd_t`, `posix_sigaction_t`, `posix_siginfo_t`, errno and flags;
+- `<sysinfo_abi.h>` — `brainix_sysinfo_t`, `brainix_proc_t`,
+  `brainix_capinfo_t` for the telemetry calls (`SYS_SYSINFO` 184,
+  `SYS_PROCINFO` 185, `SYS_CAPINFO` 186);
 - `<ipc_ring_proto.h>` — the SPSC zero-copy ring layout and helpers;
 - `<vfs_protocol.h>`, `<netd_proto.h>`, `<blkd_proto.h>`,
   `<inputd_proto.h>`, `<gpud_proto.h>` — service wire protocols;
@@ -113,7 +116,16 @@ hello from BKOS (ABI v2.0, syscalls 0..274)
 - User pointers are validated by the kernel: an unmapped address yields
   `EFAULT`, not a kernel fault. `copy_from_user`/`copy_to_user` handle PAN.
 
-## 5. Services and capabilities
+## 5. The desktop
+
+The graphical desktop (top bar, window manager, System Monitor, Crypto Vault &
+Capabilities, terminal) is documented in
+[`docs/DESKTOP.md`](DESKTOP.md). It is a kernel-side GUI task; the windows read
+live telemetry through the kernel-side `sysinfo_*` API, and userland programs
+reach the same data through the three telemetry syscalls (a task can read the
+system summary and its own CSpace slots only).
+
+## 6. Services and capabilities
 
 A program talks to a service by holding an IPC endpoint capability. The
 service authority template (`svc_authority_t` in
@@ -122,7 +134,7 @@ endpoint bindings a service may hold; a restart cannot escalate. Device
 drivers additionally own SMMU streams, so their DMA is bounded by the
 stage-2 tables (see [`docs/HARDENING.md`](HARDENING.md)).
 
-## 6. Testing
+## 7. Testing
 
 - `make host-test` runs the host-side regression and fuzz tests.
 - `make smoke` boots QEMU and requires `SMOKE_OK`,
@@ -130,7 +142,7 @@ stage-2 tables (see [`docs/HARDENING.md`](HARDENING.md)).
 - Inside the guest, run `test` for the full self-test, or the individual
   programs (`smpstress`, `drvcrash`, `smmufault`, `ringdemo`, `sbufdemo`).
 
-## 7. Current limits
+## 8. Current limits
 
 - **Static binaries only**: there is no dynamic linker or shared-library
   loader. Every program links `libc.c` and `crt0.S` statically.
@@ -141,5 +153,8 @@ stage-2 tables (see [`docs/HARDENING.md`](HARDENING.md)).
   server.
 - **Limited libc**: `printf` is a small subset (`%s %d %u %x %c %% %p`), and
   there is no `malloc` beyond `brk`/`mmap`.
+- **The reference desktop mockup is a design target, not a screenshot of the
+  current system**: mounts, network shares, trash semantics, a PTY terminal and
+  GPU acceleration are deferred (see `docs/DESKTOP.md`).
 - **ABI is versioned but not yet frozen across major releases**: see
   [`docs/ABI.md`](ABI.md) for the compatibility promise.

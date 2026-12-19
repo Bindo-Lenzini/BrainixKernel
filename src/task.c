@@ -21,6 +21,7 @@
 #include "smmu.h"
 #include "random.h"
 #include "pac.h"
+#include "cpu.h"
 #include <posix_abi.h>
 
 #define FRAME_SIZE 0x120
@@ -128,6 +129,9 @@ static task_t *alloc_task(const char *name,
 
     copy_name(t, name);
     t->id         = __atomic_add_fetch(&g_next_id, 1, __ATOMIC_RELAXED);
+#ifndef CPU_HOST_TEST
+    t->start_ms   = now_ms();
+#endif
     t->tgid       = t->id;
     // A freshly created task starts as the leader of its own process group
     // and session; fork/thread clone inherit these from the parent.
@@ -866,6 +870,7 @@ task_t *task_fork_clone(task_t *parent, uint64_t new_l0, uint16_t new_asid,
     child->sid        = parent->sid;
     child->pac_lo     = parent->pac_lo;
     child->pac_hi     = parent->pac_hi;
+    child->start_ms   = parent->start_ms;
     child->fs->umask = parent->fs->umask;
     child->mm->heap_end = parent->mm->heap_end;
     child->mm->mmap_base = parent->mm->mmap_base;
@@ -1039,6 +1044,7 @@ task_t *task_clone_thread(task_t *parent, uint64_t user_sp, uint64_t tls,
     child->sid        = parent->sid;
     child->pac_lo     = parent->pac_lo;
     child->pac_hi     = parent->pac_hi;
+    child->start_ms   = parent->start_ms;
     child->console_status = parent->console_status;
     child->console_rows = parent->console_rows;
     child->console_cols = parent->console_cols;

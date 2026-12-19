@@ -39,7 +39,7 @@
 // Version of the published ABI. Bump MAJOR for a breaking change, MINOR for a
 // backward-compatible addition, PATCH for documentation/errata only.
 #define BRAINIX_ABI_VERSION_MAJOR 2
-#define BRAINIX_ABI_VERSION_MINOR 0
+#define BRAINIX_ABI_VERSION_MINOR 1
 #define BRAINIX_ABI_VERSION_PATCH 0
 #define BRAINIX_ABI_VERSION \
     ((BRAINIX_ABI_VERSION_MAJOR << 16) | BRAINIX_ABI_VERSION_MINOR)
@@ -239,6 +239,11 @@
 #define SYS_EXECVE               181
 #define SYS_SMMU_FAULT_ARM       182
 #define SYS_SMMU_FAULT_POLL      183
+// Telemetry / read-only introspection (BKOS System Monitor and the Crypto
+// Vault & Capabilities window). See <sysinfo_abi.h>.
+#define SYS_SYSINFO              184
+#define SYS_PROCINFO             185
+#define SYS_CAPINFO              186
 #define SYS_GET_ROBUST_LIST      274
 
 #endif // BRAINIX_ABI_H

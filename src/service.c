@@ -352,6 +352,7 @@ void service_poll(void) {
             svc->inst.state = SVC_STOPPED;
             continue;
         }
+        t->service = 1;
         // Grant exactly the bounded authority: never more than registered.
         if (cap_mint_template(t->cspace, auth->caps, auth->cap_count) != 0) {
             uart_puts("[svc] restart ");

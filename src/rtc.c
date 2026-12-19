@@ -66,6 +66,47 @@ void rtc_format_hm_utc3(char *buf, int max) {
     (void)max;
 }
 
+void rtc_format_bar_utc3(char *buf, int max) {
+    static const char *wd[7] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+    static const char *mon[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    int y, mo, d, h, mi, s;
+    rtc_get(3, &y, &mo, &d, &h, &mi, &s);
+    if (mo < 1 || mo > 12) mo = 1;
+    if (d < 1 || d > 31) d = 1;
+    int yy = y - (mo < 3 ? 1 : 0);
+    int w = (yy + yy / 4 - yy / 100 + yy / 400 + t[mo - 1] + d) % 7;
+    if (w < 0) w += 7;
+
+    int i = 0;
+    put2(buf, &i, h);
+    buf[i++] = ':';
+    put2(buf, &i, mi);
+    buf[i++] = ' ';
+    buf[i++] = '-';
+    buf[i++] = ' ';
+    for (int j = 0; wd[w][j]; j++) buf[i++] = wd[w][j];
+    buf[i++] = ',';
+    buf[i++] = ' ';
+    for (int j = 0; mon[mo - 1][j]; j++) buf[i++] = mon[mo - 1][j];
+    buf[i++] = ' ';
+    if (d >= 10) buf[i++] = (char)('0' + d / 10);
+    buf[i++] = (char)('0' + d % 10);
+    buf[i++] = ',';
+    buf[i++] = ' ';
+    buf[i++] = (char)('0' + (y / 1000) % 10);
+    buf[i++] = (char)('0' + (y / 100) % 10);
+    buf[i++] = (char)('0' + (y / 10) % 10);
+    buf[i++] = (char)('0' + y % 10);
+    if (i >= max) i = max - 1;
+    buf[i] = 0;
+}
+
 void rtc_format_full_utc3(char *buf, int max) {
     int y, mo, d, h, mi, s;
     rtc_get(3, &y, &mo, &d, &h, &mi, &s);

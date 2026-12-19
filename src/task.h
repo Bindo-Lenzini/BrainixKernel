@@ -139,12 +139,19 @@ typedef struct task {
     cspace_t *cspace;    // Capability Space (Этап 2)
     uint64_t      sp_saved;
     uint64_t      id;
+    // CNTPCT wall-clock (ms) when the task was created. fork/thread clone
+    // inherit it, so "age" in the System Monitor is the process age, not the
+    // thread age.
+    uint64_t      start_ms;
     char          name[TASK_NAME_MAX];
     task_state_t  state;
     struct task  *next;
     int           to_window;
     int           console_server;
     int           vfs_backend;
+    // Set by the supervisor when this task is a supervised EL0 service
+    // instance (telemetry: the System Monitor labels it as a service).
+    int           service;
     uint64_t      kstack_base;
     // Process-level resources (shared by threads, copied by fork).
     task_mm_t      *mm;

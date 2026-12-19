@@ -18,4 +18,7 @@ void rtc_format_hm_utc3(char *buf, int max);
 // Форматирует "DD/MM HH:MM" (UTC+3).
 void rtc_format_full_utc3(char *buf, int max);
 
+// Форматирует "HH:MM — Wed, Dec 16, 2026" (UTC+3) для верхней панели.
+void rtc_format_bar_utc3(char *buf, int max);
+
 #endif
