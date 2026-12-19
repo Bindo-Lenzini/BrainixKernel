@@ -20,6 +20,14 @@
 #include "libc.h"
 #include "user.h"
 
+static void sleep_ms(unsigned ms) {
+    posix_timespec_t ts;
+    ts.tv_sec = (posix_time_t)(ms / 1000u);
+    ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000LL;
+    (void)nanosleep(&ts, 0);
+}
+
+
 #define CAP_TYPE_MMIO      7
 #define CAP_RIGHT_READ     0x01
 #define CAP_RIGHT_WRITE    0x02
@@ -102,7 +110,7 @@ int main(int argc, char **argv) {
                 dlog("[uartd] fault did not fault?!\n");
                 exit(2);
             }
-            yield();
+            sleep_ms(1);
         }
     }
 
@@ -118,7 +126,7 @@ int main(int argc, char **argv) {
             last = n;
             dlog_irq("[uartd] uart irq count=", n, frv);
         }
-        yield();
+        sleep_ms(1);
     }
     return 0;
 }

@@ -293,6 +293,11 @@ void service_on_task_exit(struct task *task, uint64_t exit_code) {
                 gpu_ring_clear();
                 gpu_set_driver_task(0);
             }
+            if (name_eq(g_services[i].name, "compositord")) {
+                // The scanout owner is gone: give the kernel framebuffer back
+                // so the desktop does not freeze on the dead compositor's image.
+                gpu_scanout_release();
+            }
             int pending = svc_inst_on_exit(&g_services[i].inst, task->id,
                                            task->cspace);
             uart_puts("[svc] exit ");

@@ -110,6 +110,14 @@ typedef struct {
 #define RING_SIZE    PAGE_ROUND(sizeof(netd_ring_t))
 
 static void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+static void sleep_ms(unsigned ms) {
+    posix_timespec_t ts;
+    ts.tv_sec = (posix_time_t)(ms / 1000u);
+    ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000LL;
+    (void)nanosleep(&ts, 0);
+}
+
 static void cache_invalidate(void *addr, uint64_t len) {
     // Use dc civac (clean + invalidate), not dc ivac: at EL0 only DC CVAU,
     // DC CVAC and DC CIVAC are accessible (gated by SCTLR_EL1.UCI); DC IVAC is
@@ -380,6 +388,7 @@ int main(int argc, char **argv) {
         // Drain TX: kernel posted a frame, send it on the device. The single TX
         // buffer is only reused after the device has consumed the previous
         // descriptor (bounded wait, mirroring the kernel driver's busy-wait).
+        int did_work = 0;
         uint32_t tx_tail = ring->tx_tail;
         while (ring->tx_head != tx_tail) {
             uint32_t slot = tx_tail % NETD_RING_ENTRIES;
@@ -421,6 +430,7 @@ int main(int argc, char **argv) {
             cache_clean((void *)((uint8_t *)dma + DMA_TX_AVAIL_OFF), 0x1000);
             queue_notify(&io, &g_txq);
             tx_inflight = 1;   // the device is consuming the posted descriptor
+            did_work = 1;
             // Advance the ring consumer.
             tx_tail++;
         }
@@ -434,6 +444,7 @@ int main(int argc, char **argv) {
             uint32_t id = g_rxq.used->ring[slot].id;
             uint32_t len = g_rxq.used->ring[slot].len;
             rx_last_used++;
+            did_work = 1;
             // Device error: a completion for a buffer we never posted, or a
             // double completion for a buffer the device already returned.
             if (id >= g_rx_count || !g_rx_in_flight[id]) continue;
@@ -471,7 +482,8 @@ int main(int argc, char **argv) {
             cache_clean((void *)((uint8_t *)dma + DMA_RX_AVAIL_OFF), 0x1000);
             queue_notify(&io, &g_rxq);
         }
-        yield();
+        if (did_work) yield();
+        else          sleep_ms(1);
     }
     return 0;
 }

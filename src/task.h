@@ -237,6 +237,13 @@ typedef struct task {
     uint64_t      fp_state[FP_STATE_WORDS] __attribute__((aligned(16)));
 } task_t;
 
+// Idle tasks are the per-CPU WFI loops; telemetry classifies them by name
+// because an AP can run a different slot's idle task object.
+static inline int task_is_idle_task(const task_t *t) {
+    return t && t->name[0] == 'i' && t->name[1] == 'd' && t->name[2] == 'l' &&
+           t->name[3] == 'e' && t->name[4] == 0;
+}
+
 static inline void task_clear_service_roles(task_t *task) {
     if (!task) return;
     task->console_server = 0;

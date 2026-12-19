@@ -211,7 +211,34 @@ static void draw_cpu_tab(int cx, int cy, int cw, int ch) {
     draw_cpu_card(cx + 14, top, card_w, card_h);
     draw_ram_card(cx + 14 + card_w + gap, top, card_w, card_h);
 
-    int ty = top + card_h + 18;
+    int ty = top + card_h + 6;
+    {
+        char line[64];
+        char n1[12], n2[12], n3[12], n4[12], n5[8];
+        ui_fmt_u64(fb_phys_width(), n1, sizeof(n1));
+        ui_fmt_u64(fb_phys_height(), n2, sizeof(n2));
+        ui_fmt_u64(fb_width(), n3, sizeof(n3));
+        ui_fmt_u64(fb_height(), n4, sizeof(n4));
+        ui_fmt_u64(fb_scale(), n5, sizeof(n5));
+        int i = 0;
+        const char *p = "Display ";
+        for (int j = 0; p[j]; j++) line[i++] = p[j];
+        for (int j = 0; n1[j]; j++) line[i++] = n1[j];
+        line[i++] = 'x';
+        for (int j = 0; n2[j]; j++) line[i++] = n2[j];
+        const char *m = "  ·  UI ";
+        for (int j = 0; m[j]; j++) line[i++] = m[j];
+        for (int j = 0; n3[j]; j++) line[i++] = n3[j];
+        line[i++] = 'x';
+        for (int j = 0; n4[j]; j++) line[i++] = n4[j];
+        const char *q = " @";
+        for (int j = 0; q[j]; j++) line[i++] = q[j];
+        for (int j = 0; n5[j]; j++) line[i++] = n5[j];
+        line[i++] = 'x';
+        line[i] = 0;
+        ui_text_small(cx + 16, ty, line, CLR_DIM, 0);
+    }
+    ty += 22;
     if (ty + 30 < cy + ch) draw_proc_table(cx, ty, cw, cy + ch);
 }
 

@@ -1,6 +1,14 @@
 #include "vfs.h"
 #include "libc.h"
 
+static void sleep_ms(unsigned ms) {
+    posix_timespec_t ts;
+    ts.tv_sec = (posix_time_t)(ms / 1000u);
+    ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000LL;
+    (void)nanosleep(&ts, 0);
+}
+
+
 #define VFS_MAX_OPEN_FILES 6
 
 typedef struct {
@@ -35,19 +43,19 @@ static int valid_open_request(const vfs_open_request_t *request,
     return 0;
 }
 
-static void handle_open_request(void) {
+static int handle_open_request(void) {
     vfs_open_request_t request;
     int endpoint = -1;
     unsigned int rights = 0;
     long received = ipc_recv_endpoint(VFS_SERVER_FD, &request,
                                       sizeof(request), &endpoint, &rights);
-    if (received <= 0 || endpoint < 0) return;
+    if (received <= 0 || endpoint < 0) return 0;
 
     if (!valid_open_request(&request, received) ||
         rights != (IPC_RIGHT_SEND | IPC_RIGHT_RECEIVE)) {
         send_open_reply(endpoint, -1);
         close_backend(endpoint);
-        return;
+        return 1;
     }
 
     int slot = -1;
@@ -60,14 +68,14 @@ static void handle_open_request(void) {
     if (slot < 0) {
         send_open_reply(endpoint, -1);
         close_backend(endpoint);
-        return;
+        return 1;
     }
 
     int file_fd = open_backend(request.path, request.flags);
     if (file_fd < 0) {
         send_open_reply(endpoint, -1);
         close_backend(endpoint);
-        return;
+        return 1;
     }
 
     unsigned int file_rights =
@@ -83,20 +91,21 @@ static void handle_open_request(void) {
         !send_open_reply(endpoint, 0)) {
         close_backend(file_fd);
         close_backend(endpoint);
-        return;
+        return 1;
     }
 
     open_files[slot].endpoint = endpoint;
     open_files[slot].file_fd = file_fd;
+    return 1;
 }
 
-static void handle_file_request(vfs_open_file_t *file) {
+static int handle_file_request(vfs_open_file_t *file) {
     vfs_io_request_t request;
     long received = ipc_recv(file->endpoint, &request, sizeof(request));
-    if (received == IPC_EAGAIN) return;
+    if (received == IPC_EAGAIN) return 0;
     if (received == 0) {
         close_open_file(file);
-        return;
+        return 1;
     }
 
     vfs_io_reply_t reply = {
@@ -108,7 +117,7 @@ static void handle_file_request(vfs_open_file_t *file) {
         request.length > VFS_IO_DATA_MAX) {
         if (ipc_send_wait(file->endpoint, &reply, VFS_IO_HEADER_SIZE) < 0)
             close_open_file(file);
-        return;
+        return 1;
     }
 
     if (request.operation == VFS_OP_READ &&
@@ -169,6 +178,7 @@ static void handle_file_request(vfs_open_file_t *file) {
     long reply_size = VFS_IO_HEADER_SIZE + reply.length;
     if (ipc_send_wait(file->endpoint, &reply, (unsigned long)reply_size) < 0)
         close_open_file(file);
+    return 1;
 }
 
 int main(void) {
@@ -178,10 +188,11 @@ int main(void) {
     }
 
     for (;;) {
-        handle_open_request();
+        int did_work = handle_open_request();
         for (int i = 0; i < VFS_MAX_OPEN_FILES; i++)
             if (open_files[i].endpoint >= 0)
-                handle_file_request(&open_files[i]);
-        yield();
+                did_work |= handle_file_request(&open_files[i]);
+        if (did_work) yield();
+        else          sleep_ms(1);
     }
 }

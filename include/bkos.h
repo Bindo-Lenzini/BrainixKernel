@@ -30,6 +30,9 @@
 // Telemetry and read-only introspection (SYS_SYSINFO/PROCINFO/CAPINFO).
 #include <sysinfo_abi.h>
 
+// Framebuffer damage/geometry for the compositor (SYS_FB_INFO).
+#include <fb_abi.h>
+
 // Zero-copy IPC ring layout and helpers.
 #include <ipc_ring_proto.h>
 

@@ -1255,6 +1255,18 @@ uint64_t irq_handler(uint64_t sp) {
         if (cpu == 0 && !in_syscall) service_poll();
         // vnc_poll();
 
+        {
+            // Tick-based CPU utilization: classify the interrupted task as
+            // busy or idle. The idle task is identified by name because an AP
+            // can run another slot's idle task object.
+            cpu_local_t *cl = cpu_local();
+            if (cl) {
+                if (current && !task_is_idle_task(current))
+                    cl->busy_ticks++;
+                else
+                    cl->idle_ticks++;
+            }
+        }
         if (cpu == 0 && g_ui_ready) g_ui_pending = 1;
         // Переключаем задачу только если мы НЕ в syscall.
         // Иначе frame-вложенность сломается (см. exception.c).
@@ -1303,7 +1315,8 @@ static void netboot_task(void) {
     for (int i = 0; i < 200000 && !vnet_ready(); i++) yield_kernel();
     if (!vnet_ready()) {
         uart_puts("  [netboot] netd did not come up; networking stays down\n");
-        for (;;) yield_kernel();
+        sched_mark_current_dead(0);
+        for (;;) __asm__ volatile("wfi");
     }
     uart_puts("  [netboot] netd ready, bringing up network\n");
     net_init();
@@ -1341,7 +1354,10 @@ static void netboot_task(void) {
     }
     net_enable_polling();
 
-    for (;;) yield_kernel();
+    // Bring-up is done. Exit instead of spinning: net_poll runs from the timer
+    // on CPU0, so this task must not keep a vCPU runnable.
+    sched_mark_current_dead(0);
+    for (;;) __asm__ volatile("wfi");
 }
 
 // BKFS mount, deferred to a kernel task because it needs the EL0 blkd driver to
@@ -1358,7 +1374,8 @@ static void blkboot_task(void) {
     for (int i = 0; i < 200000 && !blkd_ready(); i++) yield_kernel();
     if (!blkd_ready()) {
         uart_puts("  [blkboot] blkd did not come up; disk stays offline\n");
-        for (;;) yield_kernel();
+        sched_mark_current_dead(0);
+        for (;;) __asm__ volatile("wfi");
     }
     uart_puts("  [blkboot] blkd ready, mounting BKFS\n");
     uart_puts("  [blk] capacity = ");
@@ -1383,19 +1400,10 @@ static void blkboot_task(void) {
         uart_puts("  [bkfs] incompatible or migration failed; not formatting\n");
     }
     uart_puts("  [blkboot] disk ready\n");
-    for (;;) yield_kernel();
+    sched_mark_current_dead(0);
+    for (;;) __asm__ volatile("wfi");
 }
 
-static void task_printer_a(void) {
-    for (;;) yield_kernel();
-}
-
-static void task_printer_b(void) {
-    for (;;) { uart_puts("[B] alive\n"); for (volatile int i = 0; i < 5000000; i++) {} }
-}
-
-extern char user_print_u_start[];
-extern char user_print_u_end[];
 extern char user_fault_start[];
 extern char user_fault_end[];
 
@@ -1821,14 +1829,8 @@ void kernel_main(uint64_t dtb) {
     // Stage 4: initialize the service reincarnation supervisor before any
     // service is created, so it can manage (and restart) them.
     service_init();
-    task_t *a = task_create("A", task_printer_a);
-    task_t *b = task_create("B", task_printer_b);
     task_t *ui = task_create("gui", gui_task);
-    uint64_t echo_size = (uint64_t)(user_echo_end - user_echo_start);
-    uint64_t u_size    = (uint64_t)(user_print_u_end - user_print_u_start);
-    task_t *u1 = task_create_user("U1", user_echo_start, echo_size);
-    task_t *u2 = task_create_user("U2", user_print_u_start, u_size);
-    if (!a || !b || !ui || !u1 || !u2 ) panic("task_create failed");
+    if (!ui) panic("task_create failed");
 
     // User-space shell: sh.elf. Запускаем как U-shell (stdin/stdout через UART).
     const initrd_file_t *elf_file = initrd_find("sh.elf");
@@ -2353,7 +2355,6 @@ void kernel_main(uint64_t dtb) {
         panic("console.elf, sh.elf, or vfsd.elf missing from initrd");
     }
 
-    sched_add(a);
     sched_add(ui);
     sched_add(vfs_service_task);
     sched_add(console_input_task);
@@ -2364,13 +2365,16 @@ void kernel_main(uint64_t dtb) {
     if (captest_task) sched_add(captest_task);
     if (inputd_task) sched_add(inputd_task);
     if (gpud_task) sched_add(gpud_task);
-    if (compositord_task) sched_add(compositord_task);
+    // The EL0 compositor is parked: it owns the scanout only once its WSI
+    // copy path is coherent with the kernel framebuffer on every platform.
+    // The kernel remains the single scanout owner (one presenter, damage
+    // tracking, per-rect cache clean). See docs/AUDIT-2026-12-19.md AUD-011.
+    (void)compositord_task;
     sched_add(task_create("netboot", netboot_task));
     sched_add(task_create("blkboot", blkboot_task));
     sched_add(ue);
     if (ue && !sched_set_reaper(ue)) panic("failed to register init reaper");
 //     sched_add(uf);
-    (void)b; (void)u1; (void)u2;
 
     uart_puts("  free pages after tasks: ");
     uart_putu(physmem_free_pages()); uart_puts("\n");

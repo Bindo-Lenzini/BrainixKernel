@@ -588,6 +588,12 @@ brainix_capinfo:
     svc #0
     ret
 
+.global fb_get_info
+fb_get_info:
+    mov x8, #187
+    svc #0
+    ret
+
 __bk_getpid:
     mov x8, #89
     svc #0

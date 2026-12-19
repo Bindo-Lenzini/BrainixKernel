@@ -233,6 +233,8 @@
 #define SYS_SYSINFO           184
 #define SYS_PROCINFO          185
 #define SYS_CAPINFO           186
+// Framebuffer damage/geometry (compositor damage tracking).
+#define SYS_FB_INFO           187
 
 void syscall_console_configure(int ipc_idx);
 uint64_t syscall_dispatch(uint64_t sp);

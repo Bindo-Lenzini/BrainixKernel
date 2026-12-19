@@ -214,6 +214,7 @@ long smmu_fault_poll(void);
 long brainix_sysinfo(void *out, unsigned long len);
 long brainix_procinfo(unsigned int index, void *out, unsigned long len);
 long brainix_capinfo(unsigned int slot, void *out, unsigned long len);
+long fb_get_info(void *out, unsigned long len, int consume);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

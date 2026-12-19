@@ -30,8 +30,15 @@
 #ifndef CPU_HOST_TEST
 static uint64_t g_boot_ms;
 #endif
-static uint64_t g_last_sample_ms;
-static uint32_t g_busy_pct;
+// Tick-based CPU utilization: deltas of the per-CPU busy/idle counters
+// maintained by the 60 Hz timer IRQ. This is a true average, not an
+// instantaneous sample (which over-reported wakeups as 100% busy).
+static spinlock_t g_util_lock = SPINLOCK_INIT;
+static uint64_t g_prev_busy[CPU_MAX_CPUS];
+static uint64_t g_prev_idle[CPU_MAX_CPUS];
+static int      g_prev_valid;
+static uint32_t g_util_pct;
+static uint64_t g_last_hist_ms;
 
 #define BUSY_HISTORY 96
 static uint8_t  g_history[BUSY_HISTORY];
@@ -97,40 +104,63 @@ void sysinfo_init(void) {
 #ifndef CPU_HOST_TEST
     g_boot_ms = now_ms();
 #endif
-    g_last_sample_ms = 0;
-    g_busy_pct = 0;
+    g_prev_valid = 0;
+    g_util_pct = 0;
+    g_last_hist_ms = 0;
     g_history_count = 0;
-}
-
-static uint32_t sample_busy_pct(void) {
-    uint32_t cpus = cpu_count();
-    if (cpus == 0) return 0;
-    uint32_t busy = 0;
-    for (uint32_t i = 0; i < cpus; i++) {
-        cpu_local_t *c = cpu_by_id(i);
-        if (!c || c->state != CPU_STATE_ONLINE) continue;
-        if (c->current && c->current != c->idle) busy++;
+    for (int i = 0; i < CPU_MAX_CPUS; i++) {
+        g_prev_busy[i] = 0;
+        g_prev_idle[i] = 0;
     }
-    return busy * 100u / cpus;
 }
 
-void sysinfo_poll(void) {
+static void history_push(uint32_t pct) {
 #ifndef CPU_HOST_TEST
     uint64_t now = now_ms();
-    if (g_last_sample_ms && now - g_last_sample_ms < 500) return;
-    g_last_sample_ms = now ? now : 1;
-#else
-    if (g_last_sample_ms) return;
-    g_last_sample_ms = 1;
+    if (g_last_hist_ms && now - g_last_hist_ms < 500) return;
+    g_last_hist_ms = now ? now : 1;
 #endif
-    g_busy_pct = sample_busy_pct();
     if (g_history_count < BUSY_HISTORY) {
-        g_history[g_history_count++] = (uint8_t)g_busy_pct;
+        g_history[g_history_count++] = (uint8_t)pct;
     } else {
         for (uint32_t i = 1; i < BUSY_HISTORY; i++)
             g_history[i - 1] = g_history[i];
-        g_history[BUSY_HISTORY - 1] = (uint8_t)g_busy_pct;
+        g_history[BUSY_HISTORY - 1] = (uint8_t)pct;
     }
+}
+
+static uint32_t util_update(void) {
+    uint32_t cpus = cpu_count();
+    if (cpus > CPU_MAX_CPUS) cpus = CPU_MAX_CPUS;
+    uint64_t busy = 0, idle = 0;
+    int valid = 1;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_util_lock);
+    for (uint32_t i = 0; i < cpus; i++) {
+        cpu_local_t *c = cpu_by_id(i);
+        if (!c || c->state != CPU_STATE_ONLINE) continue;
+        uint64_t b = c->busy_ticks;
+        uint64_t d = c->idle_ticks;
+        if (!g_prev_valid) {
+            valid = 0;
+        } else {
+            busy += b - g_prev_busy[i];
+            idle += d - g_prev_idle[i];
+        }
+        g_prev_busy[i] = b;
+        g_prev_idle[i] = d;
+    }
+    if (!g_prev_valid) g_prev_valid = 1;
+    if (valid && busy + idle > 0)
+        g_util_pct = (uint32_t)(busy * 100u / (busy + idle));
+    uint32_t pct = g_util_pct;
+    spinlock_unlock_irqrestore(&g_util_lock, st);
+    if (valid) history_push(pct);
+    return pct;
+}
+
+void sysinfo_poll(void) {
+    // Utilization is computed from the timer counters in sysinfo_collect();
+    // this hook is kept for the GUI loop's call site.
 }
 
 uint32_t sysinfo_history_len(void) { return g_history_count; }
@@ -288,7 +318,7 @@ void sysinfo_collect(brainix_sysinfo_t *out, cspace_t *cs) {
         out->cspace_size = CSPACE_SIZE;
     }
 
-    out->cpu_busy_pct = g_busy_pct;
+    out->cpu_busy_pct = util_update();
     if (pac_enabled()) out->flags |= BRAINIX_SYS_F_PAC;
     if (mmu_pan_supported()) out->flags |= BRAINIX_SYS_F_PAN;
     if (mte_supported()) out->flags |= BRAINIX_SYS_F_MTE;

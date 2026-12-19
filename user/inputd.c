@@ -196,6 +196,14 @@ typedef struct {
 #define K_CTRL_V  0x1B
 
 static void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+static void sleep_ms(unsigned ms) {
+    posix_timespec_t ts;
+    ts.tv_sec = (posix_time_t)(ms / 1000u);
+    ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000LL;
+    (void)nanosleep(&ts, 0);
+}
+
 static void cache_invalidate(void *addr, uint64_t len) {
     // dc civac (clean + invalidate): at EL0 only DC CVAU/CVAC/CIVAC are
     // accessible (gated by SCTLR_EL1.UCI); DC IVAC is privileged.
@@ -715,10 +723,12 @@ int main(int argc, char **argv) {
             *bad = 1;
             return 1;                            // unreachable if isolated
         }
+        int did_work = 0;
         for (uint32_t i = 0; i < ctrl.dev_count; i++) {
             cache_invalidate(vq[i].used, sizeof(vq_used_t));
             uint16_t cur = vq[i].used->idx;
             while (last_used[i] != cur) {
+                did_work = 1;
                 uint32_t idx = last_used[i] % vq[i].queue_size;
                 uint32_t id = vq[i].used->ring[idx].id;
                 uint32_t len = vq[i].used->ring[idx].len;
@@ -739,6 +749,7 @@ int main(int argc, char **argv) {
             }
             if (cur != 0) queue_notify(&io[i], &vq[i]);
         }
-        yield();
+        if (did_work) yield();
+        else          sleep_ms(1);
     }
 }

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "fb.h"
+#include "fb_abi.h"
 
 #define FB_W_PHYS 2560
 #define FB_H_PHYS 1600
@@ -361,6 +362,23 @@ int main(void) {
     fb_flush();
     fb_mark_dirty(0, 0, (int)fb_width(), (int)fb_height());
     check(fb_damage_fullscreen() == 1, "damage fullscreen detected");
+
+    // Damage published for the external presenter (compositor): a union that
+    // survives until consumed, with the logical/physical geometry.
+    brainix_fb_info_t info;
+    fb_flush();
+    fb_damage_take(&info, 1);   // drop the full-frame damage recorded by flush
+    fb_reset_clip();
+    fb_fill_rect(5, 6, 7, 8, 0x11223344);
+    fb_flush_dirty();
+    fb_damage_take(&info, 1);
+    check(info.seq > 0 && info.x == 5 && info.y == 6 &&
+          info.w == 7 && info.h == 8, "pending damage consumed");
+    check(info.ui_w == fb_width() && info.ui_h == fb_height() &&
+          info.fb_w == FB_W_PHYS && info.fb_h == FB_H_PHYS &&
+          info.scale == FB_SCALE, "fb geometry reported");
+    fb_damage_take(&info, 0);
+    check(info.w == 0 && info.h == 0, "pending damage cleared");
 
     // Overlapping rects must never produce an overlapping pair (strictness):
     // add many random rects, then verify the resulting set is pairwise disjoint.

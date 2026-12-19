@@ -33,6 +33,8 @@
 #include "blk.h"
 #include "input.h"
 #include "gpu.h"
+#include "fb.h"
+#include <fb_abi.h>
 #include "smmu.h"
 #include "rtc.h"
 #include "random.h"
@@ -5819,7 +5821,26 @@ static uint64_t sys_gpu_present(uint64_t user_buf, uint64_t len) {
     if (gd) (void)smmu_dma_add(gd, req.fb_pa, img_bytes);
     if (!gpu_present_fb(req.fb_pa, req.w, req.h, req.stride,
                         req.resource_id, x, y, dw, dh))
-        return 0;
+        return (uint64_t)-1;   // ring busy: the present was not queued
+    // The compositor now owns the scanout: the kernel records damage only.
+    fb_set_external_present(1);
+    return 0;
+}
+
+// Framebuffer damage/geometry for the compositor. The compositor is the
+// external scanout owner: it polls this call (consume=1) and copies/presents
+// only the returned damage rect. Gated on the display authority (a MMIO
+// capability today; see AUD-007 for the dedicated display capability).
+static uint64_t sys_fb_info(uint64_t ubuf, uint64_t len, uint64_t consume) {
+    task_t *cur = sched_current();
+    if (!cur || !cur->cspace) return -POSIX_EINVAL;
+    if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0)
+        return -POSIX_EPERM;
+    if (!ubuf || len < sizeof(brainix_fb_info_t)) return -POSIX_EINVAL;
+    brainix_fb_info_t info;
+    fb_damage_take(&info, consume != 0);
+    if (copy_to_user((void *)(uintptr_t)ubuf, &info, sizeof(info)) < 0)
+        return -POSIX_EFAULT;
     return 0;
 }
 
@@ -6166,6 +6187,7 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_SYSINFO) ret = sys_sysinfo(a0, a1);
     if (nr == SYS_PROCINFO) ret = sys_procinfo(a0, a1, a2);
     if (nr == SYS_CAPINFO) ret = sys_capinfo(a0, a1, a2);
+    if (nr == SYS_FB_INFO) ret = sys_fb_info(a0, a1, a2);
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);
     if (nr == SYS_IPC_RING_CREATE)
         ret = sys_ipc_ring_create(a0, a1, (uint32_t *)a2);

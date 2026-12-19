@@ -56,6 +56,9 @@ int gpu_recover(void);
 // virtio-gpu resource) and flushes the damage rect. Asynchronous (single ring
 // slot); returns 0 if gpud is busy with a prior request. This is the device
 // present the EL0 compositor daemon uses for its WSI images.
+// Give the scanout back to the kernel framebuffer (compositor exit/restart).
+void gpu_scanout_release(void);
+
 int gpu_present_fb(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride,
                    uint32_t resource_id, int x, int y, int dw, int dh);
 

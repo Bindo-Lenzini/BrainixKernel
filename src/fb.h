@@ -23,6 +23,20 @@ void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
 
 uint32_t fb_width(void);   // логическая ширина (1280)
 uint32_t fb_height(void);  // логическая высота (800)
+uint32_t fb_phys_width(void);   // физическая ширина (2560)
+uint32_t fb_phys_height(void);  // физическая высота (1600)
+uint32_t fb_scale(void);        // физических пикселей на логический (2)
+
+// External presenter (the EL0 compositor) owns the scanout. While set, the
+// kernel records damage but does not post its own GPU flush; the compositor
+// consumes the damage through SYS_FB_INFO and presents it.
+void fb_set_external_present(int on);
+int  fb_external_present(void);
+
+// Consume (or peek, consume == 0) the union of damage recorded since the last
+// consuming call. `out` must be a brainix_fb_info_t (see <fb_abi.h>).
+struct brainix_fb_info;
+void fb_damage_take(struct brainix_fb_info *out, int consume);
 
 void fb_putpixel(int x, int y, uint32_t color);
 uint32_t fb_getpixel(int x, int y);

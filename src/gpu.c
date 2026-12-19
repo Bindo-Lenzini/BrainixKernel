@@ -30,8 +30,10 @@
 #include "kms_proto.h"
 #include "smmu.h"
 #include "task.h"
+#include "fb.h"
 
 extern void uart_puts(const char *s);
+extern void request_full_redraw(void);
 extern void uart_puthex(uint64_t v);
 extern void uart_putu(uint64_t v);
 extern void panic(const char *msg);
@@ -283,7 +285,8 @@ void gpu_ring_register(uint64_t ring_pa) {
     // through the atomic KMS backend (GPUD_REQ_KMS) so the ring ABI + gpud's
     // KMS present handler are exercised headlessly. fb_pa=0 re-presents the
     // kernel fb (the boot resource), so the scanout target is unchanged.
-    if (g_ring && g_fb && !g_kms_smoke_done) {
+    if (g_ring) request_full_redraw();
+    if (g_ring && g_fb && !g_kms_smoke_done && !fb_external_present()) {
         g_kms_smoke_done = 1;
         gpu_present_fb(0, g_fb_w, g_fb_h, g_fb_w * 4, 1,
                        0, 0, (int)g_fb_w, (int)g_fb_h);
@@ -317,7 +320,9 @@ int gpu_smmu_fault_test(void) {
     if (!g_fb || !g_fb_w || !g_fb_h) return 0;
     // 0x50000000 is kernel RAM but is not one of the GPU stream's stage-2
     // windows, so the device's transfer read must be rejected by the SMMU.
-    return gpu_present_fb(0x50000000ull, g_fb_w, g_fb_h, g_fb_w * 4, 2,
+    // Resource id 8 is outside the compositor's 1/2 range, so the fault test
+    // cannot collide with a cached WSI resource.
+    return gpu_present_fb(0x50000000ull, g_fb_w, g_fb_h, g_fb_w * 4, 8,
                           0, 0, (int)g_fb_w, (int)g_fb_h);
 }
 
@@ -359,6 +364,7 @@ static int gpu_submit_flush(int x, int y, int w, int h) {
     return 1;
 }
 
+
 // Present a compositor-owned buffer through gpud's atomic KMS backend
 // (GPUD_REQ_KMS): gpud scans out the buffer at fb_pa (resource_id caches the
 // virtio-gpu resource) and flushes the damage rect. This is the device-side
@@ -394,9 +400,23 @@ int gpu_present_fb(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride,
     return 1;
 }
 
+// The compositor died or is restarting: give the scanout back to the kernel
+// framebuffer and resume the kernel flush path. Safe to call when the
+// compositor never owned the scanout.
+void gpu_scanout_release(void) {
+    if (!fb_external_present()) return;
+    fb_set_external_present(0);
+    if (g_fb && g_fb_w && g_fb_h)
+        (void)gpu_present_fb(0, g_fb_w, g_fb_h, g_fb_w * 4, 1,
+                             0, 0, (int)g_fb_w, (int)g_fb_h);
+}
+
+
 int gpu_flush_rect(int x, int y, int w, int h) {
     if (!g_fb) return 0;
     if (!g_ring) return 0;
+    // The compositor owns the scanout: the kernel only records damage.
+    if (fb_external_present()) return 1;
     if (w <= 0 || h <= 0) return 1;
     int64_t left = x, top = y, width = w, height = h;
     if (left < 0) { width += left; left = 0; }
@@ -438,6 +458,7 @@ int gpu_flush_rect(int x, int y, int w, int h) {
 int gpu_flush(void) {
     if (!g_fb) return 0;
     if (!g_ring) return 0;
+    if (fb_external_present()) return 1;
     cache_clean(g_fb, (uint64_t)g_gpud_ctrl.fb_pages * 4096);
     if (g_display) {
         g_present_x = 0; g_present_y = 0;
@@ -526,6 +547,7 @@ static int gpu_submit_cursor(int x, int y, int hide) {
     spinlock_unlock_irqrestore(&g_ring_lock, st);
     return 1;
 }
+
 
 int gpu_cursor_move(int x, int y) {
     if (!g_ring) return 0;

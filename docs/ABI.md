@@ -5,7 +5,7 @@ The canonical table is [`include/brainix_abi.h`](../include/brainix_abi.h);
 the snapshot is [`scripts/abi-frozen.txt`](../scripts/abi-frozen.txt); the gate
 is [`scripts/check-abi.sh`](../scripts/check-abi.sh).
 
-Current version: **2.1.0** (see `BRAINIX_ABI_VERSION_*`).
+Current version: **2.2.0** (see `BRAINIX_ABI_VERSION_*`).
 
 ## 1. Versioning policy
 
@@ -47,6 +47,7 @@ The full table lives in `include/brainix_abi.h`. The ranges are:
 | 114–139 | POSIX descriptors/processes: `read`/`write`/`close`, `fork`/`clone`, `wait4`/`waitid`, `poll`, `futex`, scheduler | `-errno` |
 | 140–181 | Process groups, rlimits, file metadata, namespace, rusage, affinity, `execve` | `-errno` |
 | 184–186 | Telemetry and read-only introspection (`SYS_SYSINFO`, `SYS_PROCINFO`, `SYS_CAPINFO`); see `docs/DESKTOP.md` | `-errno` |
+| 187 | `SYS_FB_INFO`: framebuffer damage/geometry for the compositor (see `<fb_abi.h>`) | `-errno` |
 | 274 | `SYS_GET_ROBUST_LIST` (Linux-compatible number) | `-errno` |
 
 `BRAINIX_ABI_SYS_MAX` is the largest number in the table (currently 274,

@@ -180,7 +180,7 @@ compliance, complete functionality, or comprehensive testing.
   services, build flags and limits.
 - Frozen, CI-checked ABI (Roadmap 2.0 item 6, complete core):
   [`include/brainix_abi.h`](include/brainix_abi.h) is the authoritative syscall
-  and capability table at ABI v2.1.0, `scripts/check-abi.sh` verifies it against
+  and capability table at ABI v2.2.0, `scripts/check-abi.sh` verifies it against
   the implementation headers and the pinned `scripts/abi-frozen.txt`, and
   [`docs/ABI.md`](docs/ABI.md) records the versioning policy and release
   process.
@@ -328,6 +328,31 @@ complete partially. `vfsd` currently supports up to six simultaneously open
 files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
+
+### 2026-12-20 — graphics degradation: idle CPU, single scanout owner, damage tracking, honest CPU metric
+
+- **Idle CPU**: removed the leftover demo task `A` (`for(;;) yield_kernel()`),
+  made `netboot`/`blkboot` exit after bring-up, and replaced the idle
+  `yield()` loops in `uartd`, `vfsd`, `gpud`, `netd`, `blkd` and `inputd` with
+  timer sleeps. The Task Scheduler now shows all four CPUs idle; the top-bar
+  sample dropped from 100% to ~30% (guest) and host TCG CPU from ~296% to
+  ~147% at `-smp 4`.
+- **One framebuffer owner**: the kernel's GPU flush is disabled while an
+  external presenter owns the scanout, and restored when it exits. The EL0
+  compositor's full-frame busy loop is gone; its damage/triple-buffer path is
+  implemented over the new `SYS_FB_INFO` (ABI v2.2.0) but parked by default
+  until the coherent read-back is validated (the kernel is the single
+  presenter today; see `docs/AUDIT-2026-12-19.md`).
+- **Damage + cache**: the kernel records the damage union for the external
+  presenter and still cleans only the dirty rows before a flush; the
+  compositor copies only the damaged rect.
+- **CPU metric**: the top bar and System Monitor now use per-CPU busy/idle
+  tick counters from the 60 Hz timer instead of an instantaneous sample, so
+  the reported percentage is a true average.
+- **Validation**: `make host-test` 1390 PASS / 0 FAIL; three QEMU smokes
+  `SMOKE_OK` with `BRAINIX_GUEST_SECURITY_OK` and zero kernel faults; three
+  screendumps differ only in the clock; KVM is blocked by the GICv2-only
+  kernel (documented).
 
 ### 2026-12-19 — BKOS desktop: telemetry ABI, multi-window shell, System Monitor and Crypto Vault windows
 
@@ -2193,7 +2218,7 @@ and QEMU smoke green at each step:
 | 2 | Real ARM64 hardware | **Complete (core)** — the kernel discovers its platform from the device tree (RAM banks, CPU ids, PSCI conduit, PCIe ECAM, SMMUv3) and prints the board `model`/`compatible` at boot; `docs/PORTING.md` is the bring-up guide. Validated on QEMU `virt`; no physical board was available, and the fixed RAM base, UART and GICv2 addresses are documented as the first porting tasks |
 | 3 | POSIX/musl layer | **Complete** — syscalls 89–181 cover the libc surface a stock musl 1.2.5 uses: the Linux process-entry stack (argc/argv/envp/auxv), errno-returning descriptors, VFS proxy `lseek`/`fstat`, `mmap`/`mprotect` (anonymous COW-safe and file-backed `MAP_PRIVATE`), frame-based signals with `SA_SIGINFO` and `EINTR`/`SA_RESTART`, `nanosleep`/`clock_nanosleep` with `rem`, `fcntl`/`ioctl`, `readv`/`writev`, flat-root `getcwd`/`access`/`openat`/`getdents64`/`unlinkat`/`poll`/`ppoll`, `wait4`/`waitid`, `clone(SIGCHLD)`, `clone(CLONE_VM|CLONE_THREAD)` with refcounted mm/fd-table/fs/CSpace and per-task TLS, `futex` (`WAIT`/`WAKE`/`*_BITSET`/`REQUEUE`, robust lists, `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI`), `execve` with `argv`/`envp` and `FD_CLOEXEC`, `vfork`/`posix_spawn` (`CLONE_VFORK` with parent suspension), real process groups and sessions, blocking pipe reads, `ftruncate`/`fsync`/`renameat`/`fchmod`/`fchown`/`utimensat`/`statfs`, the flat root's namespace limits, `getrusage`/`times`/`getgroups`/`sigaltstack`/priorities/affinity, and 16-bit ASIDs with fail-closed allocation. Validated by the guest `[posix]` suites, host tests and a stock musl 1.2.5 static binary (`exec=1 spawn=1 vfork=1 pi=1 pthread=1 robust=1`) in QEMU; `make smoke` is green with `BRAINIX_GUEST_SECURITY_OK` |
 | 4 | Hardware memory protection (SMMU, PAC, MTE) | **Complete (core)** — SMMUv3 stage-2 DMA isolation for the EL0 drivers (linear stream table, per-driver streams switched out of BYPASS on first bind, owner-aware DMA windows, event-queue faults kill and reincarnate the service, `VIRTIO_F_ACCESS_PLATFORM`); PAN-hardened user copies and futex atomics (the `-cpu max` fault class); PAC with `-mbranch-protection=pac-ret`, a per-boot kernel APIA key shared by all CPUs, a per-task EL0 key swapped on exception entry/exit, and `AT_HWCAP`/`AT_HWCAP2` reporting; MTE detected and reported with tag checking deliberately deferred. Validated by `make smoke` on `-cpu max,pauth=on` (`PAC=on`, `BRAINIX_GUEST_SECURITY_OK`) plus the cortex-a72 no-PAN/no-PAC NOP path and the `smmufault` injection (`BRAINIX_SMMU_FAULT_OK`); see `docs/HARDENING.md` |
-| 5 | User environment / BKOS | **Complete (core)** — the BKOS shell and core utilities, the EL0 service set (console, VFS, network/block/input/GPU drivers, compositor, reincarnation supervisor), a single SDK umbrella header (`include/bkos.h`) over the frozen ABI, POSIX structures and service/display protocols, a buildable `hello` example, and `docs/USERLAND.md`. The graphical desktop adds a window manager, top bar, desktop grid, dock, System Monitor and Crypto Vault & Capabilities windows over a live telemetry ABI (`SYS_SYSINFO`/`SYS_PROCINFO`/`SYS_CAPINFO`, ABI v2.1.0); `docs/DESKTOP.md` maps the Fedora-style reference mockup to what is implemented and what is deferred. Dynamic linking, a package manager, a full namespace, mounts/trash, a PTY terminal and GPU acceleration remain deferred |
+| 5 | User environment / BKOS | **Complete (core)** — the BKOS shell and core utilities, the EL0 service set (console, VFS, network/block/input/GPU drivers, compositor, reincarnation supervisor), a single SDK umbrella header (`include/bkos.h`) over the frozen ABI, POSIX structures and service/display protocols, a buildable `hello` example, and `docs/USERLAND.md`. The graphical desktop adds a window manager, top bar, desktop grid, dock, System Monitor and Crypto Vault & Capabilities windows over a live telemetry ABI (`SYS_SYSINFO`/`SYS_PROCINFO`/`SYS_CAPINFO`, ABI v2.2.0); `docs/DESKTOP.md` maps the Fedora-style reference mockup to what is implemented and what is deferred. Dynamic linking, a package manager, a full namespace, mounts/trash, a PTY terminal and GPU acceleration remain deferred |
 | 6 | ABI stabilization and process | **Complete (core)** — the frozen syscall/capability contract (`include/brainix_abi.h`, ABI v2.0.0), the `scripts/abi-frozen.txt` snapshot, `scripts/check-abi.sh` as a CI gate (also wired into `.github/workflows/build.yml`), and `docs/ABI.md` with the versioning policy, syscall ranges, return conventions and release/tag process. Struct-layout changes are reviewed manually and by the host tests |
 
 Scope and target windows will be revised if implementation or validation takes

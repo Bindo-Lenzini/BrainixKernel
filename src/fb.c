@@ -5,6 +5,8 @@
 
 #include <stdint.h>
 #include "fb.h"
+#include "fb_abi.h"
+#include "spinlock.h"
 #include "gpu.h"
 #include "font8x16_aa.h"
 #include "font8x14_aa.h"
@@ -97,6 +99,17 @@ static int       g_dirty  = 0;
 // rects into one full-frame flush (cheaper for the device, and partial virtio
 // transfers are not perfectly handled by QEMU anyway).
 static int g_dmg_x0, g_dmg_y0, g_dmg_x1, g_dmg_y1;
+
+// Damage pending for the external presenter (the EL0 compositor). The kernel
+// GUI records the union of every flushed frame here; the compositor consumes
+// it with SYS_FB_INFO and copies/presents only that rect. `g_frame_seq` is
+// bumped once per flushed frame with damage, so the compositor can sleep until
+// something actually changed.
+static spinlock_t g_pend_lock = SPINLOCK_INIT;
+static uint32_t   g_frame_seq;
+static int        g_pend_valid;
+static int        g_pend_x0, g_pend_y0, g_pend_x1, g_pend_y1;
+static volatile int g_external_present;
 
 static int g_clip_on = 0;
 static int g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
@@ -324,10 +337,64 @@ void fb_init(uint32_t *base, uint32_t w_phys, uint32_t h_phys,
     g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
     g_clip_on = 0;
     g_clip_sp = 0;
+    g_frame_seq = 0;
+    g_pend_valid = 0;
+    g_pend_x0 = g_pend_y0 = g_pend_x1 = g_pend_y1 = 0;
+    g_external_present = 0;
 }
 
 uint32_t fb_width(void)  { return g_w_log; }
 uint32_t fb_height(void) { return g_h_log; }
+uint32_t fb_phys_width(void)  { return g_w_phys; }
+uint32_t fb_phys_height(void) { return g_h_phys; }
+uint32_t fb_scale(void) { return FB_SCALE; }
+
+void fb_set_external_present(int on) { g_external_present = on ? 1 : 0; }
+int  fb_external_present(void) { return g_external_present; }
+
+static void damage_record(int x0, int y0, int x1, int y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_pend_lock);
+    if (!g_pend_valid) {
+        g_pend_x0 = x0; g_pend_y0 = y0;
+        g_pend_x1 = x1; g_pend_y1 = y1;
+        g_pend_valid = 1;
+    } else {
+        if (x0 < g_pend_x0) g_pend_x0 = x0;
+        if (y0 < g_pend_y0) g_pend_y0 = y0;
+        if (x1 > g_pend_x1) g_pend_x1 = x1;
+        if (y1 > g_pend_y1) g_pend_y1 = y1;
+    }
+    g_frame_seq++;
+    spinlock_unlock_irqrestore(&g_pend_lock, st);
+}
+
+void fb_damage_take(brainix_fb_info_t *out, int consume) {
+    if (!out) return;
+    out->version = BRAINIX_FB_INFO_VERSION;
+    out->ui_w = g_w_log;
+    out->ui_h = g_h_log;
+    out->fb_w = g_w_phys;
+    out->fb_h = g_h_phys;
+    out->scale = FB_SCALE;
+    for (int i = 0; i < 3; i++) out->reserved[i] = 0;
+
+    spinlock_irq_state_t st = spinlock_lock_irqsave(&g_pend_lock);
+    out->seq = g_frame_seq;
+    if (g_pend_valid) {
+        out->x = (uint32_t)g_pend_x0;
+        out->y = (uint32_t)g_pend_y0;
+        out->w = (uint32_t)(g_pend_x1 - g_pend_x0);
+        out->h = (uint32_t)(g_pend_y1 - g_pend_y0);
+    } else {
+        out->x = out->y = out->w = out->h = 0;
+    }
+    if (consume) {
+        g_pend_valid = 0;
+        g_pend_x0 = g_pend_y0 = g_pend_x1 = g_pend_y1 = 0;
+    }
+    spinlock_unlock_irqrestore(&g_pend_lock, st);
+}
 
 void fb_putpixel(int x, int y, uint32_t color) {
     if (!g_base) return;
@@ -1222,6 +1289,14 @@ void fb_blit_pixels(int x, int y, int w, int h, const uint32_t *in) {
 
 void fb_flush(void) {
     if (!g_ready) return;
+    // Publish the full frame to the external presenter even before it takes
+    // ownership: its first copy must be a complete frame, not a torn one.
+    damage_record(0, 0, (int)g_w_log, (int)g_h_log);
+    if (g_external_present) {
+        g_dirty = 0; g_nrects = 0;
+        g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
+        return;
+    }
     if (gpu_flush()) {
         g_dirty = 0; g_nrects = 0;
         g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
@@ -1229,6 +1304,21 @@ void fb_flush(void) {
 }
 void fb_flush_dirty(void) {
     if (!g_ready || !g_dirty || g_nrects == 0) return;
+
+    // Publish the damage to the external presenter before it is consumed by
+    // the kernel's own flush path (if any). The union survives until the
+    // compositor takes it, so a slow compositor still sees every change.
+    {
+        int bx = 0, by = 0, bw = 0, bh = 0;
+        fb_damage_bbox(&bx, &by, &bw, &bh);
+        if (bw > 0 && bh > 0)
+            damage_record(bx, by, bx + bw, by + bh);
+    }
+    if (g_external_present) {
+        g_dirty = 0; g_nrects = 0;
+        g_dmg_x0 = 0; g_dmg_y0 = 0; g_dmg_x1 = 0; g_dmg_y1 = 0;
+        return;
+    }
 
     // Strict damage collapse: when the bounding box covers the whole screen a
     // single full-frame flush is cheaper than many partial transfers (QEMU's

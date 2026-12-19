@@ -183,6 +183,14 @@ typedef struct {
 #define PAGE_SIZE    4096
 
 static void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+static void sleep_ms(unsigned ms) {
+    posix_timespec_t ts;
+    ts.tv_sec = (posix_time_t)(ms / 1000u);
+    ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000LL;
+    (void)nanosleep(&ts, 0);
+}
+
 static void cache_invalidate(void *addr, uint64_t len) {
     // dc civac (clean + invalidate): at EL0 only DC CVAU/CVAC/CIVAC are
     // accessible (gated by SCTLR_EL1.UCI); DC IVAC is privileged.
@@ -837,7 +845,7 @@ int main(int argc, char **argv) {
         }
         uint64_t req = ring->req_idx;
         uint64_t resp = ring->resp_idx;
-        if (req == resp) { yield(); continue; }
+        if (req == resp) { sleep_ms(1); continue; }
         uint32_t status = 0;
         if (ring->type == GPUD_REQ_CURSOR) {
             if (!g_cur_ready) {

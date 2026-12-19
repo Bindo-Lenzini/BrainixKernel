@@ -27,6 +27,10 @@ typedef struct cpu_local {
     task_t  *idle;            // per-CPU idle task (never in the run queue)
     uaccess_state_t uaccess;  // per-CPU copy_from/to_user recovery state
     volatile int resched_pending;  // reschedule requested while in_syscall; honored on svc exit
+    // Tick-based utilization counters (60 Hz timer): the interrupted task is
+    // classified as busy or idle. Telemetry reads the deltas.
+    volatile uint64_t busy_ticks;
+    volatile uint64_t idle_ticks;
 } cpu_local_t;
 
 // Initialise the boot CPU from the DTB CPU list. The boot CPU is always
