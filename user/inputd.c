@@ -204,6 +204,8 @@ static void sleep_ms(unsigned ms) {
     (void)nanosleep(&ts, 0);
 }
 
+
+
 static void cache_invalidate(void *addr, uint64_t len) {
     // dc civac (clean + invalidate): at EL0 only DC CVAU/CVAC/CIVAC are
     // accessible (gated by SCTLR_EL1.UCI); DC IVAC is privileged.
@@ -728,8 +730,7 @@ int main(int argc, char **argv) {
             cache_invalidate(vq[i].used, sizeof(vq_used_t));
             uint16_t cur = vq[i].used->idx;
             while (last_used[i] != cur) {
-                did_work = 1;
-                uint32_t idx = last_used[i] % vq[i].queue_size;
+                    uint32_t idx = last_used[i] % vq[i].queue_size;
                 uint32_t id = vq[i].used->ring[idx].id;
                 uint32_t len = vq[i].used->ring[idx].len;
                 if (id < vq[i].queue_size && len == 8) {

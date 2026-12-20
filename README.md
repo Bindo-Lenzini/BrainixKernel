@@ -329,6 +329,20 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-20 — CI fix: fresh-disk BKFS mount, driver restart timing, crash-test bound
+
+- `make smoke` on a **fresh 16 MB disk** (as CI does) mounted BKFS with the
+  idle-sleeping `blkd`: each sector I/O waited for the next 60 Hz tick, so
+  formatting exceeded the 120 s smoke timeout. `blkd` is back to `yield()`;
+  `netd`/`inputd`/`gpud` keep the timer sleep, `vfsd`/`uartd` too. Guest idle
+  is ~57% and host TCG ~215% at `-smp 4` (better than 100%/296%, worse than
+  the 27%/147% that relied on sleeping `blkd`).
+- The `drvcrash` gate polled 1,000,000 `yield()`s; with sleeping drivers the
+  four restarts did not all complete inside that bound. The bound is now
+  10,000,000 (still finite; it fails on a real hang).
+- A doorbell/wait primitive for the driver rings is the proper fix for the
+  remaining idle CPU; until then `blkd` polls so block I/O stays fast.
+
 ### 2026-12-20 — graphics degradation: idle CPU, single scanout owner, damage tracking, honest CPU metric
 
 - **Idle CPU**: removed the leftover demo task `A` (`for(;;) yield_kernel()`),

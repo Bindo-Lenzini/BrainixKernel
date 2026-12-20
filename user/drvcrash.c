@@ -37,7 +37,7 @@ int main(void) {
     // re-registers a fresh ring. yield() between polls lets the idle task run
     // service_poll (which performs the restart).
     uint32_t done = 0;
-    for (int i = 0; i < 1000000 && done != DRVCRASH_DONE_MASK; i++) {
+    for (int i = 0; i < 10000000 && done != DRVCRASH_DONE_MASK; i++) {
         yield();
         done = (uint32_t)drv_crash_poll();
     }

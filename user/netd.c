@@ -118,6 +118,8 @@ static void sleep_ms(unsigned ms) {
     (void)nanosleep(&ts, 0);
 }
 
+
+
 static void cache_invalidate(void *addr, uint64_t len) {
     // Use dc civac (clean + invalidate), not dc ivac: at EL0 only DC CVAU,
     // DC CVAC and DC CIVAC are accessible (gated by SCTLR_EL1.UCI); DC IVAC is
@@ -385,10 +387,10 @@ int main(int argc, char **argv) {
             *bad = 1;
             return 1;                            // unreachable if isolated
         }
+        int did_work = 0;
         // Drain TX: kernel posted a frame, send it on the device. The single TX
         // buffer is only reused after the device has consumed the previous
         // descriptor (bounded wait, mirroring the kernel driver's busy-wait).
-        int did_work = 0;
         uint32_t tx_tail = ring->tx_tail;
         while (ring->tx_head != tx_tail) {
             uint32_t slot = tx_tail % NETD_RING_ENTRIES;

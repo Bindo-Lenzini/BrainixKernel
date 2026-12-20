@@ -225,6 +225,7 @@ static int blk_do(uint32_t type, uint64_t sector, void *buf, int is_write) {
     r->ctrl.req_idx = seq;
     cache_clean(&r->ctrl, sizeof(blkd_ring_ctrl_t));
 
+
     uint64_t t = 20000000;
     while (t > 0) {
         cache_invalidate(&r->ctrl, sizeof(blkd_ring_ctrl_t));
