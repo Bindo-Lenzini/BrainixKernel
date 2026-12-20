@@ -329,6 +329,23 @@ files. The service runs with the default unprivileged user credentials.
 
 ## UPDATE LOG
 
+### 2026-12-20 — blk doorbell groundwork, drvcrash sleep-wait, CI green
+
+- `SYS_BLK_WAIT` (188, ABI v2.3.0) and the block-layer doorbell
+  (`sched_wake_blocked` after `req_idx`) are implemented: only the registered
+  blkd task may block on the ring, with a wake-generation retry and a timeout.
+- **Not enabled**: the kernel block layer still waits for `resp_idx` with a
+  bounded 20M-iteration `dsb` spin. On this host that spin finishes before the
+  60 Hz tick that would schedule a blocked blkd, so the first BKFS read timed
+  out ("incompatible or migration failed"). blkd therefore still polls with
+  `yield()`; the wait path is documented as experimental until the block layer
+  sleeps/blocks instead of spinning.
+- `drvcrash` now polls with `nanosleep(10 ms)` up to 400 ticks instead of
+  10,000,000 `yield()`s; the reincarnation gate is still bounded and green.
+- Guest idle remains ~57–62% and host TCG ~215% at `-smp 4`: the remaining
+  cost is the polling drivers (blkd) and the 60 Hz GUI, not the removed demo
+  tasks. The proper next step is the blocking block-layer wait above.
+
 ### 2026-12-20 — CI fix: fresh-disk BKFS mount, driver restart timing, crash-test bound
 
 - `make smoke` on a **fresh 16 MB disk** (as CI does) mounted BKFS with the

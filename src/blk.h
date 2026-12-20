@@ -32,7 +32,9 @@ uint64_t blk_capacity(void);
 // channel blkd registered (SYS_BLK_RING_REGISTER) / that died. blkd_ready
 // reports whether a live ring is attached (the deferred blkboot task waits on
 // it before mounting BKFS).
-void     blkd_ring_register(uint64_t ring_pa, uint64_t capacity);
+void     blkd_ring_register(uint64_t ring_pa, uint64_t capacity, uint64_t owner_id);
+uint64_t blk_owner_id(void);
+int      blk_peek_req(uint64_t *out);
 void     blkd_ring_clear(void);
 int      blkd_ready(void);
 

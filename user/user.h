@@ -215,6 +215,7 @@ long brainix_sysinfo(void *out, unsigned long len);
 long brainix_procinfo(unsigned int index, void *out, unsigned long len);
 long brainix_capinfo(unsigned int slot, void *out, unsigned long len);
 long fb_get_info(void *out, unsigned long len, int consume);
+long blk_wait(unsigned long expected, unsigned long timeout_ns);
 int  ipc_map(int fd, void *address);
 int  dup2  (int oldfd, int newfd);
 int  socket(int domain, int type, int protocol);

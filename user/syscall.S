@@ -594,6 +594,12 @@ fb_get_info:
     svc #0
     ret
 
+.global blk_wait
+blk_wait:
+    mov x8, #188
+    svc #0
+    ret
+
 __bk_getpid:
     mov x8, #89
     svc #0

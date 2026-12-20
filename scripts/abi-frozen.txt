@@ -1,11 +1,12 @@
 # BrainixKernel frozen ABI snapshot. Do not edit by hand.
 # Regenerate with scripts/check-abi.sh --update after bumping
 # BRAINIX_ABI_VERSION in include/brainix_abi.h.
-# version 2.2.0
+# version 2.3.0
 SYS_ACCESS 112
 SYS_BIND 16
 SYS_BLK_CTRL_GET 71
 SYS_BLK_RING_REGISTER 70
+SYS_BLK_WAIT 188
 SYS_BRK 6
 SYS_CAPINFO 186
 SYS_CAP_DELETE 46

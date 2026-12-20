@@ -331,6 +331,11 @@ int main(int argc, char **argv) {
         uint64_t req = ring->ctrl.req_idx;
         uint64_t resp = ring->ctrl.resp_idx;
 
+        // NOTE: event-driven SYS_BLK_WAIT is implemented but not enabled:
+        // the kernel block layer still waits with a bounded spin, and a
+        // blocking blkd can miss that bound (20M dsb iterations < 16 ms tick).
+        // Enabling it requires the block layer to sleep/block instead of
+        // spinning; see docs/AUDIT-2026-12-19.md.
         if (req == resp) { yield(); continue; }
 
         uint32_t type = ring->ctrl.type;

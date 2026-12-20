@@ -39,7 +39,7 @@
 // Version of the published ABI. Bump MAJOR for a breaking change, MINOR for a
 // backward-compatible addition, PATCH for documentation/errata only.
 #define BRAINIX_ABI_VERSION_MAJOR 2
-#define BRAINIX_ABI_VERSION_MINOR 2
+#define BRAINIX_ABI_VERSION_MINOR 3
 #define BRAINIX_ABI_VERSION_PATCH 0
 #define BRAINIX_ABI_VERSION \
     ((BRAINIX_ABI_VERSION_MAJOR << 16) | BRAINIX_ABI_VERSION_MINOR)
@@ -246,6 +246,7 @@
 #define SYS_CAPINFO              186
 // Framebuffer damage/geometry for the EL0 compositor (see <fb_abi.h>).
 #define SYS_FB_INFO              187
+#define SYS_BLK_WAIT             188
 #define SYS_GET_ROBUST_LIST      274
 
 #endif // BRAINIX_ABI_H

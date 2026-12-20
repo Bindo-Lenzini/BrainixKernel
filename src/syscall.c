@@ -5730,8 +5730,28 @@ static uint64_t sys_blk_ring_register(uint64_t ring_pa, uint64_t capacity) {
     if (!cur || !cur->cspace) return (uint64_t)-1;
     if (cap_find_by_type(cur->cspace, CAP_TYPE_MMIO) < 0) return (uint64_t)-1;
     if (!ring_pa || (ring_pa & 0xFFF)) return (uint64_t)-1;
-    blkd_ring_register(ring_pa, capacity);
+    blkd_ring_register(ring_pa, capacity, cur->id);
     return 0;
+}
+
+// Block until the block ring's req_idx differs from `expected`, or the
+// timeout expires. Only the registered blkd task may call this. The syscall
+// returns SYSCALL_NANOSLEEP_PENDING; the dispatcher blocks on the wake
+// generation and rewinds ELR, so the check is repeated after every doorbell.
+static uint64_t sys_blk_wait(uint64_t expected, uint64_t timeout_ns) {
+    task_t *cur = sched_current();
+    if (!cur) return -POSIX_ESRCH;
+    if (cur->id != blk_owner_id()) return -POSIX_EPERM;
+    uint64_t req = 0;
+    if (blk_peek_req(&req) != 0) return -POSIX_ENODEV;
+    if (req != expected) { cur->sleep_deadline_ns = 0; return 0; }
+    if (cur->sleep_deadline_ns == 0 && timeout_ns)
+        cur->sleep_deadline_ns = now_ns() + timeout_ns;
+    if (cur->sleep_deadline_ns && now_ns() >= cur->sleep_deadline_ns) {
+        cur->sleep_deadline_ns = 0;
+        return -POSIX_ETIMEDOUT;
+    }
+    return SYSCALL_NANOSLEEP_PENDING;
 }
 
 static uint64_t sys_input_ring_register(uint64_t ring_pa) {
@@ -6016,6 +6036,17 @@ static uint64_t sys_smmu_fault_poll(void) {
 // and rewind ELR so the SVC is retried, which is where clone() then reports
 // the child id. Linux never interrupts a vfork parent, so a pending signal is
 // left queued (its request flag is dropped) and the wait continues.
+static uint64_t syscall_blk_block(uint64_t sp, uint64_t *f, task_t *cur,
+                                  uint64_t wait_generation) {
+    uint64_t saved_elr = f[0x100 / 8];
+    uint64_t next_sp = sched_block_retry_gen(sp, wait_generation);
+    if (next_sp == sp && f[0x100 / 8] == saved_elr) {
+        if (cur) cur->sleep_deadline_ns = 0;
+        f[0x100 / 8] -= 4;   // retry the wait
+    }
+    return next_sp;
+}
+
 static uint64_t syscall_vfork_block(uint64_t sp, uint64_t *f, task_t *cur,
                                     uint64_t wait_generation) {
     uint64_t saved_elr = f[0x100 / 8];
@@ -6180,7 +6211,10 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_GPU_RING_REGISTER) ret = sys_gpu_ring_register(a0);
     if (nr == SYS_GPU_PRESENT) ret = sys_gpu_present(a0, a1);
     if (nr == SYS_GPU_FB_MAP) ret = sys_gpu_fb_map(a0, a1);
-    if (nr == SYS_DRV_CRASH_ARM) ret = sys_drv_crash_arm();
+    if (nr == SYS_DRV_CRASH_ARM) {
+        ret = sys_drv_crash_arm();
+        (void)sched_wake_blocked();
+    }
     if (nr == SYS_DRV_CRASH_POLL) ret = sys_drv_crash_poll();
     if (nr == SYS_SMMU_FAULT_ARM) ret = sys_smmu_fault_arm();
     if (nr == SYS_SMMU_FAULT_POLL) ret = sys_smmu_fault_poll();
@@ -6188,6 +6222,11 @@ uint64_t syscall_dispatch(uint64_t sp) {
     if (nr == SYS_PROCINFO) ret = sys_procinfo(a0, a1, a2);
     if (nr == SYS_CAPINFO) ret = sys_capinfo(a0, a1, a2);
     if (nr == SYS_FB_INFO) ret = sys_fb_info(a0, a1, a2);
+    if (nr == SYS_BLK_WAIT) {
+        ret = sys_blk_wait(a0, a1);
+        if (ret == SYSCALL_NANOSLEEP_PENDING)
+            return syscall_blk_block(sp, f, cur, wait_generation);
+    }
     if (nr == SYS_CAP_PA) ret = sys_cap_pa(a0, a1, a2, a3);
     if (nr == SYS_IPC_RING_CREATE)
         ret = sys_ipc_ring_create(a0, a1, (uint32_t *)a2);

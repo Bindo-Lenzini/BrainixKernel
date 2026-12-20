@@ -37,9 +37,11 @@ int main(void) {
     // re-registers a fresh ring. yield() between polls lets the idle task run
     // service_poll (which performs the restart).
     uint32_t done = 0;
-    for (int i = 0; i < 10000000 && done != DRVCRASH_DONE_MASK; i++) {
-        yield();
+    posix_timespec_t tick = {0, 10000000LL};   // 10 ms; the timer tick is 60 Hz
+    for (int i = 0; i < 400 && done != DRVCRASH_DONE_MASK; i++) {
         done = (uint32_t)drv_crash_poll();
+        if (done == DRVCRASH_DONE_MASK) break;
+        (void)nanosleep(&tick, 0);
     }
 
     if (done == DRVCRASH_DONE_MASK) {

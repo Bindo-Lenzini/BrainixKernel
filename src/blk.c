@@ -19,6 +19,7 @@
 #include "pci.h"
 #include "mmu.h"
 #include "spinlock.h"
+#include "sched.h"
 
 extern void uart_puts(const char *s);
 extern void uart_puthex(uint64_t v);
@@ -50,22 +51,25 @@ static spinlock_t g_ring_lock = SPINLOCK_INIT;
 static blkd_ring_t *g_ring;             // KVA of the registered ring, or 0
 static uint64_t      g_capacity;        // sectors, reported by blkd
 static uint64_t      g_blk_seq;         // monotonic request generation
+static uint64_t      g_blk_owner_id;    // task allowed to block on SYS_BLK_WAIT
 
 // Write-once control block for the EL0 virtio-blk driver (blkd). The kernel
 // probes PCI and fills this before blkd is created; blkd fetches it through
 // SYS_BLK_CTRL_GET on every start (including reincarnation).
 blkd_ctrl_t g_blkd_ctrl;
 
-void blkd_ring_register(uint64_t ring_pa, uint64_t capacity) {
+void blkd_ring_register(uint64_t ring_pa, uint64_t capacity, uint64_t owner_id) {
     spinlock_lock(&g_ring_lock);
     g_ring = ring_pa ? (blkd_ring_t *)PA_TO_KVA(ring_pa) : 0;
     g_capacity = capacity;
+    g_blk_owner_id = ring_pa ? owner_id : 0;
     spinlock_unlock(&g_ring_lock);
 }
 
 void blkd_ring_clear(void) {
     spinlock_lock(&g_ring_lock);
     g_ring = 0;
+    g_blk_owner_id = 0;
     spinlock_unlock(&g_ring_lock);
 }
 
@@ -77,6 +81,18 @@ int blkd_crash_test(void) {
     cache_clean(&r->ctrl, sizeof(blkd_ring_ctrl_t));
     spinlock_unlock(&g_ring_lock);
     return 1;
+}
+
+uint64_t blk_owner_id(void) { return __atomic_load_n(&g_blk_owner_id, __ATOMIC_ACQUIRE); }
+
+int blk_peek_req(uint64_t *out) {
+    if (!out) return -1;
+    spinlock_lock(&g_ring_lock);
+    blkd_ring_t *r = g_ring;
+    int ok = r && r->ctrl.state == 1;
+    if (ok) *out = r->ctrl.req_idx;
+    spinlock_unlock(&g_ring_lock);
+    return ok ? 0 : -1;
 }
 
 int blkd_ready(void) {
